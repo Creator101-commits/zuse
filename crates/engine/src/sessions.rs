@@ -924,6 +924,28 @@ impl SessionsEngine {
         lock(&self.inner.last_requests).get(chat_id).cloned()
     }
 
+    /// Bounded journal tail reads for persisted automation run cursors.
+    pub(crate) fn journal_cursor(&self, chat_id: &str) -> Result<u64, EngineError> {
+        Ok(self.inner.journal.last_event(chat_id)?.map_or(0, |(seq, _)| seq))
+    }
+
+    pub(crate) fn completion_after(
+        &self,
+        chat_id: &str,
+        after: u64,
+    ) -> Result<Option<(zuse_protocol::DoneStatus, Option<String>)>, EngineError> {
+        for event in self.inner.journal.events_rev(chat_id)? {
+            let (seq, event) = event?;
+            if seq <= after {
+                break;
+            }
+            if let AgentEvent::Done { status, error, .. } = event {
+                return Ok(Some((status, error)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Subscribe to a chat's live event stream: returns the journal replay after
     /// `after_seq` plus a live receiver. Subscribe-then-replay ordering means overlap
     /// (dedupe by seq) rather than gaps.

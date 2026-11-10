@@ -70,6 +70,7 @@ use crate::theme::Theme;
 use crate::transcript::{self, ForkTarget, Transcript, TranscriptEvent};
 
 mod actions_ui;
+mod automations;
 mod chat_dropzone;
 #[cfg(test)]
 mod chat_dropzone_tests;
@@ -2378,6 +2379,7 @@ pub struct Shell {
     cloud_info: cloud_info::CloudInfo,
     /// Host-owned project Actions cached per (device, space).
     project_actions: crate::project_actions::ProjectActionsController,
+    automations: automations::AutomationsUi,
     /// Diff surfaces by id — each tab its own [`Changes`] viewer with its own
     /// scope/base pick and diff watch (multiple diff panels, user request).
     diffs: std::collections::HashMap<u64, Entity<Changes>>,
@@ -3156,6 +3158,7 @@ impl Shell {
             branch_menu: top_bar::BranchMenu::default(),
             cloud_info: cloud_info::CloudInfo::default(),
             project_actions: crate::project_actions::ProjectActionsController::default(),
+            automations: automations::AutomationsUi::default(),
             diffs: std::collections::HashMap::new(),
             files: std::collections::HashMap::new(),
             files_subs: std::collections::HashMap::new(),
@@ -13684,6 +13687,9 @@ impl Shell {
             overlays.push(overlay);
         }
         if let Some(overlay) = self.render_add_space_overlay(viewport, window, cx) {
+            overlays.push(overlay);
+        }
+        if let Some(overlay) = self.render_automation_overlay(viewport, window, cx) {
             overlays.push(overlay);
         }
         if let Some(overlay) = self.render_project_action_overlay(viewport, window, cx) {

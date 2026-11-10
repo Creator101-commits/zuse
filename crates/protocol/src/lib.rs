@@ -4,6 +4,7 @@
 //! Context occupancy is replicated per chat; billing `Usage` remains a harness passthrough.
 
 pub mod agent;
+pub mod automation;
 pub mod attachment_mentions;
 pub mod branch_graph;
 pub mod change_request_assessment;

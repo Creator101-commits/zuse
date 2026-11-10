@@ -696,6 +696,7 @@ impl Shell {
 
         // ── The project's run actions.
         let actions = self.render_session_info_actions(&theme, cx);
+        let automations = self.render_session_automations(&theme, cx);
 
         let body = div()
             .id("session-info-body")
@@ -716,6 +717,7 @@ impl Shell {
             .child(fade_rule(&theme))
             .child(side_chat)
             .children(actions)
+            .children(automations)
             .child(self.recovery.clone());
 
         let card = popover::popover_card(&theme)
