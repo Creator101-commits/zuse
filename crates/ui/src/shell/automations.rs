@@ -1,5 +1,7 @@
 use super::*;
 use zuse_protocol::automation as a;
+mod editor;
+use editor::Editor;
 
 #[derive(Default)]
 pub(super) struct AutomationsUi {
@@ -7,27 +9,20 @@ pub(super) struct AutomationsUi {
     rows: Vec<a::Automation>,
     error: Option<String>,
     loading: bool,
+    manager: bool,
+    capabilities: serde_json::Value,
+    templates: Vec<serde_json::Value>,
     request_task: Option<Task<()>>,
+    hook_task: Option<Task<()>>,
+    history_task: Option<Task<()>>,
+    request_generation: u64,
+    editor_generation: u64,
+    history_generation: u64,
+    history_loading: bool,
     mutation_task: Option<Task<()>>,
     busy: bool,
     editor: Option<Editor>,
     history: Option<(a::Automation, Vec<a::AutomationRun>)>,
-}
-struct Editor {
-    project: String,
-    device: String,
-    original: Option<a::Automation>,
-    name: Entity<ComposerInput>,
-    prompt: Entity<ComposerInput>,
-    cron: Entity<ComposerInput>,
-    timezone: Entity<ComposerInput>,
-    scheduled: bool,
-    scan: bool,
-    enabled: bool,
-    saving: bool,
-    error: Option<String>,
-    subscriptions: Vec<Subscription>,
-    focus_pending: bool,
 }
 impl Shell {
     pub(super) fn refresh_automations(
@@ -36,27 +31,50 @@ impl Shell {
         device: String,
         cx: &mut Context<Self>,
     ) {
+        if self.automations.project.as_ref() != Some(&(project.clone(), device.clone())) {
+            self.automations.rows.clear();
+            self.automations.capabilities = serde_json::Value::Null;
+            self.automations.templates.clear();
+        }
+        self.automations.request_generation = self.automations.request_generation.wrapping_add(1);
+        let generation = self.automations.request_generation;
+        self.automations.project = Some((project.clone(), device.clone()));
         let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.automations.error = Some("Engine is not connected".into());
+            self.automations.loading = false;
+            cx.notify();
             return;
         };
         self.automations.loading = true;
-        self.automations.project = Some((project.clone(), device.clone()));
         self.automations.error = None;
         self.automations.request_task = Some(cx.spawn(async move |this, cx| {
-            let result = engine
-                .client()
-                .call_as::<Vec<a::Automation>>(
+            let result = futures::try_join!(
+                engine.client().call_as::<Vec<a::Automation>>(
                     a::LIST,
-                    serde_json::json!({"projectId":project,"targetDeviceId":device}),
-                )
-                .await;
+                    serde_json::json!({"projectId":project,"targetDeviceId":device})
+                ),
+                engine.client().call(
+                    a::CAPABILITIES,
+                    serde_json::json!({"targetDeviceId":device})
+                ),
+                engine.client().call_as::<Vec<serde_json::Value>>(
+                    a::TEMPLATES,
+                    serde_json::json!({"targetDeviceId":device})
+                ),
+            );
             let _ = this.update(cx, |shell, cx| {
-                if shell.automations.project.as_ref() != Some(&(project, device)) {
+                if shell.automations.request_generation != generation
+                    || shell.automations.project.as_ref() != Some(&(project, device))
+                {
                     return;
                 }
                 shell.automations.loading = false;
                 match result {
-                    Ok(rows) => shell.automations.rows = rows,
+                    Ok((rows, capabilities, templates)) => {
+                        shell.automations.rows = rows;
+                        shell.automations.capabilities = capabilities;
+                        shell.automations.templates = templates;
+                    }
                     Err(e) => shell.automations.error = Some(e.to_string()),
                 }
                 cx.notify();
@@ -76,10 +94,21 @@ impl Shell {
             return vec![];
         };
         let device = chat.device_id.clone();
-        if self.automations.project.as_ref() != Some(&(project.clone(), device.clone())) {
+        if !self.automations.manager
+            && self.automations.editor.is_none()
+            && self.automations.history.is_none()
+            && self.automations.project.as_ref() != Some(&(project.clone(), device.clone()))
+        {
             self.automations.rows.clear();
             self.refresh_automations(project.clone(), device.clone(), cx);
         }
+        if self.automations.manager || self.automations.project.as_ref() != Some(&(project, device))
+        {
+            return vec![];
+        }
+        self.render_automation_list(theme, cx)
+    }
+    fn render_automation_list(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = vec![
             div()
                 .mt(px(10.0))
@@ -138,157 +167,6 @@ impl Shell {
         );
         rows
     }
-    fn edit_automation(&mut self, original: Option<a::Automation>, cx: &mut Context<Self>) {
-        if self.automations.busy {
-            return;
-        }
-        let Some((project, device)) = self.automations.project.clone() else {
-            return;
-        };
-        let input = |placeholder: &'static str, text: String, cx: &mut Context<Self>| {
-            let entity = cx.new(|cx| ComposerInput::new(placeholder, cx));
-            entity.update(cx, |input, cx| input.set_text(text, cx));
-            entity
-        };
-        let schedule = original.as_ref().and_then(|a| {
-            a.config.triggers.iter().find_map(|t| match t {
-                a::AutomationTrigger::Schedule {
-                    cron,
-                    timezone,
-                    once_at: None,
-                } => Some((cron.clone(), timezone.clone())),
-                _ => None,
-            })
-        });
-        let name = input(
-            "Automation name",
-            original
-                .as_ref()
-                .map(|a| a.config.name.clone())
-                .unwrap_or_default(),
-            cx,
-        );
-        let prompt = input(
-            "What should the agent do?",
-            original
-                .as_ref()
-                .map(|a| a.config.prompt.clone())
-                .unwrap_or_default(),
-            cx,
-        );
-        let cron = input(
-            "0 9 * * MON-FRI",
-            schedule
-                .as_ref()
-                .map(|s| s.0.clone())
-                .unwrap_or_else(|| "0 9 * * MON-FRI".into()),
-            cx,
-        );
-        let timezone = input(
-            "IANA timezone",
-            schedule
-                .as_ref()
-                .map(|s| s.1.clone())
-                .unwrap_or_else(|| "UTC".into()),
-            cx,
-        );
-        let subscriptions = [&name, &prompt, &cron, &timezone]
-            .into_iter()
-            .map(|input| {
-                cx.subscribe(
-                    input,
-                    |_: &mut Shell, _, _: &crate::composer::ComposerInputEvent, cx| cx.notify(),
-                )
-            })
-            .collect();
-        let scan = original
-            .as_ref()
-            .is_some_and(|a| a.config.action == a::AutomationAction::CodeScan);
-        let enabled = original.as_ref().is_none_or(|a| a.config.enabled);
-        self.close_session_info_overlay(cx);
-        self.automations.editor = Some(Editor {
-            project,
-            device,
-            original,
-            name,
-            prompt,
-            cron,
-            timezone,
-            scheduled: schedule.is_some(),
-            scan,
-            enabled,
-            saving: false,
-            error: None,
-            subscriptions,
-            focus_pending: true,
-        });
-        cx.notify();
-    }
-    fn save_automation(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.automations.editor.as_mut() else {
-            return;
-        };
-        if editor.saving {
-            return;
-        }
-        let mut config = if let Some(original) = &editor.original {
-            original.config.clone()
-        } else {
-            let agent = self
-                .state
-                .read(cx)
-                .selected_chat_row()
-                .and_then(|c| c.config.clone());
-            let Some(agent) = agent else {
-                editor.error = Some("Choose an agent for this session first".into());
-                cx.notify();
-                return;
-            };
-            a::AutomationConfig {
-                project_id: editor.project.clone(),
-                name: String::new(),
-                description: String::new(),
-                enabled: true,
-                triggers: vec![],
-                action: a::AutomationAction::NewSession,
-                session_id: None,
-                prompt: String::new(),
-                agent,
-                queue: Default::default(),
-                rate_limit: Default::default(),
-            }
-        };
-        config.name = editor.name.read(cx).text().trim().to_owned();
-        config.prompt = editor.prompt.read(cx).text().to_owned();
-        config.enabled = editor.enabled;
-        // Preserve external/event triggers when editing through the compact native form.
-        config.triggers.retain(|t| {
-            !matches!(
-                t,
-                a::AutomationTrigger::Schedule { once_at: None, .. }
-                    | a::AutomationTrigger::Manual {}
-            )
-        });
-        if editor.scheduled {
-            config.triggers.push(a::AutomationTrigger::Schedule {
-                cron: editor.cron.read(cx).text().trim().to_owned(),
-                timezone: editor.timezone.read(cx).text().trim().to_owned(),
-                once_at: None,
-            });
-        } else if config.triggers.is_empty() {
-            config.triggers.push(a::AutomationTrigger::Manual {});
-        }
-        if config.action != a::AutomationAction::ExistingSession {
-            config.action = if editor.scan {
-                a::AutomationAction::CodeScan
-            } else {
-                a::AutomationAction::NewSession
-            };
-        }
-        let params = serde_json::json!({"id":editor.original.as_ref().map(|a|&a.id),"expectedRevision":editor.original.as_ref().map(|a|a.revision),"config":config});
-        editor.saving = true;
-        self.automation_operation(a::SAVE, params, cx);
-    }
     fn automation_operation(
         &mut self,
         method: &'static str,
@@ -299,6 +177,12 @@ impl Shell {
             return;
         }
         let Some(engine) = self.state.read(cx).engine().cloned() else {
+            if let Some(editor) = self.automations.editor.as_mut() {
+                editor.saving = false;
+                editor.error = Some("Engine is not connected".into());
+            }
+            self.automations.error = Some("Engine is not connected".into());
+            cx.notify();
             return;
         };
         let target = self
@@ -310,21 +194,45 @@ impl Shell {
         let Some((project, device)) = target else {
             return;
         };
+        let editor_generation = self.automations.editor_generation;
         params["targetDeviceId"] = serde_json::json!(device);
         self.automations.busy = true;
         self.automations.mutation_task = Some(cx.spawn(async move |this, cx| {
             let result = engine.client().call(method, params).await;
             let _ = this.update(cx, |shell, cx| {
                 shell.automations.busy = false;
+                let current =
+                    shell.automations.project.as_ref() == Some(&(project.clone(), device.clone()));
                 match result {
-                    Ok(_) => {
-                        if method == a::SAVE || method == a::DELETE {
+                    Ok(value) => {
+                        if shell.automations.editor_generation == editor_generation
+                            && (method == a::SAVE || method == a::DELETE)
+                        {
                             shell.automations.editor = None;
+                            shell.automations.hook_task = None;
                         }
-                        shell.refresh_automations(project, device, cx);
+                        if current {
+                            if method == a::CANCEL {
+                                if let Ok(run) = serde_json::from_value::<a::AutomationRun>(value)
+                                    && let Some((_, runs)) = shell.automations.history.as_mut()
+                                    && let Some(saved) = runs.iter_mut().find(|r| r.id == run.id)
+                                {
+                                    *saved = run;
+                                }
+                            } else {
+                                shell.refresh_automations(project, device, cx);
+                            }
+                        }
+                        cx.notify();
                     }
                     Err(e) => {
-                        if let Some(editor) = shell.automations.editor.as_mut() {
+                        if !current {
+                            cx.notify();
+                            return;
+                        }
+                        if shell.automations.editor_generation == editor_generation
+                            && let Some(editor) = shell.automations.editor.as_mut()
+                        {
                             editor.saving = false;
                             editor.error = Some(e.to_string());
                         } else {
@@ -344,9 +252,14 @@ impl Shell {
         let Some((_, device)) = self.automations.project.clone() else {
             return;
         };
+        let target = self.automations.project.clone();
+        self.automations.history_generation = self.automations.history_generation.wrapping_add(1);
+        let generation = self.automations.history_generation;
+        self.automations.history_loading = true;
+        self.automations.error = None;
         self.close_session_info_overlay(cx);
         self.automations.history = Some((automation.clone(), vec![]));
-        self.automations.request_task = Some(cx.spawn(async move |this, cx| {
+        self.automations.history_task = Some(cx.spawn(async move |this, cx| {
             let result = engine
                 .client()
                 .call_as::<Vec<a::AutomationRun>>(
@@ -355,14 +268,17 @@ impl Shell {
                 )
                 .await;
             let _ = this.update(cx, |shell, cx| {
-                if !shell
-                    .automations
-                    .history
-                    .as_ref()
-                    .is_some_and(|(current, _)| current.id == automation.id)
+                if shell.automations.history_generation != generation
+                    || shell.automations.project != target
+                    || !shell
+                        .automations
+                        .history
+                        .as_ref()
+                        .is_some_and(|(current, _)| current.id == automation.id)
                 {
                     return;
                 }
+                shell.automations.history_loading = false;
                 match result {
                     Ok(runs) => shell.automations.history = Some((automation, runs)),
                     Err(e) => shell.automations.error = Some(e.to_string()),
@@ -394,7 +310,11 @@ impl Shell {
                 .flex_col()
                 .gap(px(8.0));
             if runs.is_empty() {
-                body = body.child("No runs yet");
+                body = body.child(if self.automations.history_loading {
+                    "Loading run history…"
+                } else {
+                    "No runs yet"
+                });
             }
             for run in runs {
                 let status = format!(
@@ -406,61 +326,100 @@ impl Shell {
                         .unwrap_or_default()
                 );
                 let chat = run.chat_id.clone();
+                let cloud = run.cloud.clone();
                 let id = run.id.clone();
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(div().flex_1().child(SharedString::from(status)))
-                                .child(
-                                    button(
-                                        &theme,
-                                        "Open session",
-                                        SharedString::from(format!("automation-open-{}", run.id)),
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.automations.history = None;
-                                            this.open_chat(chat.clone(), cx);
-                                        },
-                                    )),
-                                )
-                                .when(!run.status.terminal(), |row| {
-                                    row.child(
-                                        button(
-                                            &theme,
-                                            "Cancel",
-                                            SharedString::from(format!(
-                                                "automation-cancel-{}",
-                                                run.id
-                                            )),
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.automation_operation(
-                                                    a::CANCEL,
-                                                    serde_json::json!({"runId":id}),
-                                                    cx,
-                                                )
-                                            }),
-                                        ),
-                                    )
-                                }),
-                        )
-                        .when_some(run.error, |row, error| {
-                            row.child(
+                body =
+                    body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
                                 div()
-                                    .text_color(theme.danger)
-                                    .child(SharedString::from(error)),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().child(SharedString::from(status)))
+                                    .when(run.started_at.is_some(), |row| {
+                                        row.child(
+                                            button(
+                                                &theme,
+                                                "Open session",
+                                                SharedString::from(format!(
+                                                    "automation-open-{}",
+                                                    run.id
+                                                )),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(cloud) = &cloud {
+                                                    let state = this.state.read(cx);
+                                                    if let (Some(engine), Some(subject)) =
+                                                        (state.engine(), state.cloud_user_id())
+                                                    {
+                                                        let target = crate::state::CloudTarget {
+                                                            controller: engine.controller(),
+                                                            subject: subject.to_owned(),
+                                                            workspace: cloud.workspace_id.clone(),
+                                                            initial_session: cloud.chat_id.clone(),
+                                                        };
+                                                        this.automations.history = None;
+                                                        this.automations.manager = false;
+                                                        crate::open_cloud_window(target, cx);
+                                                        cx.notify();
+                                                    } else {
+                                                        this.automations.error = Some(
+                                                            "Sign in to open the cloud run session"
+                                                                .into(),
+                                                        );
+                                                        cx.notify();
+                                                    }
+                                                } else {
+                                                    this.automations.history = None;
+                                                    this.automations.manager = false;
+                                                    this.open_chat(chat.clone(), cx);
+                                                }
+                                            })),
+                                        )
+                                    })
+                                    .when(!run.status.terminal(), |row| {
+                                        row.child(
+                                            button(
+                                                &theme,
+                                                "Cancel",
+                                                SharedString::from(format!(
+                                                    "automation-cancel-{}",
+                                                    run.id
+                                                )),
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.automation_operation(
+                                                        a::CANCEL,
+                                                        serde_json::json!({"runId":id}),
+                                                        cx,
+                                                    )
+                                                }),
+                                            ),
+                                        )
+                                    }),
                             )
-                        }),
-                );
+                            .when_some(run.output, |row, output| {
+                                row.child(
+                                    div()
+                                        .max_h(px(120.0))
+                                        .overflow_hidden()
+                                        .text_color(theme.text_muted)
+                                        .child(SharedString::from(output)),
+                                )
+                            })
+                            .when_some(run.error, |row, error| {
+                                row.child(
+                                    div()
+                                        .text_color(theme.danger)
+                                        .child(SharedString::from(error)),
+                                )
+                            }),
+                    );
             }
             let refresh = automation.clone();
             card = card
@@ -496,146 +455,28 @@ impl Shell {
                 card.into_any_element(),
             ));
         }
-        let editor = self.automations.editor.as_mut()?;
-        if std::mem::take(&mut editor.focus_pending) {
-            window.focus(&editor.name.focus_handle(cx), cx);
+        if self.automations.editor.is_some() {
+            return self.render_automation_editor(viewport, window, cx);
         }
-        let _ = &editor.subscriptions;
-        let mut card = popover::dialog_card(&theme)
-            .w(px(480.0))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && !this.automations.busy {
-                    this.automations.editor = None;
-                    cx.notify();
-                }
-            }))
-            .child(popover::dialog_title(
-                &theme,
-                if editor.original.is_some() {
-                    "Edit automation"
-                } else {
-                    "Add automation"
-                },
-            ))
-            .child(label(&theme, "Name"))
-            .child(popover::dialog_field(
-                editor.name.clone().into_any_element(),
-            ))
-            .child(label(&theme, "Instructions"))
-            .child(popover::dialog_field(
-                div()
-                    .h(px(100.0))
-                    .overflow_hidden()
-                    .child(editor.prompt.clone())
-                    .into_any_element(),
-            ));
-        for (id, title, value) in [
-            (
-                "automation-scheduled",
-                "Run on a schedule",
-                editor.scheduled,
-            ),
-            ("automation-scan", "Read-only code scan", editor.scan),
-            ("automation-enabled", "Enabled", editor.enabled),
-        ] {
-            card = card.child(
-                button(
-                    &theme,
-                    &format!("{} {title}", if value { "✓" } else { "○" }),
-                    id,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(e) = this.automations.editor.as_mut() {
-                        match id {
-                            "automation-scheduled" => e.scheduled = !e.scheduled,
-                            "automation-scan" => e.scan = !e.scan,
-                            _ => e.enabled = !e.enabled,
-                        }
-                    }
-                    cx.notify();
-                })),
-            );
+        if self.automations.manager {
+            return Some(self.render_automation_manager(viewport, cx));
         }
-        if editor.scheduled {
-            card = card
-                .child(label(&theme, "Cron · minute hour day month weekday"))
-                .child(popover::dialog_field(
-                    editor.cron.clone().into_any_element(),
-                ))
-                .child(label(&theme, "Timezone"))
-                .child(popover::dialog_field(
-                    editor.timezone.clone().into_any_element(),
-                ));
-        }
-        card=card.child(div().mt(px(8.0)).text_size(px(11.0)).text_color(theme.text_muted).child("Runs on this project's host while Zuse is running. New automations inherit this session's agent and access setting."));
-        if let Some(error) = editor.error.clone() {
-            card = card.child(
-                div()
-                    .text_color(theme.danger)
-                    .child(SharedString::from(error)),
-            );
-        }
-        let original = editor.original.clone();
-        let saving = editor.saving;
-        card = card.child(
-            div()
-                .mt(px(14.0))
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .when_some(original, |row, a| {
-                    row.child(
-                        button(&theme, "Delete", "automation-delete")
-                            .text_color(theme.danger)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.automation_operation(
-                                    a::DELETE,
-                                    serde_json::json!({"id":a.id}),
-                                    cx,
-                                )
-                            })),
-                    )
-                })
-                .child(
-                    button(&theme, "Cancel", "automation-editor-close").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.automations.editor = None;
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    popover::btn_primary(
-                        &theme,
-                        if saving {
-                            "Saving…"
-                        } else {
-                            "Save automation"
-                        },
-                    )
-                    .id("automation-save")
-                    .when(!saving, |b| {
-                        b.on_click(cx.listener(|this, _, _, cx| this.save_automation(cx)))
-                    }),
-                ),
-        );
-        Some(popover::modal(
-            "automation-editor",
-            viewport,
-            card.into_any_element(),
-        ))
+        None
     }
 }
-fn label(theme: &Theme, text: &'static str) -> gpui::Div {
+fn label(theme: &Theme, text: &str) -> gpui::Div {
     div()
         .mt(px(8.0))
         .mb(px(4.0))
         .text_color(theme.text_muted)
         .text_size(px(11.0))
-        .child(text)
+        .child(SharedString::from(text.to_owned()))
 }
 
 fn button(theme: &Theme, title: &str, key: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     let key = key.into();
-    popover::btn_ghost(theme, title, key.clone()).id(key)
+    popover::btn_ghost(theme, title, key.clone())
+        .id(key)
+        .h(px(28.0))
+        .py(px(0.0))
 }

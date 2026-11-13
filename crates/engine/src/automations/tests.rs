@@ -1,4 +1,5 @@
 use super::*;
+use zuse_automations::matches_event;
 use zuse_protocol::{ChatConfig, HarnessId, SandboxLevel};
 fn config() -> AutomationConfig {
     AutomationConfig {
@@ -19,6 +20,8 @@ fn config() -> AutomationConfig {
         },
         queue: Default::default(),
         rate_limit: Default::default(),
+        notifications: vec![],
+        cloud_machine: None,
     }
 }
 fn state() -> State {
@@ -108,6 +111,8 @@ fn event_filters_check_bot_channel_repository_and_action() {
         channel_ids: vec!["C123".into()],
         keywords: vec!["bug".into()],
         include_bot_messages: false,
+        bot_ids: vec![],
+        alerts_only: false,
     }];
     e.source = "slack".into();
     e.prompt = "BUG report".into();
@@ -192,6 +197,8 @@ async fn interrupted_admission_reuses_the_same_durable_command() {
         core.sessions.clone(),
     )
     .unwrap();
+    service.set_hosted("root");
+    service.set_hooks(vec![], false, false);
     let a = service
         .save(AutomationSave {
             id: None,
@@ -265,5 +272,304 @@ async fn interrupted_admission_reuses_the_same_durable_command() {
         .await
         .unwrap();
     assert!(handle.doc().read_queue().unwrap().is_empty());
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn cloud_receipt_requires_ack_before_results_and_survives_restart() {
+    use crate::{EngineCore, EngineProfile, HarnessRegistry};
+    let dir = tempfile::tempdir().unwrap();
+    let core = EngineCore::assemble_with_profile(
+        EngineProfile::local(&dir.path().join("engine")).unwrap(),
+        Arc::new(HarnessRegistry::new()),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    core.workspace
+        .create_space(
+            "project",
+            &core.device_id,
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    let root = dir.path().join("automation");
+    let service = Automations::open(
+        &root,
+        core.workspace.clone(),
+        core.doc_host.clone(),
+        core.sessions.clone(),
+    )
+    .unwrap();
+    service.set_hosted("root");
+    service.set_hooks(vec![], false, false);
+    let a = service
+        .save(AutomationSave {
+            id: None,
+            expected_revision: None,
+            config: config(),
+        })
+        .await
+        .unwrap();
+    let mut e = event("one");
+    e.automation_id = a.id.clone();
+    let delivery = AutomationDelivery {
+        id: "delivery".into(),
+        revision: a.revision,
+        event: e,
+    };
+    let first = service.accept_delivery(delivery.clone()).await.unwrap();
+    service
+        .finish(&first.id, AutomationRunStatus::Completed, None)
+        .unwrap();
+    assert_eq!(
+        service.pending_cloud_acks(),
+        vec![("delivery".into(), first.id.clone())]
+    );
+    assert!(service.pending_cloud_results().is_empty());
+    drop(service);
+    let service = Automations::open(
+        &root,
+        core.workspace.clone(),
+        core.doc_host.clone(),
+        core.sessions.clone(),
+    )
+    .unwrap();
+    // Redelivery after a crash reuses the persisted run, even after editing.
+    service
+        .inner
+        .store
+        .update(|state| {
+            state.definitions.get_mut(&a.id).unwrap().revision += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        service.accept_delivery(delivery.clone()).await.unwrap().id,
+        first.id
+    );
+    service.cloud_acknowledged("delivery").unwrap();
+    assert_eq!(service.pending_cloud_results().len(), 1);
+    service.cloud_result_sent("delivery").unwrap();
+    assert!(service.pending_cloud_results().is_empty());
+    let mut stale = delivery;
+    stale.id = "stale".into();
+    stale.event.event_id = "two".into();
+    assert_eq!(
+        service.accept_delivery(stale).await.unwrap_err(),
+        "automation_definition_changed"
+    );
+    assert_eq!(service.runs(&a.id, 100).len(), 1);
+    service.set_hosted("root");
+    service.set_hooks(vec![], false, false);
+    let mut scheduled = config();
+    scheduled.triggers = vec![AutomationTrigger::Schedule {
+        cron: "* * * * *".into(),
+        timezone: "UTC".into(),
+        once_at: None,
+    }];
+    let scheduled = service
+        .save(AutomationSave {
+            id: None,
+            expected_revision: None,
+            config: scheduled,
+        })
+        .await
+        .unwrap();
+    service
+        .inner
+        .store
+        .update(|state| {
+            state
+                .definitions
+                .get_mut(&scheduled.id)
+                .unwrap()
+                .next_run_at = Some(1);
+            state.cursors.insert(scheduled.id.clone(), vec![Some(1)]);
+            Ok(())
+        })
+        .unwrap();
+    service.tick().await.unwrap();
+    assert!(
+        service.runs(&scheduled.id, 100).is_empty(),
+        "Hosted schedule occurrences belong exclusively to the authority"
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn pending_cloud_creation_blocks_delete_and_can_be_cancelled() {
+    use crate::{EngineCore, EngineProfile, HarnessRegistry};
+    let dir = tempfile::tempdir().unwrap();
+    let core = EngineCore::assemble_with_profile(
+        EngineProfile::local(&dir.path().join("engine")).unwrap(),
+        Arc::new(HarnessRegistry::new()),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    core.workspace
+        .create_space(
+            "project",
+            &core.device_id,
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    let service = Automations::open(
+        &dir.path().join("automation"),
+        core.workspace.clone(),
+        core.doc_host.clone(),
+        core.sessions.clone(),
+    )
+    .unwrap();
+    assert!(!service.capabilities()["slackTriage"].as_bool().unwrap());
+    assert!(
+        service
+            .save(AutomationSave {
+                id: None,
+                expected_revision: None,
+                config: config()
+            })
+            .await
+            .unwrap_err()
+            .contains("hosted")
+    );
+    service.set_hosted("root");
+    service.set_hooks(vec![], false, false);
+    let a = service
+        .save(AutomationSave {
+            id: None,
+            expected_revision: None,
+            config: config(),
+        })
+        .await
+        .unwrap();
+    let mut e = event("one");
+    e.automation_id = a.id.clone();
+    let run = service.dispatch(e).await.unwrap();
+    service
+        .inner
+        .store
+        .update(|state| {
+            state.runs[0].cloud_launch_pending = true;
+            state.runs[0].cloud_owner = Some("owner".into());
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        service
+            .delete(&a.id)
+            .await
+            .unwrap_err()
+            .contains("Cancel active")
+    );
+    let in_flight = service.inner.gate.lock().await;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        service.cancel(&run.id),
+    )
+    .await
+    .expect("Cloud cancellation must not wait for its create request")
+    .unwrap();
+    drop(in_flight);
+    // A disconnected owner cannot abort the tick or turn uncertain creation into
+    // a completed cancellation. Another run can still make progress.
+    service.tick().await.unwrap();
+    assert_eq!(
+        service.runs(&a.id, 1)[0].status,
+        AutomationRunStatus::Cancelling
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn hosted_profile_without_bridge_retains_due_schedules_without_executing_them() {
+    use crate::{EngineCore, EngineProfile, HarnessRegistry, InstanceLock};
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HarnessRegistry::new());
+    let profile = EngineProfile::local(dir.path()).unwrap();
+    let core = EngineCore::assemble_with_profile(profile, registry.clone(), HarnessId::Mock, None)
+        .unwrap();
+    core.automations.shutdown().await;
+    core.workspace
+        .create_space(
+            "project",
+            &core.device_id,
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    let mut c = config();
+    c.triggers = vec![AutomationTrigger::Schedule {
+        cron: "* * * * *".into(),
+        timezone: "UTC".into(),
+        once_at: None,
+    }];
+    let definition = core
+        .automations
+        .save(AutomationSave {
+            id: None,
+            expected_revision: None,
+            config: c.clone(),
+        })
+        .await
+        .unwrap();
+    core.automations
+        .inner
+        .store
+        .update(|state| {
+            state
+                .definitions
+                .get_mut(&definition.id)
+                .unwrap()
+                .next_run_at = Some(1);
+            state.cursors.insert(definition.id.clone(), vec![Some(1)]);
+            Ok(())
+        })
+        .unwrap();
+    core.shutdown().await;
+    drop(core);
+    let profile = EngineProfile::local(dir.path()).unwrap();
+    let lock = InstanceLock::acquire(profile.device_root()).unwrap();
+    let core = EngineCore::assemble_hosted(profile, registry, HarnessId::Mock, lock, Some("root"))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(core.automations.get(&definition.id).unwrap().config.enabled);
+    assert!(core.automations.runs(&definition.id, 100).is_empty());
+    let capabilities = core.automations.capabilities();
+    assert_eq!(capabilities["environment"], "cloud");
+    for capability in [
+        "cloudWake",
+        "publicWebhookIngress",
+        "slackTriage",
+        "schedules",
+    ] {
+        assert_eq!(capabilities[capability], false);
+    }
+    assert!(
+        core.automations
+            .save(AutomationSave {
+                id: Some(definition.id.clone()),
+                expected_revision: Some(definition.revision),
+                config: c.clone()
+            })
+            .await
+            .unwrap_err()
+            .contains("not ready")
+    );
+    c.enabled = false;
+    core.automations
+        .save(AutomationSave {
+            id: Some(definition.id),
+            expected_revision: Some(definition.revision),
+            config: c,
+        })
+        .await
+        .unwrap();
     core.shutdown().await;
 }

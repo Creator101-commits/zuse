@@ -44,6 +44,10 @@ pub enum AutomationTrigger {
         channel_ids: Vec<String>,
         keywords: Vec<String>,
         include_bot_messages: bool,
+        #[serde(default)]
+        bot_ids: Vec<String>,
+        #[serde(default)]
+        alerts_only: bool,
     },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +56,7 @@ pub enum AutomationAction {
     NewSession,
     ExistingSession,
     CodeScan,
+    AutoTriage,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -71,6 +76,10 @@ pub struct AutomationConfig {
     pub queue: AutomationQueue,
     #[serde(default)]
     pub rate_limit: AutomationRateLimit,
+    #[serde(default)]
+    pub notifications: Vec<AutomationNotification>,
+    #[serde(default)]
+    pub cloud_machine: Option<AutomationCloudMachine>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -143,6 +152,10 @@ pub struct AutomationRun {
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub cloud: Option<AutomationCloudRun>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -163,4 +176,81 @@ pub struct AutomationSave {
     #[serde(default)]
     pub expected_revision: Option<u64>,
     pub config: AutomationConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomationNotification {
+    pub channel: NotificationChannel,
+    pub destination: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationChannel {
+    Slack,
+    Email,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomationCloudMachine {
+    pub project_id: String,
+    pub provider_id: String,
+    pub base_ref: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationCloudRun {
+    pub workspace_id: String,
+    pub chat_id: String,
+    pub provider_id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomationRegistration {
+    pub id: String,
+    pub revision: u64,
+    pub enabled: bool,
+    pub triggers: Vec<AutomationTrigger>,
+    #[serde(default)]
+    pub notifications: Vec<AutomationNotification>,
+    pub next_run_at: Option<i64>,
+}
+impl From<&Automation> for AutomationRegistration {
+    fn from(a: &Automation) -> Self {
+        Self {
+            id: a.id.clone(),
+            revision: a.revision,
+            enabled: a.config.enabled,
+            triggers: a.config.triggers.clone(),
+            notifications: a.config.notifications.clone(),
+            next_run_at: a.next_run_at,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomationSnapshot {
+    pub definitions: Vec<AutomationRegistration>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationHook {
+    pub automation_id: String,
+    pub url: String,
+    pub token: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationDelivery {
+    pub id: String,
+    pub revision: u64,
+    pub event: AutomationDispatch,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomationResult {
+    pub id: String,
+    pub run_id: String,
+    pub status: AutomationRunStatus,
+    pub text: String,
 }

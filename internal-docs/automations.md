@@ -1,100 +1,204 @@
 # Project automations
 
-Port source: `swarajbachu/zuse`, branch `feat/durable-agent-automations`,
-commit `517c8f8eb7554d2d655543ab0f63b346f1f9388e` (the feature and localization commits).
-The old Effect/React services cannot be cherry-picked into this Rust workspace.
-This implementation uses the current workspace projects, agent configuration,
-account profiles, command ledger and native UI.
+Port source: [swarajbachu/zuse PR #980](https://github.com/swarajbachu/zuse/pull/980),
+`feat/durable-agent-automations` at `517c8f8eb7554d2d655543ab0f63b346f1f9388e`.
+The current implementation uses Rust engines, Postgres cloud delivery and the
+native project UI. It does not copy the old Effect/React services or require
+Cloudflare Durable Objects.
 
 ## Use
 
-Open a project session's information panel and find **Automations**. Add a name
-and instructions, optionally enable a five-field cron schedule and select its
-IANA timezone, then save. New definitions inherit that session's agent/model and
-access setting. **Read-only code scan** forces read-only access at execution.
-Definitions support run, pause/enable, edit and delete; history links to the
-resulting sessions and can cancel pending/active runs. Refresh history to see
-new results. Active runs must be cancelled before deletion.
+Open **Automations** in a project's context menu or a project session's information
+panel. The manager supports templates, enable/disable, edits, run now, history,
+output, session links and cancellation. The editor supports multiple triggers,
+new/existing sessions, code scans, Slack auto-triage, agent/model/access settings,
+queue and rate limits, Slack/email notifications and optional cloud machines.
+Changes require the current definition revision. Cancel active work before deletion.
 
-Agents use `automation_catalog` to discover definitions, templates, capabilities
+The original 16 templates are included, plus Better Stack alert triage. Templates
+are starting points: select the actual Slack channel and bot IDs, GitHub repository,
+agent and schedule before enabling. Alerts-only Slack rules require an explicit
+channel, allowed bot IDs and bot-message opt-in. They accept actionable production
+errors and exclude resolved/recovered/status/deployment notices.
+
+Local engines run manual actions and schedules while the host is running. Enabled
+Slack, GitHub and public webhook triggers require a hosted cloud runtime; local
+engines can save disabled drafts. Capabilities distinguish infrastructure support
+from configured ingress and show linked Slack team IDs and a configured Connect
+Slack URL. Cloud machine handoff currently supports personal Boxd cloud projects.
+Organization workspaces and unsupported providers are not advertised.
+
+Slack triage creates an isolated worktree, treats external text as untrusted
+evidence, distinguishes defects from usage questions/noise, and asks the agent to
+make focused, tested fixes when appropriate. It does not authorize merges,
+deployments, credential disclosure or production-data changes. Code scan actions
+force read-only access. Saved agent settings remain subject to normal engine
+permissions and harness availability.
+
+## Agent tools and CLI
+
+Agents call `automation_catalog` to discover definitions, templates, capabilities
 and a configuration example, then `automation_save`, `automation_run`,
-`automation_runs`, `automation_cancel`, or `automation_delete`. An agent's tools
-are scoped to its originating session's project. A terminal MCP connection must
-supply `project`. Updates require `id` and `expectedRevision`; refetch after a
-revision conflict. Creation uses a single RPC attempt; after a disconnected
-save, inspect the catalog before creating again.
+`automation_runs`, `automation_cancel` or `automation_delete`. Tools are scoped to
+the originating parent session's project; side chats cannot administer persistent
+automations. Outside an agent session, supply `project`.
 
-## Engine surface
+Both desktop `zuse` and `zuse-server` expose the same terminal surface through the
+running engine's loopback RPC:
 
-The authenticated host RPC methods are `automation.list`, `.get`, `.save`,
-`.delete`, `.run`, `.runs`, `.cancel`, `.dispatch`, `.templates` and `.capabilities`.
-They support the current `targetDeviceId` routing. `projectId` is a workspace
-space ID; definitions can only be saved on the project's host. The protocol is
-in `crates/protocol/src/automation.rs`. Timestamps are UTC epoch milliseconds.
+```sh
+zuse automations --project PROJECT catalog
+zuse automations --project PROJECT save automation.json
+zuse automations --project PROJECT save automation.json --id ID --expected-revision 2
+zuse automations --project PROJECT run ID --request-id my-unique-request
+zuse automations --project PROJECT runs ID
+zuse automations --project PROJECT cancel ID RUN_ID
+zuse automations --project PROJECT delete ID
+```
 
-Advanced callers can configure existing-session actions, multiple triggers,
-run-once timestamps, rate limits and concurrency. The compact native editor
-preserves external event triggers and existing-session choices. Run-once
-`onceAt` values require an ISO timestamp with an offset. Cron supports five
-fields, lists, ranges, steps, English month/weekday names, and Sunday=0.
-Day-of-month and weekday use cron's OR rule when both are restricted.
-DST gaps are skipped; each occurrence in a fold has its own UTC identity.
-Schedules require a running host. Downtime coalesces each trigger to one
-retained scheduled occurrence and advances the next deadline beyond the current
-time, avoiding an unbounded catch-up storm.
+`save -` reads JSON from stdin. `catalog` returns an `AutomationConfig` example;
+use its project ID in saved JSON. Commands return JSON and use the same project
+checks as MCP. Reuse the request ID when retrying a run. After a disconnected save,
+inspect the catalog before creating again. Updates require `expectedRevision`;
+refetch after a conflict. `ZUSE_IPC_PORT` selects desktop/MCP IPC; the server CLI
+also accepts its existing `--ipc-port` option.
 
-`automation.run` accepts `{id, requestId}`. Reuse `requestId` on a retry.
-`automation.dispatch` accepts `{automationId, eventId, source, prompt, context}`.
-Sources are matched against configured triggers. GitHub context uses `event`,
-`repository` and `action`; Slack uses `event`, `channelId`, and optional `botId`.
-Repository, action, channel, keyword and bot filters are enforced before
-admission. Dispatch is an authenticated integration adapter, not a public
-webhook endpoint or a provider signature verifier. External evidence is
-serialized as untrusted data after the saved instructions.
+The host RPC methods are `automation.list`, `.get`, `.save`, `.delete`, `.run`,
+`.runs`, `.cancel`, `.dispatch`, `.templates` and `.capabilities`, with normal
+`targetDeviceId` routing. `projectId` is a workspace space ID. Definitions can only
+be saved on the project's host. Protocol: `crates/protocol/src/automation.rs`.
+Unknown configuration fields are rejected. Provider spending caps, per-rule MCP
+selection, system identities and network/domain restrictions are not represented;
+capabilities report those policies as unavailable.
 
-Definitions, schedule cursors, immutable launch snapshots and event receipts
-live in account-profile-local `automations-v1.json`. Writes replace the file
-atomically and sync it. Invalid storage fails closed. Occurrence admission and
-schedule cursor advancement commit together. The worker persists the exact
-command/message IDs before submitting through the host's durable command
-ledger, and reuses those IDs after an interrupted admission. The normal engine
-crash recovery settles interrupted sessions; the automation worker reconciles
-run history on restart. Queue and rate-limit rejections have retained skipped
-receipts so redelivery cannot bypass their decision.
+## Cloud setup
 
-Limits: 100 definitions, 20 concurrent runs per definition, 100 active runs per
-host, 2,000 retained run/receipt records, an 8 MiB store and seven-day terminal
-receipt retention. Capacity pressure leaves schedule cursors unchanged and
-retries. Active completion and cancellation continue during schedule pressure.
-Definition edits/disable suppress queued work from older revisions; already
-admitted runs retain their original settings.
+Apply the ordinary cloud migrations, including `0009_automations.sql`, to the
+current Rust control-plane database. Run the API and a dedicated worker using the
+same database, master encryption key and runtime/lifecycle configuration:
 
-## Remaining old-stack integrations
+```sh
+zuse-cloud-api automation-worker
+```
 
-This is the host runtime migration. The old branch's Cloudflare Durable Object
-scheduler, sleeping-cloud-workspace wake-up, public secret-bearing webhook
-URLs, GitHub/Slack ingress registration, Slack auto-triage, cloud-machine
-launch choices and completion notification outboxes are not migrated. Current
-capabilities report public ingress/cloud wake/cloud machines/notifications as
-unavailable. GitHub and Slack events can be dispatched by an authenticated
-adapter, but this branch does not register provider webhooks automatically.
+The worker uses persisted deadlines and PostgreSQL LISTEN/NOTIFY, with bounded
+retry leases. It is independent of the existing lifecycle worker; keep that
+worker running for normal workspace operations. `automation-worker --once` runs
+one delivery pass for operator diagnostics. No deployment or credential migration
+is performed by checking out this branch.
 
-The old provider-specific spending caps, per-automation MCP selection, system
-identities and network/domain restrictions are not represented in this runtime.
-Unknown configuration fields are rejected, rather than silently dropped.
-Existing legacy automation databases and credentials are not moved or modified.
-There is no claim of legacy cloud deployment or data cutover.
+Configuration (API and automation worker):
+
+| Variable | Purpose |
+| --- | --- |
+| `ZUSE_AUTOMATIONS_ENABLED=true` | Enable cloud registration, runtime bridge and worker |
+| `API_ISSUER` | Public HTTPS API origin used for generated hook URLs |
+| `SLACK_SIGNING_SECRET` | Verify Slack Events API raw-body signatures |
+| `GITHUB_WEBHOOK_SECRET` | Verify GitHub webhook raw-body signatures |
+| `ZUSE_AUTOMATION_SLACK_CONNECT_URL` | HTTPS link to the existing Slack connection flow |
+| `ZUSE_AUTOMATION_EMAIL_API_KEY` | Resend credential for explicit completion email destinations |
+| `ZUSE_AUTOMATION_EMAIL_FROM` | Configured sender for those emails |
+
+Local email delivery uses the same email variables on the local host. Missing
+credentials defer delivery without a tight retry loop. Never put secrets in
+saved prompts or template JSON.
+
+Slack uses the existing `api_slack_installations` and `api_slack_members` account
+links and encrypted credentials. Keep that OAuth/linking service operational and
+route its Events API endpoint to `/v1/slack/events` (alias
+`/v1/cloud/automations/slack/events`) on this API. Subscriptions and existing OAuth
+scopes must cover selected messages, mentions/reactions, channel readability and
+posting; changing app scopes requires the normal Slack reinstall flow. The Rust
+API does not implement another Slack OAuth installation service. Explicit member
+unlink, installation generation changes, shared channels and the app's own posts
+are fenced. The worker checks the linked user's current channel access before
+admission and posting. Reaction triggers fetch their subject message.
+
+Forward GitHub App automation events to `/v1/cloud/automations/github/events` using
+the configured webhook secret. Preserve the existing GitHub App lifecycle/account
+link processor: this endpoint does not maintain installation, grant or suspension
+rows. A GitHub App has one webhook URL, so use upstream fanout/proxy routing rather
+than replacing its lifecycle processor with this route. Forward original raw bytes
+and signature headers. Existing installation ownership and current repository
+grants constrain delivery. Supported events are push, pull_request,
+issues, issue_comment, pull_request_review, pull_request_review_comment and check_run. Repository
+matching is case insensitive; actions remain exact.
+
+Slack/GitHub requests are verified against raw request bytes and durably retained
+before successful acknowledgement. Provider API work happens in the worker.
+Slack text extraction includes Block Kit/attachment text but excludes credential
+and private-URL metadata. Slack results reply to the source thread; explicit Slack
+and email destinations use a durable completion outbox. Stable Slack message IDs
+and Resend idempotency keys reduce duplicates across uncertain network responses.
+Current credentials and ownership are rechecked before delivery.
+
+Hosted webhook/security-scan/snapshot-build rules expose a hook URL and bearer
+credential through explicit automation GET/edit. Lists do not include credentials;
+the bearer token is separate from the URL. POST JSON:
+
+```json
+{"eventId":"unique-source-event","source":"webhook","prompt":"Evidence to investigate","context":{}}
+```
+
+Send `Authorization: Bearer TOKEN` to the generated URL. `source` must match the
+configured rule (`webhook`, `security_scan` or `snapshot_build`). External content
+is appended as untrusted data after saved instructions. Hook ingress is bounded,
+idempotent, revision-aware and wakes the retained runtime through normal lifecycle
+control. Disabling/removing a rule fences pending delivery.
+
+## Persistence and execution
+
+Runtime definitions, immutable launch snapshots, event receipts and history live
+in account-profile-local `automations-v1.json`, using atomic synced replacement.
+Cloud Postgres holds encrypted registrations, durable ingress/events, schedule
+cursors, completion outboxes and launch-cancellation tombstones. Runtime credentials
+bind registration and delivery to the current workspace generation.
+
+Hosted schedules are owned by the cloud worker, so a sleeping workspace can wake
+for a due event. Local scheduling is suppressed in hosted engines. Cron supports
+five fields, IANA timezones, lists/ranges/steps and English month/weekday names.
+Day-of-month and weekday use OR when both are restricted. DST gaps are skipped;
+fold occurrences have separate UTC identities. Downtime coalesces missed work to
+one retained occurrence per trigger. Cursor advancement and durable admission are
+atomic; capacity pressure preserves unadmitted work.
+
+The runtime persists admission before acknowledging cloud events and recovers
+lost acknowledgements before submitting terminal results. Command/message IDs
+remain stable across interrupted submission. Completion is correlated with the
+admitted turn, and output is bounded. Queued work is revision-fenced; admitted
+runs retain their saved settings. Notification destinations are captured and
+validated against the registered rule.
+
+Cloud-machine actions use normal account-bound, idempotent workspace creation.
+The local history entry records the handoff and links to the cloud session; its
+completion means launch accepted, not that the remote coding task finished.
+Uncertain launches retain cancellation state. Cancellation durably fences future
+creation for that launch key and pauses an existing workspace using normal
+lifecycle control; it does not delete the workspace or its data. Small cancellation
+tombstones remain permanently, independently of event/outbox retention; pending
+cancellation work is bounded per account.
+
+Host bounds include 100 definitions, 20 concurrent runs per rule, 100 active runs,
+2,000 retained records, an 8 MiB store and seven-day terminal retention. Cloud
+admission also enforces bounded retained records/bytes, reserves room for
+completion and uses expiring retry leases. No existing legacy automation database
+is imported or modified automatically.
 
 ## Validation
 
-- `cargo check -p zuse-engine -p zuse-mcp`
-- `cargo test -p zuse-engine --lib automations`
-- `cargo test -p zuse-engine --test automations`
-- `cargo check -p zuse-ui` (requires the native Linux development packages listed
-  in `internal-docs/development.md`)
+```sh
+cargo test -p zuse-automations
+cargo test -p zuse-engine --lib automation
+cargo test -p zuse-engine --test automations
+cargo test -p zuse-cloud-runtime --features engine automations::tests
+cargo check -p zuse-cli -p zuse-cloud-api -p zuse-cloud-guest
+cargo check -p zuse-ui
+```
 
-Tests cover cron validation/timezones/DST, run-once cursors, event filters,
-deduplication, rate/concurrency decisions, atomic storage/restart/corruption,
-revision and host checks, interrupted admission replay, held-work cancellation,
-and a real engine-to-mock-harness run across restart.
-Native compilation does not establish visual or physical desktop acceptance.
+Cloud integration tests are opt-in and require a disposable localhost Postgres
+instance. They create isolated schemas; use `ZUSE_CLOUD_TEST_DATABASE_URL` and run
+`cargo test -p zuse-cloud --lib runtime::automations::tests -- --ignored`. Provider calls
+use local HTTP mocks. These tests do not send real Slack messages or email.
+Native compilation does not establish physical desktop acceptance, and mocked
+provider tests do not establish live OAuth, event subscription or deployment
+readiness.

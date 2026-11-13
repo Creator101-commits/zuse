@@ -13369,18 +13369,16 @@ impl Shell {
         if let Some((project, _)) = self.space_menu.as_open().cloned() {
             match event.keystroke.key.as_str() {
                 "escape" => self.close_space_menu(cx),
-                "up" => self.space_menu_active = (self.space_menu_active + 3) % 4,
-                "down" => self.space_menu_active = (self.space_menu_active + 1) % 4,
-                "home" => self.space_menu_active = 0,
-                "end" => self.space_menu_active = 3,
+                "up" => self.space_menu_active=(self.space_menu_active+4)%5,
+                "down" => self.space_menu_active=(self.space_menu_active+1)%5,
+                "home" => self.space_menu_active=0,
+                "end" => self.space_menu_active=4,
                 "enter" | "space" => match self.space_menu_active {
-                    0 => self.open_rename_space(project, cx),
-                    1 => self.open_project_archives(project, window, cx),
-                    2 => self.open_usage(Some(project), true, cx),
-                    _ => {
-                        self.close_space_menu(cx);
-                        self.delete_space_confirm = Some(project);
-                    }
+                    0 => self.open_rename_space(project,cx),
+                    1 => self.open_project_archives(project,window,cx),
+                    2 => self.open_usage(Some(project),true,cx),
+                    3 => self.open_automations(project,cx),
+                    _ => {self.close_space_menu(cx);self.delete_space_confirm=Some(project);},
                 },
                 _ => return,
             }
@@ -21809,6 +21807,7 @@ impl Shell {
             None => self.close_settings(cx),
         }
         match route {
+            "automations" => self.fixture_automations(variant, cx),
             "settings/plugins" => settings::plugins::fixture_seed(self.state.clone(), variant, cx),
             "settings/providers" => {
                 let state = self.state.clone();

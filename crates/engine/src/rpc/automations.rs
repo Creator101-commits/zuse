@@ -32,7 +32,12 @@ impl EngineRpc {
             }
             a::GET => {
                 let p: Id = parse_params(params)?;
-                RpcReply::value(&service.get(&p.id).map_err(fail)?)
+                let mut value = serde_json::to_value(service.get(&p.id).map_err(fail)?)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                if let Some(hook) = service.hook(&p.id) {
+                    value["webhook"] = serde_json::json!({"url":hook.url,"token":hook.token});
+                }
+                RpcReply::value(&value)
             }
             a::SAVE => {
                 let p: a::AutomationSave = parse_params(params)?;
@@ -86,14 +91,8 @@ impl EngineRpc {
                 let p: P = parse_params(params)?;
                 RpcReply::value(&service.cancel(&p.run_id).await.map_err(fail)?)
             }
-            a::CAPABILITIES => RpcReply::value(
-                &serde_json::json!({"environment":"host","schedules":true,"eventDispatch":true,"publicWebhookIngress":false,"cloudWake":false,"cloudMachines":false,"networkIsolation":false,"spendLimits":false,"mcpSelection":false,"systemIdentity":false,"emailNotifications":false,"slackNotifications":false}),
-            ),
-            a::TEMPLATES => RpcReply::value(&serde_json::json!([
-                {"id":"daily-review","name":"Daily code review","description":"Review recent changes for bugs and missing tests.","action":"code_scan","prompt":"Review recent commits. Identify actionable bugs and missing tests, with file references. Do not modify files.","trigger":{"_tag":"schedule","cron":"0 9 * * MON-FRI","timezone":"UTC"}},
-                {"id":"issue-triage","name":"Issue triage","description":"Investigate a new GitHub issue and suggest next steps.","action":"new_session","prompt":"Investigate the issue described in the trigger evidence. Locate the relevant code, summarize the cause and suggest a focused fix.","trigger":{"_tag":"github","events":["issues"],"repositories":[],"actions":["opened"]}},
-                {"id":"manual-task","name":"Reusable task","description":"Run a saved prompt in a fresh project session.","action":"new_session","prompt":"Review this project and report the most useful next steps.","trigger":{"_tag":"manual"}}
-            ])),
+            a::CAPABILITIES => RpcReply::value(&service.capabilities()),
+            a::TEMPLATES => RpcReply::value(&zuse_automations::templates()),
             _ => Err(RpcError::BadParams("Unknown automation method".into())),
         }
     }

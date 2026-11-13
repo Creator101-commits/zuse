@@ -16,6 +16,8 @@ pub struct State {
     pub definitions: BTreeMap<String, Automation>,
     pub cursors: BTreeMap<String, Vec<Option<i64>>>,
     pub runs: Vec<StoredRun>,
+    #[serde(default)]
+    pub cloud_receipts: BTreeMap<String, CloudReceipt>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StoredRun {
@@ -24,10 +26,34 @@ pub struct StoredRun {
     pub event: AutomationDispatch,
     pub command: Option<SessionCommandEntry>,
     pub journal_seq: u64,
+    #[serde(default)]
+    pub cloud_launch_pending: bool,
+    #[serde(default)]
+    pub cloud_owner: Option<String>,
+    #[serde(default)]
+    pub cloud_attempts: u32,
+    #[serde(default)]
+    pub cloud_retry_at: i64,
+    #[serde(default)]
+    pub notification_sent: bool,
+    #[serde(default)]
+    pub notification_delivered: Vec<String>,
+    #[serde(default)]
+    pub notification_attempts: u32,
+    #[serde(default)]
+    pub notification_retry_at: i64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CloudReceipt {
+    pub run_id: String,
+    pub result_sent: bool,
+    #[serde(default)]
+    pub acknowledged: bool,
 }
 pub struct Store {
     path: PathBuf,
     state: Mutex<State>,
+    changes: tokio::sync::watch::Sender<u64>,
 }
 impl Store {
     pub fn open(root: &Path) -> Result<Self, String> {
@@ -51,7 +77,11 @@ impl Store {
         Ok(Self {
             path,
             state: Mutex::new(state),
+            changes: tokio::sync::watch::channel(0).0,
         })
+    }
+    pub fn watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
     }
     pub fn read(&self) -> State {
         self.state
@@ -71,6 +101,10 @@ impl Store {
                     .finished_at
                     .is_none_or(|at| at >= crate::now_ms() - RETENTION_MS)
         });
+        let retained: std::collections::HashSet<_> =
+            next.runs.iter().map(|r| r.view.id.clone()).collect();
+        next.cloud_receipts
+            .retain(|_, r| retained.contains(&r.run_id));
         let value = f(&mut next)?;
         if next.definitions.len() > 100 || next.runs.len() > MAX_RECORDS {
             return Err("Automation capacity reached; retry after retained receipts expire".into());
@@ -92,6 +126,7 @@ impl Store {
         std::fs::File::open(parent)
             .and_then(|f| f.sync_all())
             .map_err(|e| e.to_string())?;
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
         Ok(value)
     }
 }

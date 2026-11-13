@@ -48,6 +48,8 @@ fn config(project: &str) -> AutomationConfig {
         },
         queue: Default::default(),
         rate_limit: Default::default(),
+        notifications: vec![],
+        cloud_machine: None,
     }
 }
 fn event(id: &str, request: &str) -> AutomationDispatch {

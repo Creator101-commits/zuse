@@ -1368,7 +1368,7 @@ impl Tools {
                 });
             return Ok(
                 json!({"projectId":space.id,"automations":rows,"capabilities":capabilities,"templates":templates,
-                "configExample":a::AutomationConfig {project_id:space.id,name:"Daily review".into(),description:String::new(),enabled:true,triggers:vec![a::AutomationTrigger::Schedule {cron:"0 9 * * MON-FRI".into(),timezone:"UTC".into(),once_at:None}],action:a::AutomationAction::CodeScan,session_id:None,prompt:"Review recent commits for bugs. Report findings without changing files.".into(),agent,queue:Default::default(),rate_limit:Default::default()}}),
+                "configExample":a::AutomationConfig {project_id:space.id,name:"Daily review".into(),description:String::new(),enabled:true,triggers:vec![a::AutomationTrigger::Schedule {cron:"0 9 * * MON-FRI".into(),timezone:"UTC".into(),once_at:None}],action:a::AutomationAction::CodeScan,session_id:None,prompt:"Review recent commits for bugs. Report findings without changing files.".into(),agent,queue:Default::default(),rate_limit:Default::default(),notifications:vec![],cloud_machine:None}}),
             );
         }
         let id = args["id"].as_str();
@@ -2780,6 +2780,92 @@ mod tests {
     fn tools(world: Arc<World>, origin: Origin) -> Tools {
         let client = memory_client(world);
         Tools::new(Arc::new(Zuse::with_client(client, origin)))
+    }
+
+    #[tokio::test]
+    async fn automation_tools_fence_project_and_side_chat_before_mutation() {
+        use zuse_protocol::automation as a;
+        struct AutomationWorld {
+            world: World,
+            calls: Mutex<Vec<(String, Value)>>,
+        }
+        #[async_trait]
+        impl RpcService for AutomationWorld {
+            async fn handle(&self, method: &str, params: Value) -> Result<RpcReply, RpcError> {
+                if a::handles(method) {
+                    self.calls.lock().unwrap().push((method.into(), params));
+                    return Ok(RpcReply::Value(match method {
+                        a::LIST => json!([]),
+                        a::CAPABILITIES => json!({"schedules":true}),
+                        a::TEMPLATES => json!([]),
+                        _ => json!({"saved":true}),
+                    }));
+                }
+                self.world.handle(method, params).await
+            }
+        }
+        let world = Arc::new(AutomationWorld {
+            world: World {
+                beta_parent: Some("chat-alpha-1".into()),
+                ..Default::default()
+            },
+            calls: Default::default(),
+        });
+        let make = |chat: Option<&str>| {
+            Tools::new(Arc::new(Zuse::with_client(
+                memory_client(world.clone()),
+                Origin {
+                    chat_id: chat.map(str::to_owned),
+                    device_id: Some("dev-local".into()),
+                },
+            )))
+        };
+        let parent = make(Some("chat-alpha-1"));
+        let catalog = parent.call("automation_catalog", json!({})).await.unwrap();
+        assert_eq!(catalog["configExample"]["projectId"], "space-1");
+        assert_eq!(catalog["configExample"]["agent"]["model"], "opus");
+        world.calls.lock().unwrap().clear();
+        assert!(
+            parent
+                .call("automation_catalog", json!({"project":"space-remote"}))
+                .await
+                .unwrap_err()
+                .contains("current project")
+        );
+        assert!(
+            make(Some("chat-beta-2"))
+                .call("automation_catalog", json!({}))
+                .await
+                .unwrap_err()
+                .contains("Side chats")
+        );
+        assert!(
+            make(None)
+                .call("automation_catalog", json!({}))
+                .await
+                .unwrap_err()
+                .contains("project is required")
+        );
+        let mut config = catalog["configExample"].clone();
+        config["projectId"] = json!("space-remote");
+        assert!(
+            parent
+                .call("automation_save", json!({"configJson":config.to_string()}))
+                .await
+                .unwrap_err()
+                .contains("current project")
+        );
+        assert!(world.calls.lock().unwrap().is_empty());
+        config["projectId"] = json!("space-1");
+        parent
+            .call("automation_save", json!({"configJson":config.to_string()}))
+            .await
+            .unwrap();
+        let calls = world.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, a::SAVE);
+        assert_eq!(calls[0].1["targetDeviceId"], "dev-local");
+        assert_eq!(calls[0].1["config"]["projectId"], "space-1");
     }
 
     #[tokio::test]

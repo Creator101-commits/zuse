@@ -309,6 +309,10 @@ impl RuntimeControl {
             .pool
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
+        if body.idempotency_key.starts_with("automation:") {
+            self.automation_launch_fence(&mut tx, owner, &body.idempotency_key)
+                .await?;
+        }
         let facts = if batched {
             Some(
                 self.read_admission_batch_tx(&mut tx, access, &body, now)

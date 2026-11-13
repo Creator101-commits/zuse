@@ -312,6 +312,35 @@ impl EngineCore {
         edge: Option<EdgeConfig>,
         lock: InstanceLock,
     ) -> Result<Self, EngineError> {
+        Self::assemble_profile_locked(profile, registry, default_harness, edge, lock, None)
+    }
+
+    /// Hosted automation schedules are disabled locally before any worker starts.
+    pub fn assemble_hosted(
+        profile: EngineProfile,
+        registry: Arc<HarnessRegistry>,
+        default_harness: HarnessId,
+        lock: InstanceLock,
+        automation_thread: Option<&str>,
+    ) -> Result<Self, EngineError> {
+        Self::assemble_profile_locked(
+            profile,
+            registry,
+            default_harness,
+            None,
+            lock,
+            automation_thread,
+        )
+    }
+
+    fn assemble_profile_locked(
+        profile: EngineProfile,
+        registry: Arc<HarnessRegistry>,
+        default_harness: HarnessId,
+        edge: Option<EdgeConfig>,
+        lock: InstanceLock,
+        automation_thread: Option<&str>,
+    ) -> Result<Self, EngineError> {
         let data_dir = profile.device_root();
         std::fs::create_dir_all(data_dir)?;
         let legacy_uploads_root = profile.claim_legacy_uploads_root()?;
@@ -680,6 +709,9 @@ impl EngineCore {
             cloud_mirror_reconcile: std::sync::Mutex::new(None),
             _instance_lock: lock,
         };
+        if let Some(thread) = automation_thread {
+            core.automations.set_hosted(thread);
+        }
         core.automations.start();
         Ok(core)
     }
@@ -690,6 +722,10 @@ impl EngineCore {
 
     /// Attach the auth service (before building the RPC service / relays).
     pub fn set_auth(&self, auth: Auth) {
+        self.automations.set_cloud_identity(
+            cloud::identity::CloudIdentity::workspace(auth.clone())
+                .with_account(Some(self.account.clone())),
+        );
         if tokio::runtime::Handle::try_current().is_ok() {
             let mut task = self
                 .cloud_mirror_reconcile

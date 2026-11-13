@@ -15,6 +15,7 @@ mod github_pull_request_links;
 mod machine_setup;
 mod recreations;
 mod task_commands;
+mod automations;
 use crate::{
     access::{self, Access, AccessKind},
     archive,
@@ -236,6 +237,7 @@ pub fn router(state: AppState, origins: Vec<HeaderValue>) -> Router {
                 async move { account_events::upgrade(state, headers, ws, origins).await }
             }),
         )
+        .merge(automations::routes())
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
         .route("/v1/environments", get(environments))
