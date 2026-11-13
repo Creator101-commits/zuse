@@ -1,1066 +1,649 @@
-//! Project automations: the manager (list, readiness, templates), run
-//! history, and the compact section on the session card. The editor lives
-//! in `editor.rs`; wording lives in `format.rs`.
+//! The Automations page, ported from the automations PR's
+//! `automations-page.tsx`, `automation-history.tsx` and
+//! `automation-agent-dialog.tsx`: a main-area library with templates, a run
+//! history sheet, an agent dialog and the delete confirmation. The editor
+//! sheet lives in `editor.rs`; wording in `format.rs`; shared controls in
+//! `controls.rs`.
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use zuse_protocol::automation as a;
+use zuse_protocol::HarnessId;
+mod controls;
 mod editor;
 mod format;
+use controls::{NoticeTone, Variant};
 use editor::Editor;
-use format::Tone;
 
-const MANAGER_WIDTH: f32 = 720.0;
-/// Rows listed on the session card before "Manage automations".
-const SESSION_CARD_ROWS: usize = 5;
+/// Endpoint triggers whose URL and token the user copies after creating.
+const ENDPOINT_TRIGGERS: &[&str] = &["webhook", "security_scan", "snapshot_build"];
+const AGENT_EXAMPLES: &[&str] = &[
+    "Every weekday at 9, summarize open pull requests that need review.",
+    "When a check run fails on main, investigate and propose a fix.",
+    "When someone mentions the bot in Slack, triage the report in the thread.",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Pending {
+    Toggle,
+    Run,
+    Open,
+    Delete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum AgentIntent {
+    Generate,
+    Suggest,
+}
+
+pub(super) struct HistorySheet {
+    automation: a::Automation,
+    runs: Option<Vec<a::AutomationRun>>,
+    error: Option<String>,
+    cancelling: HashSet<String>,
+    scroll: gpui::ScrollHandle,
+    _poll: Option<Task<()>>,
+}
+
+pub(super) struct AgentDialog {
+    intent: AgentIntent,
+    project: Option<String>,
+    input: Entity<ComposerInput>,
+    error: Option<String>,
+    _subscription: Subscription,
+}
 
 #[derive(Default)]
 pub(super) struct AutomationsUi {
+    /// The project new automations belong to, and its host device.
     project: Option<(String, String)>,
-    rows: Vec<a::Automation>,
-    error: Option<String>,
-    loading: bool,
-    loaded: bool,
-    manager: bool,
-    filter: usize,
+    /// The project the page was asked to show (a project menu entry).
+    requested: Option<String>,
+    /// `None` while the first list loads.
+    rows: Option<Vec<a::Automation>>,
+    load_error: Option<String>,
+    retrying: bool,
     capabilities: serde_json::Value,
     templates: Vec<serde_json::Value>,
-    request_task: Option<Task<()>>,
-    hook_task: Option<Task<()>>,
-    history_task: Option<Task<()>>,
-    flash_task: Option<Task<()>>,
-    request_generation: u64,
-    editor_generation: u64,
-    history_generation: u64,
-    history_loading: bool,
-    expanded_runs: HashSet<String>,
-    /// A short confirmation beside one row ("Run started").
-    flash: Option<(String, SharedString)>,
-    mutation_task: Option<Task<()>>,
-    busy: bool,
+    category: String,
+    search: Option<Entity<ComposerInput>>,
+    selects: HashMap<SharedString, crate::settings::widgets::SelectState>,
+    pending: HashMap<String, Pending>,
+    run_requests: HashMap<String, String>,
+    new_menu: popover::Popup<()>,
+    row_menu: popover::Popup<String>,
     editor: Option<Editor>,
-    history: Option<(a::Automation, Vec<a::AutomationRun>)>,
+    history: Option<HistorySheet>,
+    agent: Option<AgentDialog>,
+    delete: Option<a::Automation>,
+    load_generation: u64,
+    page_scroll: gpui::ScrollHandle,
+    load_task: Option<Task<()>>,
+    poll_task: Option<Task<()>>,
+    tasks: HashMap<String, Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn harness_label(config: &a::AutomationConfig) -> &'static str {
+    crate::pickers::harness_display_name(config.agent.harness.clone())
+}
+
+fn provider_label(id: &str) -> String {
+    let mut chars = id.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default()
+}
+
+fn friendly(error: impl std::fmt::Display) -> String {
+    let raw = error.to_string();
+    let mut text = raw.trim();
+    while let Some((head, tail)) = text.split_once(": ")
+        && !head.is_empty()
+        && !head.contains(char::is_whitespace)
+    {
+        text = tail.trim();
+    }
+    text.to_owned()
+}
+
+fn info_color() -> gpui::Hsla {
+    gpui::rgb(0x60a5fa).into()
 }
 
 impl Shell {
-    pub(super) fn refresh_automations(
-        &mut self,
-        project: String,
-        device: String,
-        cx: &mut Context<Self>,
-    ) {
-        if self.automations.project.as_ref() != Some(&(project.clone(), device.clone())) {
-            self.automations.rows.clear();
-            self.automations.loaded = false;
-            self.automations.capabilities = serde_json::Value::Null;
-            self.automations.templates.clear();
-        }
-        self.automations.request_generation = self.automations.request_generation.wrapping_add(1);
-        let generation = self.automations.request_generation;
-        self.automations.project = Some((project.clone(), device.clone()));
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.automations.error = Some("Zuse isn't connected to its engine yet.".into());
-            self.automations.loading = false;
-            cx.notify();
-            return;
-        };
-        self.automations.loading = true;
-        self.automations.error = None;
-        self.automations.request_task = Some(cx.spawn(async move |this, cx| {
-            let result = futures::try_join!(
-                engine.client().call_as::<Vec<a::Automation>>(
-                    a::LIST,
-                    serde_json::json!({"projectId":project,"targetDeviceId":device})
-                ),
-                engine.client().call(
-                    a::CAPABILITIES,
-                    serde_json::json!({"targetDeviceId":device})
-                ),
-                engine.client().call_as::<Vec<serde_json::Value>>(
-                    a::TEMPLATES,
-                    serde_json::json!({"targetDeviceId":device})
-                ),
-            );
-            let _ = this.update(cx, |shell, cx| {
-                if shell.automations.request_generation != generation
-                    || shell.automations.project.as_ref() != Some(&(project, device))
-                {
-                    return;
-                }
-                shell.automations.loading = false;
-                match result {
-                    Ok((mut rows, capabilities, templates)) => {
-                        rows.sort_by(|a, b| {
-                            b.config
-                                .enabled
-                                .cmp(&a.config.enabled)
-                                .then_with(|| a.config.name.cmp(&b.config.name))
-                        });
-                        shell.automations.rows = rows;
-                        shell.automations.capabilities = capabilities;
-                        shell.automations.templates = templates;
-                        shell.automations.loaded = true;
-                    }
-                    Err(e) => shell.automations.error = Some(e.to_string()),
-                }
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
+    // ── Navigation ──────────────────────────────────────────────────────
 
-    pub(in crate::shell) fn open_automations(&mut self, project: String, cx: &mut Context<Self>) {
-        let Some(space) = self.state.read(cx).space_row(&project).cloned() else {
-            return;
-        };
+    /// The sidebar's Automations entry (and a project menu's): the library
+    /// in the main area, scoped to `project` when given.
+    pub(crate) fn open_automations_page(&mut self, project: Option<String>, cx: &mut Context<Self>) {
+        self.command_palette = None;
+        self.set_voice_stage_open(false, cx);
         self.close_space_menu(cx);
         self.close_session_info_overlay(cx);
-        self.automations.editor_generation = self.automations.editor_generation.wrapping_add(1);
-        self.automations.history_generation = self.automations.history_generation.wrapping_add(1);
-        self.automations.hook_task = None;
-        self.automations.manager = true;
-        self.automations.filter = 0;
-        self.automations.editor = None;
-        self.automations.history = None;
-        self.refresh_automations(project, space.device_id, cx);
-    }
-
-    fn render_automation_manager(
-        &mut self,
-        viewport: gpui::Size<Pixels>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = Theme::of(cx).clone();
-        let name = self
-            .automations
-            .project
-            .as_ref()
-            .and_then(|(id, _)| self.state.read(cx).space_row(id))
-            .map(|s| s.name.clone().unwrap_or_else(|| s.path.clone()))
-            .unwrap_or_else(|| "Project".into());
-        let header = modal_header(
-            &theme,
-            "Automations",
-            &name,
-            None,
-            vec![
-                Some(
-                    icon_button(&theme, "automations-refresh", icons::REFRESH, "Refresh")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some((project, device)) = this.automations.project.clone() {
-                                this.refresh_automations(project, device, cx);
-                            }
-                        }))
-                        .into_any_element(),
-                ),
-                (!self.automations.rows.is_empty()).then(|| {
-                    popover::btn_primary(&theme, "New automation")
-                        .id("automations-new")
-                        .on_click(cx.listener(|this, _, _, cx| this.edit_automation(None, cx)))
-                        .into_any_element()
-                }),
-                Some(
-                    icon_button(&theme, "automations-manager-close", icons::CLOSE, "Close")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.automations.manager = false;
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                ),
-            ],
-        );
-        let readiness = self.automation_readiness(&theme, cx);
-        let list = self.render_automation_list(&theme, cx);
-        let card = modal_card(&theme, MANAGER_WIDTH, viewport)
-            .id("automations-manager-card")
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.automations.manager = false;
-                    cx.notify();
-                }
-            }))
-            .child(header)
-            .child(readiness)
-            .when_some(self.automations.error.clone(), |card, e| {
-                card.child(crate::settings::widgets::error_strip(&theme, e).mt(px(0.0)))
-            })
-            .child(
-                div()
-                    .id("automations-manager-scroll")
-                    .max_h(viewport.height - px(240.0))
-                    .overflow_y_scroll()
-                    .child(list),
-            );
-        popover::modal("automations-manager", viewport, card.into_any_element())
-    }
-
-    /// The session card's compact section: each automation with its next
-    /// run, a hover "Run now", and a way into the manager.
-    pub(super) fn render_session_automations(
-        &mut self,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let Some(chat) = self.state.read(cx).selected_chat_row().cloned() else {
-            return vec![];
-        };
-        let Some(project) = chat.space_id.clone() else {
-            return vec![];
-        };
-        let device = chat.device_id.clone();
-        if !self.automations.manager
-            && self.automations.editor.is_none()
-            && self.automations.history.is_none()
-            && self.automations.project.as_ref() != Some(&(project.clone(), device.clone()))
-        {
-            self.refresh_automations(project.clone(), device.clone(), cx);
+        if project.is_some() {
+            self.automations.requested = project;
         }
-        if self.automations.project.as_ref() != Some(&(project.clone(), device)) {
-            return vec![];
+        self.set_route(Route::Automations, cx);
+        self.close_user_menu(cx);
+        self.close_chat_menu(cx);
+        if self.nav.current() != &NavEntry::Automations {
+            self.nav.push(NavEntry::Automations);
         }
-        let count = self.automations.rows.len();
-        let active = self
-            .automations
-            .rows
-            .iter()
-            .filter(|a| a.config.enabled)
-            .count();
-        let (header, open) = self.session_info_section(
-            "automations",
-            false,
-            super::session_info::row_glyph(icons::MAGIC_STICK_3, theme),
-            "Automations",
-            (count > 0).then(|| SharedString::from(format!("{active}/{count} on"))),
-            theme,
-            cx,
-        );
-        let mut rows = vec![header];
-        if !open {
-            return rows;
-        }
-        if self.automations.loading && !self.automations.loaded {
-            rows.push(
-                super::session_info::sub_row(theme)
-                    .py(px(4.0))
-                    .child("Loading automations…")
-                    .into_any_element(),
-            );
-            return rows;
-        }
-        if let Some(error) = self.automations.error.clone() {
-            rows.push(
-                super::session_info::sub_row(theme)
-                    .py(px(4.0))
-                    .text_color(theme.danger)
-                    .child(SharedString::from(error))
-                    .into_any_element(),
-            );
-        }
-        let now = chrono::Utc::now().timestamp_millis();
-        for automation in self
-            .automations
-            .rows
-            .iter()
-            .take(SESSION_CARD_ROWS)
-            .cloned()
-        {
-            let kind = automation
-                .config
-                .triggers
-                .first()
-                .map(format::trigger_kind)
-                .unwrap_or("manual");
-            let group = SharedString::from(format!("session-automation-group-{}", automation.id));
-            let meta: SharedString = if !automation.config.enabled {
-                "Paused".into()
-            } else if let Some((id, flash)) = &self.automations.flash
-                && *id == automation.id
-            {
-                flash.clone()
-            } else {
-                automation
-                    .next_run_at
-                    .map(|at| format::relative(at, now))
-                    .unwrap_or_default()
-                    .into()
-            };
-            let edit = automation.clone();
-            let run_id = automation.id.clone();
-            rows.push(
-                super::session_info::action_row(
-                    theme,
-                    SharedString::from(format!("session-automation-{}", automation.id)),
-                )
-                .group(group.clone())
-                .tooltip(crate::settings::widgets::text_tooltip(
-                    automation
-                        .config
-                        .triggers
-                        .first()
-                        .map(format::describe_trigger)
-                        .unwrap_or_default(),
-                ))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.close_session_info_overlay(cx);
-                    this.edit_automation(Some(edit.clone()), cx);
-                }))
-                .child(popover::picker_icon_slot(
-                    icon(format::trigger_icon(kind))
-                        .size(px(16.0))
-                        .text_color(if automation.config.enabled {
-                            theme.text_muted
-                        } else {
-                            theme.text_muted.opacity(0.5)
-                        })
-                        .into_any_element(),
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .when(!automation.config.enabled, |el| {
-                            el.text_color(theme.text_muted)
-                        })
-                        .child(SharedString::from(automation.config.name.clone())),
-                )
-                .child(
-                    super::session_info::row_meta(theme)
-                        .group_hover(group.clone(), |s| s.invisible())
-                        .child(meta),
-                )
-                .when(automation.config.enabled, |row| {
-                    row.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "session-automation-run-{run_id}"
-                            )))
-                            .size(px(20.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(5.0))
-                            .invisible()
-                            .group_hover(group, |s| s.visible())
-                            .hover(|s| s.bg(crate::theme::ink(0.08)))
-                            .tooltip(crate::settings::widgets::text_tooltip("Run now"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.run_automation_now(run_id.clone(), cx);
-                            }))
-                            .child(
-                                icon(icons::ACTION_PLAY)
-                                    .size(px(12.0))
-                                    .text_color(theme.text_muted),
-                            ),
-                    )
-                })
-                .into_any_element(),
-            );
-        }
-        let manage_project = project.clone();
-        let (glyph, title) = if count == 0 {
-            (icons::PLUS, "New automation")
-        } else if count > SESSION_CARD_ROWS {
-            (icons::LIST, "Show all automations")
-        } else {
-            (icons::SETTINGS_MINIMALISTIC, "Manage automations")
-        };
-        rows.push(
-            super::session_info::action_row(theme, "session-automations-manage")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_automations(manage_project.clone(), cx);
-                    if count == 0 {
-                        this.edit_automation(None, cx);
-                    }
-                }))
-                .child(popover::picker_icon_slot(super::session_info::row_glyph(
-                    glyph, theme,
-                )))
-                .child(div().flex_1().text_color(theme.text_muted).child(title))
-                .into_any_element(),
-        );
-        rows
-    }
-
-    /// The manager's list, filter tabs, empty state or loading skeleton.
-    fn render_automation_list(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        if self.automations.loading && !self.automations.loaded {
-            return popover::skeleton_rows("automations-loading", theme, 3, cx.entity_id(), cx);
-        }
-        if self.automations.rows.is_empty() {
-            return self.render_automation_empty(theme, cx);
-        }
-        let now = chrono::Utc::now().timestamp_millis();
-        let active = self
-            .automations
-            .rows
-            .iter()
-            .filter(|a| a.config.enabled)
-            .count();
-        let paused = self.automations.rows.len() - active;
-        let filter = self.automations.filter;
-        let tabs = segmented(
-            theme,
-            "automation-filter",
-            &[
-                ("All", Some(self.automations.rows.len())),
-                ("Active", Some(active)),
-                ("Paused", Some(paused)),
-            ],
-            filter,
-            cx.listener(|this, index: &usize, _, cx| {
-                this.automations.filter = *index;
-                cx.notify();
-            }),
-        );
-        let visible: Vec<a::Automation> = self
-            .automations
-            .rows
-            .iter()
-            .filter(|a| match filter {
-                1 => a.config.enabled,
-                2 => !a.config.enabled,
-                _ => true,
-            })
-            .cloned()
-            .collect();
-        let mut list = div().flex().flex_col().gap(px(2.0));
-        if visible.is_empty() {
-            list = list.child(
-                div()
-                    .py(px(24.0))
-                    .flex()
-                    .justify_center()
-                    .text_size(crate::typography::text_sm())
-                    .text_color(theme.text_muted)
-                    .child(if filter == 1 {
-                        "No active automations"
-                    } else {
-                        "No paused automations"
-                    }),
-            );
-        }
-        for automation in visible {
-            list = list.child(self.render_automation_row(&automation, now, theme, cx));
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(tabs)
-            .child(list)
-            .into_any_element()
-    }
-
-    fn render_automation_row(
-        &self,
-        automation: &a::Automation,
-        now: i64,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let config = &automation.config;
-        let kind = config
-            .triggers
-            .first()
-            .map(format::trigger_kind)
-            .unwrap_or("manual");
-        let mut meta: Vec<AnyElement> = Vec::new();
-        if let Some(trigger) = config.triggers.first() {
-            let extra = config.triggers.len().saturating_sub(1);
-            let text = if extra > 0 {
-                format!("{} +{extra}", format::describe_trigger(trigger))
-            } else {
-                format::describe_trigger(trigger)
-            };
-            meta.push(SharedString::from(text).into_any_element());
-        }
-        meta.push(SharedString::from(format::action_title(config.action)).into_any_element());
-        if config.enabled
-            && let Some(at) = automation.next_run_at
-        {
-            meta.push(
-                div()
-                    .id(SharedString::from(format!(
-                        "automation-next-{}",
-                        automation.id
-                    )))
-                    .tooltip(crate::settings::widgets::text_tooltip(format::absolute(at)))
-                    .child(SharedString::from(format!(
-                        "Next {}",
-                        format::relative(at, now)
-                    )))
-                    .into_any_element(),
-            );
-        }
-        if config.cloud_machine.is_some() {
-            meta.push(SharedString::from("Cloud machine").into_any_element());
-        }
-        let flash = self
-            .automations
-            .flash
-            .as_ref()
-            .filter(|(id, _)| *id == automation.id)
-            .map(|(_, text)| text.clone());
-        let enabled = config.enabled;
-        let busy = self.automations.busy;
-        let edit = automation.clone();
-        let history = automation.clone();
-        let toggle = automation.clone();
-        let run_id = automation.id.clone();
-        let wash = theme.ink(0.04);
-        div()
-            .id(SharedString::from(format!(
-                "automation-row-{}",
-                automation.id
-            )))
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .px(px(10.0))
-            .py(px(10.0))
-            .rounded(px(10.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(wash))
-            .role(gpui::Role::Button)
-            .aria_label(SharedString::from(format!("Edit {}", config.name)))
-            .on_click(
-                cx.listener(move |this, _, _, cx| this.edit_automation(Some(edit.clone()), cx)),
-            )
-            .child(icon_tile(theme, format::trigger_icon(kind), enabled))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .min_w_0()
-                            .child(
-                                crate::settings::widgets::row_title(
-                                    theme,
-                                    SharedString::from(config.name.clone()),
-                                )
-                                .truncate()
-                                .when(!enabled, |el| el.text_color(theme.text_muted)),
-                            )
-                            .when(!enabled, |el| el.child(pill(theme, "Paused", Tone::Muted))),
-                    )
-                    .child(crate::settings::widgets::meta_line(theme, meta)),
-            )
-            .when_some(flash, |row, flash| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_size(crate::typography::text_xs())
-                        .text_color(theme.success)
-                        .child(flash),
-                )
-            })
-            .child(
-                icon_button(
-                    theme,
-                    format!("automation-run-{run_id}"),
-                    icons::ACTION_PLAY,
-                    "Run now",
-                )
-                .when(!enabled || busy, |b| b.opacity(0.4).cursor_default())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if enabled {
-                        this.run_automation_now(run_id.clone(), cx);
-                    }
-                })),
-            )
-            .child(
-                icon_button(
-                    theme,
-                    format!("automation-history-{}", history.id),
-                    icons::HISTORY,
-                    "Run history",
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.load_automation_history(history.clone(), cx)
-                })),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "automation-toggle-{}",
-                        toggle.id
-                    )))
-                    .flex_none()
-                    .pl(px(4.0))
-                    .role(gpui::Role::Switch)
-                    .aria_label(if enabled {
-                        "Pause automation"
-                    } else {
-                        "Enable automation"
-                    })
-                    .aria_toggled(if enabled {
-                        gpui::Toggled::True
-                    } else {
-                        gpui::Toggled::False
-                    })
-                    .tooltip(crate::settings::widgets::text_tooltip(if enabled {
-                        "Pause"
-                    } else {
-                        "Enable"
-                    }))
-                    .child(crate::settings::widgets::toggle_switch(
-                        theme,
-                        enabled,
-                        format!("automation-{}", toggle.id),
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_automation(&toggle, cx);
-                    })),
-            )
-            .into_any_element()
-    }
-
-    fn render_automation_empty(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let templates: Vec<serde_json::Value> =
-            self.automations.templates.iter().take(4).cloned().collect();
-        let body = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .text_center()
-            .gap(px(8.0))
-            .pt(px(20.0))
-            .pb(px(16.0))
-            .child(
-                div()
-                    .size(px(44.0))
-                    .rounded(px(12.0))
-                    .bg(theme.ink(0.06))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        icon(icons::MAGIC_STICK_3)
-                            .size(px(22.0))
-                            .text_color(theme.text),
-                    ),
-            )
-            .child(
-                div()
-                    .mt(px(4.0))
-                    .text_size(crate::typography::text_md())
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text_strong)
-                    .child("Put recurring work on autopilot"),
-            )
-            .child(
-                div()
-                    .max_w(px(420.0))
-                    .text_size(crate::typography::text_sm())
-                    .text_color(theme.text_muted)
-                    .child(
-                        "Run an agent on a schedule, when Slack or GitHub activity arrives, or \
-                         from a webhook. Every run gets its own session you can open.",
-                    ),
-            )
-            .child(
-                div().mt(px(8.0)).child(
-                    popover::btn_primary(theme, "New automation")
-                        .id("automation-empty-new")
-                        .on_click(cx.listener(|this, _, _, cx| this.edit_automation(None, cx))),
-                ),
-            );
-        let mut column = div().flex().flex_col().child(body.into_any_element());
-        if !templates.is_empty() {
-            column = column
-                .child(
-                    div()
-                        .mt(px(8.0))
-                        .mb(px(8.0))
-                        .flex()
-                        .items_center()
-                        .child(
-                            crate::settings::widgets::section_label(theme, "Popular templates")
-                                .px(px(0.0))
-                                .flex_1(),
-                        )
-                        .child(
-                            button(theme, "Browse all", "automation-empty-browse").on_click(
-                                cx.listener(|this, _, _, cx| this.edit_automation(None, cx)),
-                            ),
-                        ),
-                )
-                .child(self.template_grid(theme, &templates, false, cx));
-        }
-        column.into_any_element()
-    }
-
-    /// Two-column template cards; picking one opens (or fills) the editor.
-    fn template_grid(
-        &self,
-        theme: &Theme,
-        templates: &[serde_json::Value],
-        scratch: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let mut grid = div().flex().flex_wrap().gap(px(10.0));
-        if scratch {
-            grid = grid.child(
-                template_card(
-                    theme,
-                    "automation-template-scratch",
-                    icons::PLUS,
-                    "Start from scratch",
-                    "A blank automation you configure yourself.",
-                    None,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.use_automation_template(None, cx))),
-            );
-        }
-        for template in templates.iter().cloned() {
-            let id = template["id"].as_str().unwrap_or("template").to_owned();
-            let kind = template["trigger"]["_tag"]
-                .as_str()
-                .unwrap_or("manual")
-                .to_owned();
-            let name = template["name"].as_str().unwrap_or("Template").to_owned();
-            let description = template["description"].as_str().unwrap_or("").to_owned();
-            let category = template["category"].as_str().map(str::to_owned);
-            grid = grid.child(
-                template_card(
-                    theme,
-                    format!("automation-template-{id}"),
-                    format::trigger_icon(&kind),
-                    &name,
-                    &description,
-                    category.as_deref(),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.use_automation_template(Some(template.clone()), cx)
-                })),
-            );
-        }
-        grid
-    }
-
-    fn use_automation_template(
-        &mut self,
-        template: Option<serde_json::Value>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.automations.editor.is_none() {
-            self.edit_automation(None, cx);
-        }
-        match template {
-            Some(template) => self.select_automation_template(template, cx),
-            None => self.start_blank_automation(cx),
-        }
-    }
-
-    fn automation_readiness(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
-        let capabilities = &self.automations.capabilities;
-        let hosted = capabilities["environment"] == "cloud" || capabilities["cloudWake"] == true;
-        let teams = capabilities["slackTeams"]
-            .as_array()
-            .map(|teams| {
-                teams
-                    .iter()
-                    .filter_map(|team| team.as_str().or_else(|| team["id"].as_str()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        let (tone, title, detail): (Tone, &str, String) =
-            if self.automations.loading && !self.automations.loaded {
-                (Tone::Muted, "Checking delivery…", String::new())
-            } else if !hosted {
-                (
-                    Tone::Muted,
-                    "Runs on this computer",
-                    "Manual runs and schedules work while Zuse is open. Slack, GitHub and webhook \
-                 triggers need a cloud project."
-                        .into(),
-                )
-            } else if capabilities["cloudWake"] != true {
-                (
-                    Tone::Danger,
-                    "Cloud delivery unavailable",
-                    "Save automations disabled until this project's automation service is ready."
-                        .into(),
-                )
-            } else if capabilities["slackConfigured"] == true && !teams.is_empty() {
-                (
-                    Tone::Success,
-                    "Cloud delivery ready",
-                    format!("Schedules and events can wake this workspace. Slack: {teams}."),
-                )
-            } else {
-                (
-                    Tone::Success,
-                    "Cloud delivery ready",
-                    if capabilities["slackConfigured"] == true {
-                        "Link a Slack workspace to trigger on Slack messages and alerts.".into()
-                    } else {
-                        "Schedules, GitHub and webhooks can wake this workspace.".into()
-                    },
-                )
-            };
-        let connect = capabilities["slackConnectUrl"]
-            .as_str()
-            .filter(|url| url.starts_with("https://") && teams.is_empty())
-            .map(str::to_owned);
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(12.0))
-            .py(px(9.0))
-            .rounded(px(10.0))
-            .bg(theme.ink(0.03))
-            .border_1()
-            .border_color(theme.border)
-            .child(status_dot(theme, tone))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x(px(6.0))
-                    .text_size(crate::typography::text_xs())
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child(SharedString::from(title.to_owned())),
-                    )
-                    .when(!detail.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(detail)),
-                        )
-                    }),
-            )
-            .when_some(connect, |el, url| {
-                el.child(
-                    button(theme, "Connect Slack", "automation-connect-slack")
-                        .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
-                )
-            })
-    }
-
-    fn toggle_automation(&mut self, automation: &a::Automation, cx: &mut Context<Self>) {
-        if self.automations.busy {
-            return;
-        }
-        let mut config = automation.config.clone();
-        config.enabled = !config.enabled;
-        // Flip the switch now; the refresh after saving (or the error
-        // path) reconciles with the host.
-        if let Some(row) = self
-            .automations
-            .rows
-            .iter_mut()
-            .find(|row| row.id == automation.id)
-        {
-            row.config.enabled = config.enabled;
-        }
-        self.automation_operation(
-            a::SAVE,
-            serde_json::json!({"id":automation.id,"expectedRevision":automation.revision,"config":config}),
-            cx,
-        );
-    }
-
-    pub(super) fn run_automation_now(&mut self, id: String, cx: &mut Context<Self>) {
-        self.automations.flash = Some((id.clone(), "Starting…".into()));
-        self.automation_operation(
-            a::RUN,
-            serde_json::json!({"id":id,"requestId":uuid::Uuid::new_v4().to_string()}),
-            cx,
-        );
-    }
-
-    fn set_automation_flash(&mut self, id: String, text: &'static str, cx: &mut Context<Self>) {
-        self.automations.flash = Some((id.clone(), text.into()));
-        self.automations.flash_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(4))
-                .await;
-            let _ = this.update(cx, |shell, cx| {
-                if shell
-                    .automations
-                    .flash
-                    .as_ref()
-                    .is_some_and(|(current, _)| *current == id)
-                {
-                    shell.automations.flash = None;
-                    cx.notify();
-                }
-            });
-        }));
-    }
-
-    fn automation_operation(
-        &mut self,
-        method: &'static str,
-        mut params: serde_json::Value,
-        cx: &mut Context<Self>,
-    ) {
-        if self.automations.busy {
-            return;
-        }
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            if let Some(editor) = self.automations.editor.as_mut() {
-                editor.saving = false;
-                editor.error = Some("Zuse isn't connected to its engine yet.".into());
-            }
-            self.automations.error = Some("Zuse isn't connected to its engine yet.".into());
-            cx.notify();
-            return;
-        };
-        let target = self
-            .automations
-            .editor
-            .as_ref()
-            .map(|e| (e.project.clone(), e.device.clone()))
-            .or_else(|| self.automations.project.clone());
-        let Some((project, device)) = target else {
-            return;
-        };
-        let editor_generation = self.automations.editor_generation;
-        let subject = params["id"].as_str().map(str::to_owned);
-        params["targetDeviceId"] = serde_json::json!(device);
-        self.automations.busy = true;
-        self.automations.mutation_task = Some(cx.spawn(async move |this, cx| {
-            let result = engine.client().call(method, params).await;
-            let _ = this.update(cx, |shell, cx| {
-                shell.automations.busy = false;
-                let current =
-                    shell.automations.project.as_ref() == Some(&(project.clone(), device.clone()));
-                match result {
-                    Ok(value) => {
-                        if shell.automations.editor_generation == editor_generation
-                            && (method == a::SAVE || method == a::DELETE)
-                        {
-                            shell.automations.editor = None;
-                            shell.automations.hook_task = None;
-                        }
-                        if method == a::RUN
-                            && let Some(id) = subject.clone()
-                        {
-                            let skipped = value["status"] == "skipped";
-                            shell.set_automation_flash(
-                                id,
-                                if skipped {
-                                    "Skipped (limit reached)"
-                                } else {
-                                    "Run started"
-                                },
-                                cx,
-                            );
-                        }
-                        if current {
-                            if method == a::CANCEL {
-                                if let Ok(run) = serde_json::from_value::<a::AutomationRun>(value)
-                                    && let Some((_, runs)) = shell.automations.history.as_mut()
-                                    && let Some(saved) = runs.iter_mut().find(|r| r.id == run.id)
-                                {
-                                    *saved = run;
-                                }
-                            } else {
-                                shell.refresh_automations(project, device, cx);
-                            }
-                        }
-                        cx.notify();
-                    }
-                    Err(e) => {
-                        if method == a::RUN {
-                            shell.automations.flash = None;
-                        }
-                        if !current {
-                            cx.notify();
-                            return;
-                        }
-                        if shell.automations.editor_generation == editor_generation
-                            && let Some(editor) = shell.automations.editor.as_mut()
-                        {
-                            editor.saving = false;
-                            editor.confirm_delete = false;
-                            editor.error = Some(friendly_error(&e.to_string()));
-                        } else {
-                            shell.automations.error = Some(friendly_error(&e.to_string()));
-                            // Undo an optimistic toggle.
-                            shell.refresh_automations(project, device, cx);
-                        }
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.start_automation_polling(cx);
         cx.notify();
     }
 
-    fn load_automation_history(&mut self, automation: a::Automation, cx: &mut Context<Self>) {
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            return;
-        };
+    /// Project context-menu entry.
+    pub(in crate::shell) fn open_automations(&mut self, project: String, cx: &mut Context<Self>) {
+        self.open_automations_page(Some(project), cx);
+    }
+
+    fn automation_target(&self, cx: &App) -> Option<(String, String)> {
+        let state = self.state.read(cx);
+        let id = self
+            .automations
+            .requested
+            .clone()
+            .filter(|id| state.space_row(id).is_some())
+            .or_else(|| state.selected_space.clone().filter(|id| state.space_row(id).is_some()))
+            .or_else(|| state.spaces.first().map(|s| s.id.clone()))?;
+        let space = state.space_row(&id)?;
+        Some((space.id.clone(), space.device_id.clone()))
+    }
+
+    fn project_name(&self, id: &str, cx: &App) -> String {
+        self.state
+            .read(cx)
+            .space_row(id)
+            .map(|s| s.display_name().to_owned())
+            .unwrap_or_else(|| "Unknown project".into())
+    }
+
+    // ── Loading ─────────────────────────────────────────────────────────
+
+    fn ensure_automations_loaded(&mut self, cx: &mut Context<Self>) {
+        let target = self.automation_target(cx);
+        if target != self.automations.project {
+            self.automations.project = target;
+            self.automations.rows = None;
+            self.automations.load_error = None;
+            self.automations.capabilities = serde_json::Value::Null;
+            self.automations.templates.clear();
+            self.load_all_automations(cx);
+        }
+    }
+
+    fn load_all_automations(&mut self, cx: &mut Context<Self>) {
         let Some((_, device)) = self.automations.project.clone() else {
             return;
         };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.automations.load_error = Some("Zuse isn't connected to its engine yet.".into());
+            return;
+        };
+        self.automations.load_generation = self.automations.load_generation.wrapping_add(1);
+        let generation = self.automations.load_generation;
         let target = self.automations.project.clone();
-        self.automations.history_generation = self.automations.history_generation.wrapping_add(1);
-        let generation = self.automations.history_generation;
-        self.automations.history_loading = true;
-        self.automations.error = None;
-        self.close_session_info_overlay(cx);
-        let keep = self
-            .automations
-            .history
-            .as_ref()
-            .filter(|(current, _)| current.id == automation.id)
-            .map(|(_, runs)| runs.clone())
-            .unwrap_or_default();
-        self.automations.history = Some((automation.clone(), keep));
-        self.automations.history_task = Some(cx.spawn(async move |this, cx| {
-            let result = engine
-                .client()
-                .call_as::<Vec<a::AutomationRun>>(
-                    a::RUNS,
-                    serde_json::json!({"id":automation.id,"limit":50,"targetDeviceId":device}),
-                )
-                .await;
+        self.automations.load_task = Some(cx.spawn(async move |this, cx| {
+            let result = futures::try_join!(
+                engine.client().call_as::<Vec<a::Automation>>(
+                    a::LIST,
+                    serde_json::json!({"targetDeviceId": device})
+                ),
+                engine
+                    .client()
+                    .call_as::<Vec<serde_json::Value>>(a::TEMPLATES, serde_json::json!({"targetDeviceId": device})),
+                engine.client().call(a::CAPABILITIES, serde_json::json!({"targetDeviceId": device})),
+            );
             let _ = this.update(cx, |shell, cx| {
-                if shell.automations.history_generation != generation
-                    || shell.automations.project != target
-                    || !shell
-                        .automations
-                        .history
-                        .as_ref()
-                        .is_some_and(|(current, _)| current.id == automation.id)
-                {
+                shell.automations.retrying = false;
+                if shell.automations.project != target {
                     return;
                 }
-                shell.automations.history_loading = false;
                 match result {
-                    Ok(runs) => shell.automations.history = Some((automation, runs)),
-                    Err(e) => shell.automations.error = Some(friendly_error(&e.to_string())),
+                    Ok((rows, templates, capabilities)) => {
+                        if shell.automations.load_generation == generation {
+                            shell.automations.rows = Some(rows);
+                        }
+                        shell.automations.templates = templates;
+                        shell.automations.capabilities = capabilities;
+                        shell.automations.load_error = None;
+                    }
+                    Err(error) => shell.automations.load_error = Some(friendly(error)),
                 }
                 cx.notify();
             });
         }));
+    }
+
+    fn reload_automations(&mut self, cx: &mut Context<Self>) {
+        let Some((_, device)) = self.automations.project.clone() else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        self.automations.load_generation = self.automations.load_generation.wrapping_add(1);
+        let generation = self.automations.load_generation;
+        self.automations.tasks.insert(
+            "reload".into(),
+            cx.spawn(async move |this, cx| {
+                let result = engine
+                    .client()
+                    .call_as::<Vec<a::Automation>>(a::LIST, serde_json::json!({"targetDeviceId": device}))
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    // Keep the last good list; the next poll or an action retries.
+                    if let Ok(rows) = result
+                        && shell.automations.load_generation == generation
+                    {
+                        shell.automations.rows = Some(rows);
+                        shell.automations.load_error = None;
+                        cx.notify();
+                    }
+                });
+            }),
+        );
+    }
+
+    /// Refresh the list every 15s while the page is showing.
+    fn start_automation_polling(&mut self, cx: &mut Context<Self>) {
+        if self.automations.poll_task.is_some() {
+            return;
+        }
+        self.automations.poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(15))
+                    .await;
+                let alive = this
+                    .update(cx, |shell, cx| {
+                        if !matches!(shell.route, Route::Automations) {
+                            return false;
+                        }
+                        shell.reload_automations(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    let _ = this.update(cx, |shell, _| shell.automations.poll_task = None);
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn set_automation_pending(&mut self, id: &str, value: Option<Pending>) {
+        match value {
+            Some(value) => {
+                self.automations.pending.insert(id.to_owned(), value);
+            }
+            None => {
+                self.automations.pending.remove(id);
+            }
+        }
+    }
+
+    fn replace_automation(&mut self, record: a::Automation) {
+        let rows = self.automations.rows.get_or_insert_with(Vec::new);
+        if let Some(slot) = rows.iter_mut().find(|r| r.id == record.id) {
+            *slot = record;
+        } else {
+            rows.insert(0, record);
+        }
+    }
+
+    fn automation_call(
+        &mut self,
+        key: String,
+        method: &'static str,
+        mut params: serde_json::Value,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Shell, anyhow::Result<serde_json::Value>, &mut Context<Shell>) + 'static,
+    ) {
+        let Some((_, device)) = self.automations.project.clone() else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            crate::toast::error(cx, "Zuse isn't connected to its engine yet.");
+            return;
+        };
+        params["targetDeviceId"] = serde_json::json!(device);
+        self.automations.tasks.insert(
+            key.clone(),
+            cx.spawn(async move |this, cx| {
+                let result = engine
+                    .client()
+                    .call(method, params)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"));
+                let _ = this.update(cx, |shell, cx| {
+                    shell.automations.tasks.remove(&key);
+                    done(shell, result, cx);
+                    cx.notify();
+                });
+            }),
+        );
         cx.notify();
+    }
+
+    // ── Actions ─────────────────────────────────────────────────────────
+
+    fn automation_failed(&mut self, title: &str, error: impl std::fmt::Display, cx: &mut Context<Self>) {
+        crate::toast::error(cx, format!("{title}. {}", friendly(error)));
+    }
+
+    fn open_automation_record(&mut self, record: a::Automation, cx: &mut Context<Self>) {
+        self.close_automation_menus(cx);
+        self.set_automation_pending(&record.id, Some(Pending::Open));
+        let id = record.id.clone();
+        self.automation_call(
+            format!("open:{id}"),
+            a::GET,
+            serde_json::json!({"id": id}),
+            cx,
+            move |shell, result, cx| {
+                shell.set_automation_pending(&id, None);
+                match result.and_then(|v| serde_json::from_value::<a::Automation>(v).map_err(Into::into)) {
+                    Ok(latest) => shell.open_automation_editor(latest.config.clone(), Some(latest), cx),
+                    Err(error) => shell.automation_failed("Could not open the automation", error, cx),
+                }
+            },
+        );
+    }
+
+    fn toggle_automation(&mut self, record: a::Automation, enabled: bool, cx: &mut Context<Self>) {
+        if self.automations.pending.contains_key(&record.id) {
+            return;
+        }
+        self.set_automation_pending(&record.id, Some(Pending::Toggle));
+        let mut config = record.config.clone();
+        config.enabled = enabled;
+        let id = record.id.clone();
+        self.automation_call(
+            format!("toggle:{id}"),
+            a::SAVE,
+            serde_json::json!({"id": record.id, "expectedRevision": record.revision, "config": config}),
+            cx,
+            move |shell, result, cx| {
+                shell.set_automation_pending(&id, None);
+                match result.and_then(|v| serde_json::from_value::<a::Automation>(v).map_err(Into::into)) {
+                    Ok(saved) => shell.replace_automation(saved),
+                    Err(error) => shell.automation_failed(
+                        if enabled {
+                            "Could not enable the automation"
+                        } else {
+                            "Could not pause the automation"
+                        },
+                        error,
+                        cx,
+                    ),
+                }
+            },
+        );
+    }
+
+    fn run_automation(&mut self, record: a::Automation, cx: &mut Context<Self>) {
+        self.close_automation_menus(cx);
+        if self.automations.pending.contains_key(&record.id) {
+            return;
+        }
+        // A retried run reuses its request ID so it can't start twice.
+        let request = self
+            .automations
+            .run_requests
+            .entry(record.id.clone())
+            .or_insert_with(|| uuid::Uuid::new_v4().to_string())
+            .clone();
+        self.set_automation_pending(&record.id, Some(Pending::Run));
+        let id = record.id.clone();
+        let name = record.config.name.clone();
+        self.automation_call(
+            format!("run:{id}"),
+            a::RUN,
+            serde_json::json!({"id": record.id, "requestId": request}),
+            cx,
+            move |shell, result, cx| {
+                shell.set_automation_pending(&id, None);
+                match result.and_then(|v| serde_json::from_value::<a::AutomationRun>(v).map_err(Into::into)) {
+                    Ok(run) => {
+                        shell.automations.run_requests.remove(&id);
+                        if run.status == a::AutomationRunStatus::Skipped {
+                            let detail = run.error.map(|e| format!(". {e}")).unwrap_or_default();
+                            crate::toast::info(cx, format!("{name} was skipped{detail}"));
+                        } else {
+                            crate::toast::success(cx, format!("{name} started"));
+                        }
+                        if shell.automations.history.as_ref().is_some_and(|h| h.automation.id == id) {
+                            shell.load_automation_runs(cx);
+                        }
+                    }
+                    Err(error) => shell.automation_failed("Could not start the run", error, cx),
+                }
+            },
+        );
+    }
+
+    fn delete_automation(&mut self, record: a::Automation, cx: &mut Context<Self>) {
+        self.set_automation_pending(&record.id, Some(Pending::Delete));
+        let id = record.id.clone();
+        let name = record.config.name.clone();
+        self.automation_call(
+            format!("delete:{id}"),
+            a::DELETE,
+            serde_json::json!({"id": id}),
+            cx,
+            move |shell, result, cx| {
+                shell.set_automation_pending(&id, None);
+                match result {
+                    Ok(_) => {
+                        if let Some(rows) = shell.automations.rows.as_mut() {
+                            rows.retain(|r| r.id != id);
+                        }
+                        shell.automations.delete = None;
+                        crate::toast::success(cx, format!("Deleted {name}"));
+                    }
+                    Err(error) => shell.automation_failed("Could not delete the automation", error, cx),
+                }
+            },
+        );
+    }
+
+    /// Open the editor on a new automation, starting from `patch`.
+    fn create_automation(&mut self, patch: impl FnOnce(&mut a::AutomationConfig), cx: &mut Context<Self>) {
+        self.close_automation_menus(cx);
+        let Some((project, _)) = self.automations.project.clone() else {
+            crate::toast::error(cx, "Add a project before creating an automation.");
+            return;
+        };
+        let mut config = self.default_automation_config(project, cx);
+        patch(&mut config);
+        self.open_automation_editor(config, None, cx);
+    }
+
+    fn create_from_template(&mut self, template: serde_json::Value, cx: &mut Context<Self>) {
+        self.create_automation(
+            move |config| {
+                config.name = template["name"].as_str().unwrap_or("").to_owned();
+                config.description = template["description"].as_str().unwrap_or("").to_owned();
+                config.prompt = template["prompt"].as_str().unwrap_or("").to_owned();
+                if let Ok(mut trigger) = serde_json::from_value::<a::AutomationTrigger>(template["trigger"].clone()) {
+                    // Templates use UTC; schedule them in the user's own timezone.
+                    if let a::AutomationTrigger::Schedule { timezone, .. } = &mut trigger {
+                        *timezone = format::local_timezone();
+                    }
+                    config.triggers = vec![trigger];
+                }
+                if let Ok(action) = serde_json::from_value::<a::AutomationAction>(template["action"].clone()) {
+                    config.action = action;
+                    // Read-only scans are enforced only on this computer.
+                    if action == a::AutomationAction::CodeScan {
+                        config.cloud_machine = None;
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    fn duplicate_automation(&mut self, record: a::Automation, cx: &mut Context<Self>) {
+        self.create_automation(
+            move |config| {
+                *config = record.config.clone();
+                config.name = format!("{} (copy)", record.config.name);
+                config.enabled = false;
+            },
+            cx,
+        );
+    }
+
+    /// The editor's save completed: show the row and confirm.
+    pub(super) fn automation_saved(&mut self, saved: a::Automation, created: bool, cx: &mut Context<Self>) {
+        let needs_endpoint = created
+            && saved
+                .config
+                .triggers
+                .iter()
+                .any(|t| ENDPOINT_TRIGGERS.contains(&format::trigger_kind(t)));
+        let title = if created {
+            format!("Created {}", saved.config.name)
+        } else {
+            format!("Saved {}", saved.config.name)
+        };
+        let description = if needs_endpoint {
+            "Copy the endpoint URL and token into the event source."
+        } else if saved.config.enabled {
+            "It now accepts triggers."
+        } else {
+            "It stays paused until you enable it."
+        };
+        self.replace_automation(saved);
+        crate::toast::success(cx, format!("{title}. {description}"));
+        cx.notify();
+    }
+
+    fn show_templates(&mut self, cx: &mut Context<Self>) {
+        self.close_automation_menus(cx);
+        self.automations.page_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn close_automation_menus(&mut self, cx: &mut Context<Self>) {
+        if self.automations.new_menu.begin_close() {
+            popover::reap_popup(cx, |shell: &mut Self| &mut shell.automations.new_menu);
+        }
+        if self.automations.row_menu.begin_close() {
+            popover::reap_popup(cx, |shell: &mut Self| &mut shell.automations.row_menu);
+        }
+        cx.notify();
+    }
+
+    // ── History ─────────────────────────────────────────────────────────
+
+    fn open_automation_history(&mut self, record: a::Automation, cx: &mut Context<Self>) {
+        self.close_automation_menus(cx);
+        self.automations.history = Some(HistorySheet {
+            automation: record,
+            runs: None,
+            error: None,
+            cancelling: HashSet::new(),
+            scroll: gpui::ScrollHandle::new(),
+            _poll: None,
+        });
+        self.load_automation_runs(cx);
+        self.schedule_history_poll(cx);
+    }
+
+    fn load_automation_runs(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.automations.history.as_ref().map(|h| h.automation.id.clone()) else {
+            return;
+        };
+        self.automation_call(
+            format!("runs:{id}"),
+            a::RUNS,
+            serde_json::json!({"id": id, "limit": 50}),
+            cx,
+            move |shell, result, _| {
+                let Some(history) = shell.automations.history.as_mut().filter(|h| h.automation.id == id) else {
+                    return;
+                };
+                match result.and_then(|v| serde_json::from_value::<Vec<a::AutomationRun>>(v).map_err(Into::into)) {
+                    Ok(runs) => {
+                        history.runs = Some(runs);
+                        history.error = None;
+                    }
+                    Err(error) => history.error = Some(friendly(error)),
+                }
+            },
+        );
+    }
+
+    /// Poll quickly only while a run can still change.
+    fn schedule_history_poll(&mut self, cx: &mut Context<Self>) {
+        let Some(history) = self.automations.history.as_mut() else {
+            return;
+        };
+        let id = history.automation.id.clone();
+        history._poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let active = this
+                    .update(cx, |shell, _| {
+                        shell
+                            .automations
+                            .history
+                            .as_ref()
+                            .filter(|h| h.automation.id == id)
+                            .map(|h| h.runs.as_ref().is_some_and(|runs| runs.iter().any(format::run_is_active)))
+                    })
+                    .ok()
+                    .flatten();
+                let Some(active) = active else { break };
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(if active { 3 } else { 15 }))
+                    .await;
+                let open = this
+                    .update(cx, |shell, cx| {
+                        let open = shell.automations.history.as_ref().is_some_and(|h| h.automation.id == id);
+                        if open {
+                            shell.load_automation_runs(cx);
+                        }
+                        open
+                    })
+                    .unwrap_or(false);
+                if !open {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn cancel_automation_run(&mut self, run: String, cx: &mut Context<Self>) {
+        if let Some(history) = self.automations.history.as_mut() {
+            history.cancelling.insert(run.clone());
+        }
+        let key = run.clone();
+        self.automation_call(
+            format!("cancel:{run}"),
+            a::CANCEL,
+            serde_json::json!({"runId": run}),
+            cx,
+            move |shell, result, cx| {
+                if let Some(history) = shell.automations.history.as_mut() {
+                    history.cancelling.remove(&key);
+                }
+                match result {
+                    Ok(_) => shell.load_automation_runs(cx),
+                    Err(error) => shell.automation_failed("Could not cancel the run", error, cx),
+                }
+            },
+        );
     }
 
     fn open_automation_run(&mut self, run: &a::AutomationRun, cx: &mut Context<Self>) {
         if let Some(cloud) = &run.cloud {
+            // Cloud runs live in the cloud agent's own chat.
             let state = self.state.read(cx);
             if let (Some(engine), Some(subject)) = (state.engine(), state.cloud_user_id()) {
                 let target = crate::state::CloudTarget {
@@ -1070,286 +653,669 @@ impl Shell {
                     initial_session: cloud.chat_id.clone(),
                 };
                 self.automations.history = None;
-                self.automations.manager = false;
                 crate::open_cloud_window(target, cx);
             } else {
-                self.automations.error = Some("Sign in to open this cloud run.".into());
+                crate::toast::error(cx, "Could not open the cloud agent. Sign in to open this run.");
             }
-        } else {
+        } else if !run.chat_id.is_empty() {
             self.automations.history = None;
-            self.automations.manager = false;
             self.open_chat(run.chat_id.clone(), cx);
         }
         cx.notify();
     }
 
-    fn render_automation_history(
-        &mut self,
-        viewport: gpui::Size<Pixels>,
-        automation: a::Automation,
-        runs: Vec<a::AutomationRun>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = Theme::of(cx).clone();
-        let now = chrono::Utc::now().timestamp_millis();
-        let completed = runs
-            .iter()
-            .filter(|r| r.status == a::AutomationRunStatus::Completed)
-            .count();
-        let failed = runs
-            .iter()
-            .filter(|r| r.status == a::AutomationRunStatus::Failed)
-            .count();
-        let subtitle = if runs.is_empty() {
-            "Run history".to_owned()
-        } else {
-            let mut parts = vec![format!(
-                "{} run{}",
-                runs.len(),
-                if runs.len() == 1 { "" } else { "s" }
-            )];
-            if completed > 0 {
-                parts.push(format!("{completed} completed"));
-            }
-            if failed > 0 {
-                parts.push(format!("{failed} failed"));
-            }
-            parts.join(" · ")
+    // ── Agent dialog ────────────────────────────────────────────────────
+
+    fn open_automation_agent(&mut self, intent: AgentIntent, cx: &mut Context<Self>) {
+        self.close_automation_menus(cx);
+        let placeholder = match intent {
+            AgentIntent::Suggest => "Anything to focus on? (optional)",
+            AgentIntent::Generate => "Every weekday at 9, summarize open pull requests…",
         };
-        let from_manager = self.automations.manager;
-        let refresh = automation.clone();
-        let run_again = automation.id.clone();
-        let header = modal_header(
-            &theme,
-            &automation.config.name,
-            &subtitle,
-            from_manager.then(|| {
-                icon_button(&theme, "automation-history-back", icons::ARROW_LEFT, "Back")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.automations.history = None;
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            }),
-            vec![
-                (automation.config.enabled).then(|| {
-                    button(&theme, "Run now", "automation-history-run")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.run_automation_now(run_again.clone(), cx);
-                            if let Some((automation, _)) = this.automations.history.clone() {
-                                this.load_automation_history(automation, cx);
-                            }
-                        }))
-                        .into_any_element()
-                }),
+        let input = cx.new(|cx| ComposerInput::new(placeholder, cx));
+        let subscription = cx.subscribe(&input, |_: &mut Shell, _, _: &crate::composer::ComposerInputEvent, cx| {
+            cx.notify()
+        });
+        self.automations.agent = Some(AgentDialog {
+            intent,
+            project: self.automations.project.as_ref().map(|(p, _)| p.clone()),
+            input,
+            error: None,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    fn agent_harness(&self) -> HarnessId {
+        crate::settings::composer::ComposerDefaults::load(&self.data_dir)
+            .harness
+            .unwrap_or(HarnessId::ClaudeCode)
+    }
+
+    fn start_automation_agent(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.automations.agent.as_ref() else {
+            return;
+        };
+        let Some(project) = dialog.project.clone() else {
+            return;
+        };
+        let description = dialog.input.read(cx).text().trim().to_owned();
+        let suggest = dialog.intent == AgentIntent::Suggest;
+        if !suggest && description.is_empty() {
+            return;
+        }
+        let request = if suggest {
+            "Review this project's recent work and suggest valuable recurring or event-driven automations. Explain the trigger, instructions, integrations, and expected benefit for each proposal.".to_owned()
+        } else {
+            format!("Create an automation for this request: {description}")
+        };
+        let focus = if suggest && !description.is_empty() {
+            format!("\nFocus: {description}")
+        } else {
+            String::new()
+        };
+        let prompt = format!(
+            "{request}{focus}\n\nUse the native Zuse MCP tools automation_catalog and automation_save to manage the same persisted automations as the Automations page. Read automation_catalog first for the current project, definition schema, templates, capabilities, and existing definitions. Save the complete definition with enabled:false so I can review it in the Automations page. Check triggers and integrations against capabilities. Do not claim creation succeeded unless automation_save confirms the persisted ID. Ask me for missing configuration and before enabling a proposed automation. The target project is {project}. If native tools are unavailable, use `zuse automations --project {project} catalog` and `zuse automations --project {project} save automation.json`. Do not search for another CLI or credentials."
+        );
+        self.automations.agent = None;
+        self.open_new_session(Some(project), cx);
+        self.composer
+            .update(cx, |composer, cx| composer.start_with_prompt(prompt, cx));
+        cx.notify();
+    }
+
+    // ── Page ────────────────────────────────────────────────────────────
+
+    pub(super) fn render_automations_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.ensure_automations_loaded(cx);
+        self.start_automation_polling(cx);
+        let theme = Theme::of(cx).clone();
+        let has_project = self.automations.project.is_some();
+        let header = self.render_automations_header(&theme, has_project, cx);
+        let list = self.render_automation_library(&theme, has_project, cx);
+        let templates = self.render_automation_templates(&theme, has_project, cx);
+        let error = self.automations.load_error.clone().map(|error| {
+            let retrying = self.automations.retrying;
+            controls::notice(
+                &theme,
+                NoticeTone::Error,
+                div().child(format!("Couldn’t load automations.{error}")),
                 Some(
-                    icon_button(
-                        &theme,
-                        "automation-history-refresh",
-                        icons::REFRESH,
-                        "Refresh",
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.load_automation_history(refresh.clone(), cx)
-                    }))
-                    .into_any_element(),
-                ),
-                Some(
-                    icon_button(&theme, "automation-history-close", icons::CLOSE, "Close")
+                    controls::btn(&theme, "automations-retry", Variant::Ghost, None, "Retry")
+                        .when(retrying, |b| b.opacity(0.6))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.automations.history = None;
-                            this.automations.manager = false;
+                            this.automations.retrying = true;
+                            this.load_all_automations(cx);
                             cx.notify();
                         }))
                         .into_any_element(),
                 ),
-            ],
-        );
-        let mut body = div()
-            .id("automation-history-scroll")
-            .max_h(viewport.height - px(200.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(8.0));
-        if runs.is_empty() {
-            body = body.child(if self.automations.history_loading {
-                popover::skeleton_rows("automation-history-loading", &theme, 3, cx.entity_id(), cx)
-            } else {
-                empty_note(
-                    &theme,
-                    icons::HISTORY,
-                    "No runs yet",
-                    "Runs appear here with their status, output and a link to the session.",
-                )
-                .into_any_element()
-            });
-        }
-        for run in runs {
-            body = body.child(self.render_run_card(&theme, run, now, cx));
-        }
-        let card = modal_card(&theme, MANAGER_WIDTH, viewport)
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.automations.history = None;
-                    cx.notify();
-                }
-            }))
-            .child(header)
-            .when_some(self.automations.error.clone(), |card, e| {
-                card.child(crate::settings::widgets::error_strip(&theme, e).mt(px(0.0)))
-            })
-            .child(body);
-        popover::modal("automation-history", viewport, card.into_any_element())
-    }
-
-    fn render_run_card(
-        &self,
-        theme: &Theme,
-        run: a::AutomationRun,
-        now: i64,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (status, tone) = format::run_status(run.status);
-        let expanded = self.automations.expanded_runs.contains(&run.id);
-        let long = run
-            .output
-            .as_ref()
-            .is_some_and(|o| o.len() > 280 || o.lines().count() > 4);
-        let mut meta: Vec<AnyElement> = vec![
-            div()
-                .id(SharedString::from(format!(
-                    "automation-run-time-{}",
-                    run.id
-                )))
-                .tooltip(crate::settings::widgets::text_tooltip(format::absolute(
-                    run.created_at,
-                )))
-                .child(SharedString::from(format::relative(run.created_at, now)))
-                .into_any_element(),
-        ];
-        if let (Some(start), Some(end)) = (run.started_at, run.finished_at) {
-            meta.push(SharedString::from(format::duration(end - start)).into_any_element());
-        } else if let Some(start) = run.started_at.filter(|_| !run.status.terminal()) {
-            meta.push(
-                SharedString::from(format!("running {}", format::duration(now - start)))
-                    .into_any_element(),
-            );
-        }
-        if run.cloud.is_some() {
-            meta.push(SharedString::from("Cloud").into_any_element());
-        }
-        let open = run.clone();
-        let cancel = run.id.clone();
-        let expand = run.id.clone();
+            )
+        });
         div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .px(px(14.0))
-            .py(px(12.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.ink(0.02))
+            .id("automations-page")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.automations.page_scroll)
+            .text_color(theme.text)
             .child(
                 div()
+                    .mx_auto()
+                    .w_full()
+                    .max_w(px(768.0))
                     .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(pill(theme, status, tone))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(crate::typography::text_sm())
-                            .text_color(theme.text)
-                            .child(
-                                icon(format::trigger_icon(&run.source))
-                                    .size(px(14.0))
-                                    .text_color(theme.text_muted),
-                            )
-                            .child(SharedString::from(
-                                format::source_title(&run.source).to_owned(),
-                            )),
-                    )
-                    .child(
-                        crate::settings::widgets::meta_line(theme, meta)
-                            .mt(px(0.0))
-                            .flex_1(),
-                    )
-                    .when(run.started_at.is_some(), |row| {
-                        row.child(
-                            button(theme, "Open session", format!("automation-open-{}", run.id))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_automation_run(&open, cx)
-                                })),
-                        )
-                    })
-                    .when(!run.status.terminal(), |row| {
-                        row.child(
-                            button(theme, "Cancel", format!("automation-cancel-{}", run.id))
-                                .text_color(theme.danger)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.automation_operation(
-                                        a::CANCEL,
-                                        serde_json::json!({"runId":cancel}),
-                                        cx,
-                                    )
-                                })),
-                        )
-                    }),
+                    .flex_col()
+                    .gap(px(40.0))
+                    .px(px(32.0))
+                    .py(px(40.0))
+                    .text_size(controls::xs())
+                    .child(header)
+                    .children(error)
+                    .child(list)
+                    .child(templates),
             )
-            .when_some(run.output.clone(), |card, output| {
-                card.child(
-                    div()
-                        .text_size(crate::typography::text_sm())
-                        .line_height(px(19.0))
-                        .text_color(theme.text_muted)
-                        .when(!expanded && long, |el| el.max_h(px(76.0)).overflow_hidden())
-                        .child(SharedString::from(output)),
-                )
-                .when(long, |card| {
-                    card.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "automation-run-expand-{}",
-                                run.id
-                            )))
-                            .text_size(crate::typography::text_xs())
-                            .text_color(theme.text_muted)
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(theme.text))
-                            .child(if expanded { "Show less" } else { "Show more" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.automations.expanded_runs.remove(&expand) {
-                                    this.automations.expanded_runs.insert(expand.clone());
-                                }
-                                cx.notify();
-                            })),
-                    )
-                })
-            })
-            .when_some(run.error.clone(), |card, error| {
-                card.child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(6.0))
-                        .text_size(crate::typography::text_sm())
-                        .text_color(theme.danger)
-                        .child(
-                            icon(icons::DANGER_TRIANGLE)
-                                .mt(px(2.0))
-                                .size(px(13.0))
-                                .text_color(theme.danger),
-                        )
-                        .child(SharedString::from(error)),
-                )
-            })
             .into_any_element()
     }
+
+    fn render_automations_header(&mut self, theme: &Theme, has_project: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let open = self.automations.new_menu.get().is_some();
+        let mut trigger = controls::btn(theme, "automations-new", Variant::Primary, Some(icons::PLUS), "New")
+            .aria_expanded(open)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, _| {
+                    window.prevent_default();
+                    this.automations.new_menu.note_trigger_press();
+                }),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.automations.new_menu.take_press_was_open() {
+                    this.close_automation_menus(cx);
+                } else {
+                    this.automations.new_menu.open(());
+                    cx.notify();
+                }
+            }));
+        if open {
+            let card = self.render_new_menu(theme, has_project, cx);
+            trigger = trigger.relative().child(popover::anchored_menu_below_end(
+                "automations-new-menu",
+                card,
+                self.automations.new_menu.closing_since(),
+            ));
+        }
+        div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(px(16.0))
+            .px(px(8.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(20.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_strong)
+                            .child("Automations"),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .text_color(theme.text_muted)
+                            .child("Run agents on a schedule or when something happens."),
+                    ),
+            )
+            .child(trigger)
+    }
+
+    fn menu_item(
+        theme: &Theme,
+        id: &'static str,
+        path: &'static str,
+        label: &'static str,
+        disabled: bool,
+        destructive: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let color = if destructive { theme.danger } else { theme.text };
+        popover::menu_row(theme, false, id)
+            .id(id)
+            .h(px(28.0))
+            .py(px(0.0))
+            .gap(px(8.0))
+            .text_size(controls::xs())
+            .when(destructive, |el| el.text_color(color))
+            .when(disabled, |el| el.opacity(0.5).cursor_default())
+            .child(icon(path).size(px(14.0)).text_color(if destructive { color } else { theme.text_muted }))
+            .child(label)
+    }
+
+    fn render_new_menu(&mut self, theme: &Theme, has_project: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme.for_popup();
+        popover::popover_card(&theme)
+            .w(px(208.0))
+            .flex()
+            .flex_col()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_automation_menus(cx)))
+            .child(
+                Self::menu_item(&theme, "automations-new-blank", icons::AUTOMATION_EDIT, "Blank automation", !has_project, false)
+                    .when(has_project, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| this.create_automation(|_| {}, cx)))
+                    }),
+            )
+            .child(
+                Self::menu_item(&theme, "automations-new-template", icons::AUTOMATION_TEMPLATES, "From a template", false, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_templates(cx))),
+            )
+            .child(popover::menu_separator())
+            .child(
+                Self::menu_item(&theme, "automations-new-describe", icons::AUTOMATION_DESCRIBE, "Describe to an agent", !has_project, false)
+                    .when(has_project, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| this.open_automation_agent(AgentIntent::Generate, cx)))
+                    }),
+            )
+            .child(
+                Self::menu_item(&theme, "automations-new-suggest", icons::AUTOMATION_SUGGEST, "Suggest automations", !has_project, false)
+                    .when(has_project, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| this.open_automation_agent(AgentIntent::Suggest, cx)))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_automation_library(&mut self, theme: &Theme, has_project: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let mut section = div().flex().flex_col().gap(px(4.0));
+        let Some(rows) = self.automations.rows.clone() else {
+            if self.automations.load_error.is_none() {
+                section = section
+                    .child(controls::skeleton(theme, 48.0))
+                    .child(controls::skeleton(theme, 48.0));
+            }
+            return section;
+        };
+        if rows.is_empty() {
+            if self.automations.load_error.is_some() {
+                return section;
+            }
+            return section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .rounded(px(12.0))
+                    .bg(theme.ink(0.03))
+                    .px(px(24.0))
+                    .py(px(40.0))
+                    .text_center()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child("No automations yet"),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .max_w(px(320.0))
+                            .text_color(theme.text_muted)
+                            .child("Pick a template below, or describe what you want and let an agent set it up."),
+                    )
+                    .child(
+                        div()
+                            .mt(px(16.0))
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                controls::btn(theme, "automations-empty-describe", Variant::Outline, Some(icons::AUTOMATION_DESCRIBE), "Describe to an agent")
+                                    .when(!has_project, |b| b.opacity(0.5))
+                                    .when(has_project, |b| {
+                                        b.on_click(cx.listener(|this, _, _, cx| this.open_automation_agent(AgentIntent::Generate, cx)))
+                                    }),
+                            )
+                            .child(
+                                controls::btn(theme, "automations-empty-suggest", Variant::Ghost, None, "Suggest for me")
+                                    .when(!has_project, |b| b.opacity(0.5))
+                                    .when(has_project, |b| {
+                                        b.on_click(cx.listener(|this, _, _, cx| this.open_automation_agent(AgentIntent::Suggest, cx)))
+                                    }),
+                            ),
+                    ),
+            );
+        }
+        if rows.len() > 6 && self.automations.search.is_none() {
+            let input = cx.new(|cx| ComposerInput::new("Search", cx));
+            self.automations
+                ._subscriptions
+                .push(cx.subscribe(&input, |_: &mut Shell, _, _: &crate::composer::ComposerInputEvent, cx| cx.notify()));
+            self.automations.search = Some(input);
+        }
+        let query = self
+            .automations
+            .search
+            .as_ref()
+            .filter(|_| rows.len() > 6)
+            .map(|input| input.read(cx).text().to_owned())
+            .unwrap_or_default();
+        let search = self.automations.search.clone().filter(|_| rows.len() > 6).map(|input| {
+            div()
+                .h(px(28.0))
+                .w(px(192.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .rounded(px(6.0))
+                .bg(theme.ink(0.055))
+                .px(px(10.0))
+                .child(icon(icons::MAGNIFER).size(px(14.0)).text_color(theme.text_muted))
+                .child(div().flex_1().min_w_0().h(px(18.0)).overflow_hidden().child(input))
+        });
+        let projects: HashSet<&str> = rows.iter().map(|r| r.config.project_id.as_str()).collect();
+        let many_projects = projects.len() > 1;
+        section = section.child(
+            div()
+                .h(px(28.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(8.0))
+                .pb(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child("Your automations"),
+                )
+                .children(search),
+        );
+        let filtered: Vec<a::Automation> = format::filter_automations(&rows, &query).into_iter().cloned().collect();
+        if filtered.is_empty() {
+            return section.child(div().px(px(8.0)).py(px(16.0)).text_color(theme.text_muted).child("Nothing matches."));
+        }
+        let mut list = div().flex().flex_col().gap(px(2.0));
+        for record in filtered {
+            let project = many_projects.then(|| self.project_name(&record.config.project_id, cx));
+            list = list.child(self.render_automation_row(theme, record, project, cx));
+        }
+        section.child(list)
+    }
+
+    fn render_automation_row(
+        &mut self,
+        theme: &Theme,
+        record: a::Automation,
+        project: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let config = record.config.clone();
+        let pending = self.automations.pending.get(&record.id).copied();
+        let status: SharedString = if pending == Some(Pending::Run) {
+            "Starting…".into()
+        } else if !config.enabled {
+            "Off".into()
+        } else if let Some(next) = record.next_run_at {
+            format!("Next {}", format::format_time(next)).into()
+        } else {
+            "On".into()
+        };
+        let mut detail = format!("{} · {}", format::describe_triggers(&config.triggers), harness_label(&config));
+        if let Some(machine) = &config.cloud_machine {
+            detail.push_str(&format!(" on {}", provider_label(&machine.provider_id)));
+        }
+        if let Some(project) = project {
+            detail.push_str(&format!(" · {project}"));
+        }
+        let kind = config.triggers.first().map(format::trigger_kind).unwrap_or("manual");
+        let wash = theme.ink(0.045);
+        let edit = record.clone();
+        let toggle = record.clone();
+        let menu_open = self.automations.row_menu.get().is_some_and(|id| *id == record.id);
+        let menu_id = record.id.clone();
+        let menu_press = record.id.clone();
+        let mut more = controls::icon_btn(
+            theme,
+            SharedString::from(format!("automation-more-{}", record.id)),
+            icons::MORE_HORIZONTAL,
+            "More actions",
+        )
+        .aria_expanded(menu_open)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, _| {
+                window.prevent_default();
+                let id = menu_press.clone();
+                this.automations.row_menu.note_trigger_press_matching(|open| *open == id);
+            }),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.automations.row_menu.take_press_was_open() {
+                this.close_automation_menus(cx);
+            } else {
+                this.automations.row_menu.open(menu_id.clone());
+                cx.notify();
+            }
+        }));
+        if menu_open {
+            let card = self.render_row_menu(theme, record.clone(), pending, cx);
+            more = more.relative().child(popover::anchored_menu_below_end(
+                SharedString::from(format!("automation-row-menu-{}", record.id)),
+                card,
+                self.automations.row_menu.closing_since(),
+            ));
+        }
+        div()
+            .id(SharedString::from(format!("automation-row-{}", record.id)))
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .rounded(px(8.0))
+            .px(px(8.0))
+            .py(px(8.0))
+            .hover(move |s| s.bg(wash))
+            .when(pending == Some(Pending::Delete), |el| el.opacity(0.5))
+            .child(
+                div()
+                    .id(SharedString::from(format!("automation-edit-{}", record.id)))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .cursor_pointer()
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::from(format!("Edit {}", config.name)))
+                    .when(pending != Some(Pending::Open), |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| this.open_automation_record(edit.clone(), cx)))
+                    })
+                    .child(controls::trigger_glyph(theme, kind))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .when(!config.enabled, |el| el.text_color(theme.text_muted))
+                                    .child(SharedString::from(config.name.clone())),
+                            )
+                            .child(div().truncate().text_color(theme.text_muted).child(SharedString::from(detail))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(128.0))
+                    .truncate()
+                    .text_right()
+                    .text_size(controls::xxs())
+                    .text_color(theme.text_muted)
+                    .child(status),
+            )
+            .child(
+                controls::switch(
+                    theme,
+                    format!("automation-switch-{}", record.id),
+                    config.enabled,
+                    if config.enabled {
+                        format!("Turn off {}", config.name)
+                    } else {
+                        format!("Turn on {}", config.name)
+                    },
+                )
+                .when(pending.is_some(), |el| el.opacity(0.6).cursor_default())
+                .when(pending.is_none(), |el| {
+                    let enabled = !config.enabled;
+                    el.on_click(cx.listener(move |this, _, _, cx| this.toggle_automation(toggle.clone(), enabled, cx)))
+                }),
+            )
+            .child(more)
+            .into_any_element()
+    }
+
+    fn render_row_menu(
+        &mut self,
+        theme: &Theme,
+        record: a::Automation,
+        pending: Option<Pending>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = theme.for_popup();
+        let (run, history, edit, duplicate, delete) =
+            (record.clone(), record.clone(), record.clone(), record.clone(), record.clone());
+        popover::popover_card(&theme)
+            .w(px(160.0))
+            .flex()
+            .flex_col()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_automation_menus(cx)))
+            .child(
+                Self::menu_item(&theme, "automation-menu-run", icons::ACTION_PLAY, "Run now", pending.is_some(), false)
+                    .when(pending.is_none(), |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| this.run_automation(run.clone(), cx)))
+                    }),
+            )
+            .child(
+                Self::menu_item(&theme, "automation-menu-runs", icons::AUTOMATION_RUNS, "Runs", false, false)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_automation_history(history.clone(), cx))),
+            )
+            .child(
+                Self::menu_item(&theme, "automation-menu-edit", icons::AUTOMATION_EDIT, "Edit", false, false)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_automation_record(edit.clone(), cx))),
+            )
+            .child(
+                Self::menu_item(&theme, "automation-menu-duplicate", icons::COPY, "Duplicate", false, false)
+                    .on_click(cx.listener(move |this, _, _, cx| this.duplicate_automation(duplicate.clone(), cx))),
+            )
+            .child(popover::menu_separator())
+            .child(
+                Self::menu_item(&theme, "automation-menu-delete", icons::TRASH_BIN_MINIMALISTIC, "Delete", false, true)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_automation_menus(cx);
+                        this.automations.delete = Some(delete.clone());
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_automation_templates(&mut self, theme: &Theme, has_project: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let templates = self.automations.templates.clone();
+        let mut categories: Vec<String> = vec!["All".into()];
+        for template in &templates {
+            if let Some(category) = template["category"].as_str()
+                && !categories.iter().any(|c| c == category)
+            {
+                categories.push(category.to_owned());
+            }
+        }
+        if self.automations.category.is_empty() || !categories.contains(&self.automations.category) {
+            self.automations.category = "All".into();
+        }
+        let selected = categories.iter().position(|c| *c == self.automations.category).unwrap_or(0);
+        let key: SharedString = "template-category".into();
+        self.automations.selects.entry(key.clone()).or_default();
+        let select = (categories.len() > 1).then(|| {
+            let options = categories.iter().map(|c| {
+                crate::settings::widgets::SelectOption::new(if c == "All" { "All categories".to_owned() } else { c.clone() })
+            });
+            let picks = categories.clone();
+            let reach_key = key.clone();
+            crate::settings::widgets::select(
+                "automation-template-category",
+                "Template category",
+                theme,
+                move |shell: &mut Shell| shell.automations.selects.entry(reach_key.clone()).or_default(),
+            )
+            .options(options, selected)
+            .width(176.0)
+            .on_select(move |shell, ix, _, cx| {
+                if let Some(category) = picks.get(ix) {
+                    shell.automations.category = category.clone();
+                    cx.notify();
+                }
+            })
+            .render(&self.automations.selects[&key], cx)
+            .h(px(28.0))
+            .text_size(controls::xs())
+        });
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(8.0))
+            .pb(px(4.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child("Templates"),
+            )
+            .children(select);
+        let mut section = div().flex().flex_col().gap(px(4.0)).child(header);
+        if templates.is_empty() && self.automations.rows.is_none() && self.automations.load_error.is_none() {
+            let column = || {
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(controls::skeleton(theme, 48.0))
+                    .child(controls::skeleton(theme, 48.0))
+            };
+            return section.child(div().flex().gap(px(4.0)).child(column()).child(column()));
+        }
+        let category = self.automations.category.clone();
+        let visible: Vec<serde_json::Value> = templates
+            .into_iter()
+            .filter(|t| category == "All" || t["category"].as_str() == Some(category.as_str()))
+            .collect();
+        let mut left = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0));
+        let mut right = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0));
+        for (index, template) in visible.into_iter().enumerate() {
+            let button = self.render_template_button(theme, template, has_project, cx);
+            if index % 2 == 0 {
+                left = left.child(button);
+            } else {
+                right = right.child(button);
+            }
+        }
+        section = section.child(div().flex().gap(px(16.0)).child(left).child(right));
+        section
+    }
+
+    fn render_template_button(
+        &mut self,
+        theme: &Theme,
+        template: serde_json::Value,
+        has_project: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = template["id"].as_str().unwrap_or("template").to_owned();
+        let kind = template["trigger"]["_tag"].as_str().unwrap_or("manual").to_owned();
+        let name = template["name"].as_str().unwrap_or("").to_owned();
+        let description = template["description"].as_str().unwrap_or("").to_owned();
+        let wash = theme.ink(0.045);
+        div()
+            .id(SharedString::from(format!("automation-template-{id}")))
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .rounded(px(8.0))
+            .px(px(8.0))
+            .py(px(8.0))
+            .cursor_pointer()
+            .role(gpui::Role::Button)
+            .tab_index(0)
+            .hover(move |s| s.bg(wash))
+            .when(!has_project, |el| el.opacity(0.6))
+            .when(has_project, |el| {
+                el.on_click(cx.listener(move |this, _, _, cx| this.create_from_template(template.clone(), cx)))
+            })
+            .child(controls::trigger_glyph(theme, &kind))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(SharedString::from(name)),
+                    )
+                    .child(div().truncate().text_color(theme.text_muted).child(SharedString::from(description))),
+            )
+            .into_any_element()
+    }
+
+    // ── Overlays ────────────────────────────────────────────────────────
 
     pub(super) fn render_automation_overlay(
         &mut self,
@@ -1357,393 +1323,550 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if let Some((automation, runs)) = self.automations.history.clone() {
-            return Some(self.render_automation_history(viewport, automation, runs, cx));
+        if self.automations.delete.is_some() {
+            return Some(self.render_automation_delete(viewport, cx));
+        }
+        if self.automations.agent.is_some() {
+            return Some(self.render_automation_agent(viewport, cx));
+        }
+        if self.automations.history.is_some() {
+            return Some(self.render_automation_history(viewport, cx));
         }
         if self.automations.editor.is_some() {
             return self.render_automation_editor(viewport, window, cx);
         }
-        if self.automations.manager {
-            return Some(self.render_automation_manager(viewport, cx));
-        }
         None
     }
-}
 
-/// Engine errors arrive as `code: message`; keep what a person can act on.
-fn friendly_error(raw: &str) -> String {
-    // Drop leading machine codes ("rpc_failed: ", "automation_x: ") only;
-    // keep prefixes people read, such as "Trigger 2: ".
-    let mut text = raw.trim();
-    while let Some((head, tail)) = text.split_once(": ")
-        && !head.is_empty()
-        && !head.contains(char::is_whitespace)
-    {
-        text = tail.trim();
-    }
-    let mut out = text.to_owned();
-    if let Some(first) = out.chars().next() {
-        out.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
-    }
-    if !out.ends_with(['.', '!', '?']) {
-        out.push('.');
-    }
-    out
-}
-
-fn tone_color(theme: &Theme, tone: Tone) -> gpui::Hsla {
-    match tone {
-        Tone::Success => theme.success,
-        Tone::Danger => theme.danger,
-        Tone::Active => theme.accent,
-        Tone::Muted => theme.text_muted,
-    }
-}
-
-fn status_dot(theme: &Theme, tone: Tone) -> gpui::Div {
-    let color = tone_color(theme, tone);
-    div()
-        .flex_none()
-        .size(px(8.0))
-        .rounded_full()
-        .bg(color)
-        .shadow(vec![gpui::BoxShadow {
-            color: color.opacity(0.35),
-            offset: gpui::point(px(0.0), px(0.0)),
-            blur_radius: px(6.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
-}
-
-fn pill(theme: &Theme, label: &str, tone: Tone) -> gpui::Div {
-    let color = tone_color(theme, tone);
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .px(px(8.0))
-        .py(px(2.0))
-        .rounded_full()
-        .bg(color.opacity(if tone == Tone::Muted { 0.10 } else { 0.14 }))
-        .text_size(crate::typography::text_xs())
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(if tone == Tone::Muted {
-            theme.text_muted
-        } else {
-            color
-        })
-        .when(tone == Tone::Active, |el| {
-            el.child(div().size(px(6.0)).rounded_full().bg(color))
-        })
-        .child(SharedString::from(label.to_owned()))
-}
-
-fn icon_tile(theme: &Theme, path: &'static str, enabled: bool) -> gpui::Div {
-    div()
-        .flex_none()
-        .size(px(34.0))
-        .rounded(px(9.0))
-        .bg(theme.ink(if enabled { 0.07 } else { 0.035 }))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(icon(path).size(px(16.0)).text_color(if enabled {
-            theme.text
-        } else {
-            theme.text_muted.opacity(0.6)
-        }))
-}
-
-pub(super) fn icon_button(
-    theme: &Theme,
-    id: impl Into<SharedString>,
-    path: &'static str,
-    label: &'static str,
-) -> gpui::Stateful<gpui::Div> {
-    let id: SharedString = id.into();
-    let group = SharedString::from(format!("{id}-group"));
-    let text = theme.text;
-    let hover = theme.ink(0.07);
-    div()
-        .id(id)
-        .group(group.clone())
-        .flex_none()
-        .size(px(28.0))
-        .rounded(px(7.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .role(gpui::Role::Button)
-        .aria_label(label)
-        .tab_index(0)
-        .hover(move |s| s.bg(hover))
-        .tooltip(crate::settings::widgets::text_tooltip(label))
-        .child(
-            icon(path)
-                .size(px(15.0))
-                .text_color(theme.text_muted)
-                .group_hover(group, move |s| s.text_color(text)),
-        )
-}
-
-/// A segmented control; `on_select` receives the chosen index.
-pub(super) fn segmented(
-    theme: &Theme,
-    id: &'static str,
-    tabs: &[(&str, Option<usize>)],
-    selected: usize,
-    on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
-) -> gpui::Div {
-    let on_select = std::rc::Rc::new(on_select);
-    let track = theme.ink(0.05);
-    div()
-        .flex_none()
-        .h(px(28.0))
-        .p(px(2.0))
-        .gap(px(2.0))
-        .rounded(px(8.0))
-        .bg(track)
-        .flex()
-        .items_center()
-        .self_start()
-        .children(tabs.iter().enumerate().map(|(index, (label, count))| {
-            let active = index == selected;
-            let on_select = on_select.clone();
-            let text = theme.text;
-            div()
-                .id((id, index))
-                .h(px(24.0))
-                .px(px(10.0))
-                .rounded(px(6.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .text_size(crate::typography::text_xs())
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .cursor_pointer()
-                .role(gpui::Role::Tab)
-                .aria_selected(active)
-                .tab_index(0)
-                .when(active, |tab| {
-                    tab.bg(theme.bg).text_color(theme.text).shadow_sm()
-                })
-                .when(!active, |tab| {
-                    tab.text_color(theme.text_muted)
-                        .hover(move |s| s.text_color(text))
-                })
-                .child(SharedString::from(label.to_string()))
-                .when_some(*count, |tab, count| {
-                    tab.child(
-                        div()
-                            .text_color(theme.text_muted.opacity(0.8))
-                            .child(SharedString::from(count.to_string())),
-                    )
-                })
-                .on_click(move |_, window, cx| on_select(&index, window, cx))
-        }))
-}
-
-/// A selectable chip: presets, events and other small choices.
-pub(super) fn chip(
-    theme: &Theme,
-    id: impl Into<gpui::ElementId>,
-    label: &str,
-    selected: bool,
-    leading: Option<&'static str>,
-) -> gpui::Stateful<gpui::Div> {
-    let hover = theme.ink(0.08);
-    let accent = theme.accent;
-    div()
-        .id(id.into())
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .h(px(28.0))
-        .px(px(10.0))
-        .rounded(px(8.0))
-        .border_1()
-        .text_size(crate::typography::text_xs())
-        .cursor_pointer()
-        .role(gpui::Role::CheckBox)
-        .aria_toggled(if selected {
-            gpui::Toggled::True
-        } else {
-            gpui::Toggled::False
-        })
-        .tab_index(0)
-        .when(selected, |el| {
-            el.border_color(accent.opacity(0.55))
-                .bg(accent.opacity(0.12))
-                .text_color(theme.text_strong)
-                .font_weight(gpui::FontWeight::MEDIUM)
-        })
-        .when(!selected, |el| {
-            el.border_color(theme.border)
-                .text_color(theme.text_muted)
-                .hover(move |s| s.bg(hover))
-        })
-        .when_some(leading, |el, path| {
-            el.child(icon(path).size(px(13.0)).text_color(if selected {
-                theme.text
-            } else {
-                theme.text_muted
+    fn render_automation_delete(&mut self, viewport: gpui::Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::of(cx).clone();
+        let record = self.automations.delete.clone().unwrap();
+        let deleting = self.automations.pending.get(&record.id) == Some(&Pending::Delete);
+        let card = popover::dialog_card(&theme)
+            .w(px(384.0))
+            .gap(px(8.0))
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && !deleting {
+                    this.automations.delete = None;
+                    cx.notify();
+                }
             }))
-        })
-        .child(SharedString::from(label.to_owned()))
-}
+            .child(popover::dialog_title(&theme, &format!("Delete {}?", record.config.name)))
+            .child(popover::dialog_body(
+                &theme,
+                "Future triggers stop immediately. Sessions from earlier runs are kept.",
+            ))
+            .child(
+                div()
+                    .mt(px(12.0))
+                    .flex()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(
+                        controls::btn(&theme, "automation-delete-cancel", Variant::Ghost, None, "Cancel").when(
+                            !deleting,
+                            |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.automations.delete = None;
+                                    cx.notify();
+                                }))
+                            },
+                        ),
+                    )
+                    .child(
+                        controls::btn(&theme, "automation-delete-confirm", Variant::Destructive, None, "Delete")
+                            .when(deleting, |b| b.opacity(0.6))
+                            .when(!deleting, |b| {
+                                b.on_click(cx.listener(move |this, _, _, cx| this.delete_automation(record.clone(), cx)))
+                            }),
+                    ),
+            );
+        popover::modal("automation-delete", viewport, card.into_any_element())
+    }
 
-fn template_card(
-    theme: &Theme,
-    id: impl Into<SharedString>,
-    path: &'static str,
-    name: &str,
-    description: &str,
-    category: Option<&str>,
-) -> gpui::Stateful<gpui::Div> {
-    let hover_border = theme.border_strong;
-    let hover = theme.ink(0.04);
-    div()
-        .id(id.into())
-        .w(px((MANAGER_WIDTH - 40.0 - 10.0) / 2.0 - 1.0))
-        .h(px(96.0))
-        .flex()
-        .gap(px(12.0))
-        .p(px(12.0))
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(theme.border)
-        .cursor_pointer()
-        .role(gpui::Role::Button)
-        .tab_index(0)
-        .hover(move |s| s.border_color(hover_border).bg(hover))
-        .child(icon_tile(theme, path, true).size(px(30.0)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
+    fn render_automation_agent(&mut self, viewport: gpui::Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::of(cx).clone();
+        let harness = self.agent_harness();
+        let dialog = self.automations.agent.as_ref().unwrap();
+        let suggest = dialog.intent == AgentIntent::Suggest;
+        let input = dialog.input.clone();
+        let text_empty = input.read(cx).text().trim().is_empty();
+        let error = dialog.error.clone();
+        let project = dialog.project.clone();
+        let spaces: Vec<(String, String)> = self
+            .state
+            .read(cx)
+            .spaces
+            .iter()
+            .map(|s| (s.id.clone(), s.display_name().to_owned()))
+            .collect();
+        let can_start = project.is_some() && (suggest || !text_empty);
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .text_size(controls::xs())
+            .child(
+                div()
+                    .min_h(px(96.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.ink(0.02))
+                    .child(div().min_h(px(80.0)).child(input.clone())),
+            );
+        if !suggest && text_empty {
+            let mut examples = div().flex().flex_col().gap(px(2.0));
+            for (index, example) in AGENT_EXAMPLES.iter().enumerate() {
+                let text_color = theme.text;
+                let wash = theme.ink(0.05);
+                let fill = input.clone();
+                examples = examples.child(
                     div()
-                        .text_size(crate::typography::text_sm())
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text_strong)
+                        .id(("automation-agent-example", index))
+                        .mx(px(-6.0))
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
                         .truncate()
-                        .child(SharedString::from(name.to_owned())),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .overflow_hidden()
-                        .text_size(crate::typography::text_xs())
-                        .line_height(px(16.0))
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(description.to_owned())),
-                )
-                .when_some(category, |el, category| {
-                    el.child(
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(wash).text_color(text_color))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            fill.update(cx, |input, cx| input.set_text((*example).to_owned(), cx));
+                        }))
+                        .child(*example),
+                );
+            }
+            panel = panel.child(examples);
+        }
+        if spaces.len() > 1 {
+            let key: SharedString = "agent-project".into();
+            self.automations.selects.entry(key.clone()).or_default();
+            let selected = spaces.iter().position(|(id, _)| Some(id) == project.as_ref()).unwrap_or(0);
+            let ids: Vec<String> = spaces.iter().map(|(id, _)| id.clone()).collect();
+            let reach_key = key.clone();
+            let select = crate::settings::widgets::select(
+                "automation-agent-project",
+                "Project",
+                &theme,
+                move |shell: &mut Shell| shell.automations.selects.entry(reach_key.clone()).or_default(),
+            )
+            .options(
+                spaces.iter().map(|(_, name)| crate::settings::widgets::SelectOption::new(name.clone())),
+                selected,
+            )
+            .width(224.0)
+            .on_select(move |shell, ix, _, cx| {
+                if let (Some(dialog), Some(id)) = (shell.automations.agent.as_mut(), ids.get(ix)) {
+                    dialog.project = Some(id.clone());
+                }
+                cx.notify();
+            })
+            .render(&self.automations.selects[&key], cx)
+            .h(px(28.0))
+            .text_size(controls::xs());
+            panel = panel.child(controls::row(&theme, "Project", None, select));
+        }
+        if let Some(error) = error {
+            panel = panel.child(controls::notice(&theme, NoticeTone::Error, div().child(error), None));
+        }
+        let (mark, _) = crate::pickers::harness_brand_icon(harness.clone());
+        let card = popover::dialog_card(&theme)
+            .w(px(448.0))
+            .gap(px(16.0))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                let keystroke = &event.keystroke;
+                if keystroke.key == "escape" {
+                    this.automations.agent = None;
+                    cx.notify();
+                } else if keystroke.key == "enter" && (keystroke.modifiers.platform || keystroke.modifiers.control) {
+                    cx.stop_propagation();
+                    this.start_automation_agent(cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(popover::dialog_title(
+                        &theme,
+                        if suggest { "Suggest automations" } else { "Describe an automation" },
+                    ))
+                    .child(popover::dialog_body(
+                        &theme,
+                        if suggest {
+                            "An agent looks at recent work and proposes automations."
+                        } else {
+                            "An agent sets it up and saves it as a draft for you to review."
+                        },
+                    )),
+            )
+            .child(panel)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(theme.text_muted.opacity(0.7))
-                            .child(SharedString::from(category.to_owned())),
-                    )
-                }),
-        )
-}
-
-fn empty_note(theme: &Theme, path: &'static str, title: &str, body: &str) -> gpui::Div {
-    div()
-        .py(px(28.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(6.0))
-        .text_center()
-        .child(icon(path).size(px(20.0)).text_color(theme.text_muted))
-        .child(
-            div()
-                .text_size(crate::typography::text_sm())
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text)
-                .child(SharedString::from(title.to_owned())),
-        )
-        .child(
-            div()
-                .max_w(px(360.0))
-                .text_size(crate::typography::text_xs())
-                .text_color(theme.text_muted)
-                .child(SharedString::from(body.to_owned())),
-        )
-}
-
-/// The modals' shared frame: wide glass card, capped to the viewport.
-pub(super) fn modal_card(theme: &Theme, width: f32, viewport: gpui::Size<Pixels>) -> gpui::Div {
-    popover::dialog_card(theme)
-        .w(px(width.min(f32::from(viewport.width) - 48.0)))
-        .max_h(viewport.height - px(64.0))
-        .gap(px(14.0))
-}
-
-/// Title, muted subtitle, optional leading control and trailing actions.
-pub(super) fn modal_header(
-    theme: &Theme,
-    title: &str,
-    subtitle: &str,
-    leading: Option<AnyElement>,
-    trailing: Vec<Option<AnyElement>>,
-) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.0))
-        .children(leading)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(popover::dialog_title(theme, title).truncate())
-                .when(!subtitle.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(crate::typography::text_xs())
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(controls::xxs())
                             .text_color(theme.text_muted)
-                            .truncate()
-                            .child(SharedString::from(subtitle.to_owned())),
+                            .child(icon(mark).size(px(12.0)).text_color(theme.text_muted))
+                            .child(format!("Opens a {} session", crate::pickers::harness_display_name(harness))),
                     )
-                }),
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                controls::btn(&theme, "automation-agent-cancel", Variant::Ghost, None, "Cancel").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.automations.agent = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                controls::btn(&theme, "automation-agent-start", Variant::Primary, None, "Start")
+                                    .when(!can_start, |b| b.opacity(0.5).cursor_default())
+                                    .when(can_start, |b| {
+                                        b.on_click(cx.listener(|this, _, _, cx| this.start_automation_agent(cx)))
+                                    }),
+                            ),
+                    ),
+            );
+        popover::modal("automation-agent", viewport, card.into_any_element())
+    }
+
+    fn render_automation_history(&mut self, viewport: gpui::Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::of(cx).clone();
+        let history = self.automations.history.as_ref().unwrap();
+        let automation = history.automation.clone();
+        let runs = history.runs.clone();
+        let error = history.error.clone();
+        let cancelling = history.cancelling.clone();
+        let scroll = history.scroll.clone();
+        let running = self.automations.pending.get(&automation.id) == Some(&Pending::Run);
+        let now = chrono::Utc::now().timestamp_millis();
+        let run_record = automation.clone();
+        let header = controls::sheet_header()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(controls::sheet_title(&theme, automation.config.name.clone()))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(controls::xxs())
+                            .text_color(theme.text_muted)
+                            .child(format::describe_triggers(&automation.config.triggers)),
+                    ),
+            )
+            .child(
+                controls::btn(&theme, "automation-history-run", Variant::Outline, Some(icons::ACTION_PLAY), "Run now")
+                    .when(running, |b| b.opacity(0.6))
+                    .when(!running, |b| {
+                        b.on_click(cx.listener(move |this, _, _, cx| this.run_automation(run_record.clone(), cx)))
+                    }),
+            )
+            .child(
+                controls::icon_btn(&theme, "automation-history-close", icons::CLOSE, "Close").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.automations.history = None;
+                        cx.notify();
+                    },
+                )),
+            );
+        let loading_error = error.is_some();
+        let mut body = controls::sheet_body("automation-history-body", &scroll).text_size(controls::xs());
+        if let Some(error) = error {
+            body = body.child(
+                controls::notice(&theme, NoticeTone::Error, div().child(format!("Couldn’t load runs. {error}")), None)
+                    .mb(px(8.0)),
+            );
+        }
+        match runs {
+            None => {
+                if !loading_error {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(controls::skeleton(&theme, 40.0).rounded(px(6.0)))
+                            .child(controls::skeleton(&theme, 40.0).rounded(px(6.0)))
+                            .child(controls::skeleton(&theme, 40.0).rounded(px(6.0))),
+                    );
+                }
+            }
+            Some(runs) if runs.is_empty() => {
+                body = body.child(
+                    div()
+                        .py(px(40.0))
+                        .flex()
+                        .justify_center()
+                        .text_color(theme.text_muted)
+                        .child("No runs yet."),
+                );
+            }
+            Some(runs) => {
+                let mut list = div().flex().flex_col();
+                let count = runs.len();
+                for (index, run) in runs.into_iter().enumerate() {
+                    let (label, tone) = format::run_status(run.status);
+                    let dot = match tone {
+                        format::RunTone::Success => theme.success,
+                        format::RunTone::Error => theme.danger,
+                        format::RunTone::Info => info_color(),
+                        format::RunTone::Warning => theme.warning,
+                        format::RunTone::Outline => theme.text_muted.opacity(0.5),
+                    };
+                    let title = match (&run.cloud, run.status) {
+                        (Some(cloud), a::AutomationRunStatus::Completed) => {
+                            format!("Started on {}", provider_label(&cloud.provider_id))
+                        }
+                        _ => label.to_owned(),
+                    };
+                    let mut time = format::format_time(run.created_at);
+                    if let Some(duration) = format::run_duration(&run, now) {
+                        time.push_str(&format!(" · {duration}"));
+                    }
+                    let active = matches!(
+                        run.status,
+                        a::AutomationRunStatus::Queued | a::AutomationRunStatus::Running
+                    );
+                    let cancel_id = run.id.clone();
+                    let busy = cancelling.contains(&run.id);
+                    let open = run.clone();
+                    let has_chat = !run.chat_id.is_empty() || run.cloud.is_some();
+                    list = list.child(
+                        div()
+                            .py(px(10.0))
+                            .when(index + 1 < count, |el| el.border_b_1().border_color(theme.border.opacity(0.5)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .min_w_0()
+                                                    .child(div().flex_none().child(title))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_color(theme.text_muted)
+                                                            .child(format!(" · {}", format::run_source_label(&run.source))),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(controls::xxs())
+                                                    .text_color(theme.text_muted)
+                                                    .child(time),
+                                            ),
+                                    )
+                                    .when(active, |row| {
+                                        row.child(
+                                            controls::btn(
+                                                &theme,
+                                                SharedString::from(format!("automation-run-cancel-{}", run.id)),
+                                                Variant::Ghost,
+                                                None,
+                                                "Cancel",
+                                            )
+                                            .text_color(theme.text_muted)
+                                            .when(busy, |b| b.opacity(0.6))
+                                            .when(!busy, |b| {
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_automation_run(cancel_id.clone(), cx)
+                                                }))
+                                            }),
+                                        )
+                                    })
+                                    .when(has_chat, |row| {
+                                        row.child(
+                                            controls::btn(
+                                                &theme,
+                                                SharedString::from(format!("automation-run-open-{}", run.id)),
+                                                Variant::Ghost,
+                                                None,
+                                                "Open",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| this.open_automation_run(&open, cx))),
+                                        )
+                                    }),
+                            )
+                            .when_some(run.error.clone(), |el, error| {
+                                el.child(
+                                    div()
+                                        .mt(px(4.0))
+                                        .pl(px(16.0))
+                                        .max_h(px(48.0))
+                                        .overflow_hidden()
+                                        .text_size(controls::xxs())
+                                        .text_color(theme.danger)
+                                        .child(error),
+                                )
+                            }),
+                    );
+                }
+                body = body.child(list);
+            }
+        }
+        controls::sheet(
+            "automation-history-sheet",
+            &theme,
+            viewport,
+            controls::HISTORY_WIDTH,
+            header,
+            body,
+            None,
+            cx.listener(|this, _, _, cx| {
+                this.automations.history = None;
+                cx.notify();
+            }),
         )
-        .children(trailing.into_iter().flatten())
-}
+    }
 
-pub(super) fn label(theme: &Theme, text: &str) -> gpui::Div {
-    div()
-        .mb(px(6.0))
-        .text_color(theme.text_muted)
-        .text_size(crate::typography::text_xs())
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .child(SharedString::from(text.to_owned()))
-}
+    // ── Fixtures ────────────────────────────────────────────────────────
 
-pub(super) fn button(
-    theme: &Theme,
-    title: &str,
-    key: impl Into<SharedString>,
-) -> gpui::Stateful<gpui::Div> {
-    let key = key.into();
-    popover::btn_ghost(theme, title, key.clone())
-        .id(key)
-        .h(px(28.0))
-        .py(px(0.0))
-        .flex()
-        .items_center()
-        .role(gpui::Role::Button)
-        .tab_index(0)
+    #[cfg(feature = "browser-fixture")]
+    pub(in crate::shell) fn fixture_automations(&mut self, variant: &str, cx: &mut Context<Self>) {
+        // Variants: page, empty, menu, row-menu, history, delete, agent,
+        // editor, editor-new.
+        let project = {
+            let state = self.state.read(cx);
+            state
+                .spaces
+                .iter()
+                .find(|s| s.id == "zuse")
+                .or_else(|| state.spaces.first())
+                .map(|s| (s.id.clone(), s.device_id.clone()))
+        };
+        let Some((project_id, device)) = project else {
+            return;
+        };
+        self.automations.requested = Some(project_id.clone());
+        self.automations.project = Some((project_id.clone(), device));
+        self.automations.editor = None;
+        self.automations.history = None;
+        self.automations.agent = None;
+        self.automations.delete = None;
+        self.automations.load_error = None;
+        // Each fixture route starts with every menu closed.
+        self.automations.new_menu = popover::Popup::default();
+        self.automations.row_menu = popover::Popup::default();
+        self.automations.capabilities = serde_json::json!({"environment":"cloud","cloudWake":true,"slackConfigured":true,"slackTeams":[{"id":"T0ACME"}],"cloudMachines":true,"emailNotifications":true,"slackNotifications":true});
+        self.automations.templates = zuse_automations::templates()
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let now = chrono::Utc::now().timestamp_millis();
+        let agent = zuse_protocol::ChatConfig {
+            harness: HarnessId::ClaudeCode,
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: zuse_protocol::SandboxLevel::WorkspaceWrite,
+        };
+        let rule = |id: &str,
+                    name: &str,
+                    trigger: serde_json::Value,
+                    action: &str,
+                    enabled: bool,
+                    next: Option<i64>| a::Automation {
+            id: id.into(),
+            revision: 1,
+            config: serde_json::from_value(serde_json::json!({
+                "projectId": project_id, "name": name, "enabled": enabled, "action": action,
+                "prompt": "Investigate and report.", "agent": agent, "triggers": [trigger]
+            }))
+            .unwrap(),
+            created_at: 0,
+            updated_at: 0,
+            next_run_at: next,
+        };
+        let triage = rule("triage", "Production alert triage", serde_json::json!({"_tag":"slack","events":["message"],"channelIds":["C0ALERTS"],"keywords":[],"includeBotMessages":true,"botIds":["B0STACK"],"alertsOnly":true}), "auto_triage", true, None);
+        self.automations.rows = Some(vec![
+            triage.clone(),
+            rule("review", "Daily code review", serde_json::json!({"_tag":"schedule","cron":"0 9 * * 1","timezone":"Europe/London"}), "code_scan", true, Some(now + 3 * 3_600_000)),
+            rule("issues", "Fix new GitHub issues", serde_json::json!({"_tag":"github","events":["issues"],"repositories":["opcodehq/zuse"],"actions":["opened"]}), "new_session", true, None),
+            rule("changelog", "Weekly changelog", serde_json::json!({"_tag":"schedule","cron":"0 16 * * 5","timezone":"UTC"}), "new_session", false, None),
+        ]);
+        self.set_route(Route::Automations, cx);
+        match variant {
+            "empty" => self.automations.rows = Some(vec![]),
+            "menu" => self.automations.new_menu.open(()),
+            "row-menu" => self.automations.row_menu.open("triage".into()),
+            "delete" => self.automations.delete = Some(triage.clone()),
+            "agent" => self.open_automation_agent(AgentIntent::Generate, cx),
+            "editor" => self.open_automation_editor(triage.config.clone(), Some(triage.clone()), cx),
+            "editor-new" => {
+                let config = self.default_automation_config(project_id.clone(), cx);
+                self.open_automation_editor(config, None, cx);
+            }
+            "history" => {
+                let run = |id: &str,
+                           source: &str,
+                           status: a::AutomationRunStatus,
+                           ago: i64,
+                           secs: i64,
+                           error: Option<&str>| a::AutomationRun {
+                    id: id.into(),
+                    automation_id: "triage".into(),
+                    revision: 1,
+                    event_id: id.into(),
+                    source: source.into(),
+                    status,
+                    chat_id: "chat-0".into(),
+                    created_at: now - ago,
+                    started_at: (status != a::AutomationRunStatus::Skipped).then_some(now - ago),
+                    finished_at: (status != a::AutomationRunStatus::Running).then_some(now - ago + secs * 1000),
+                    error: error.map(str::to_owned),
+                    output: None,
+                    cloud: None,
+                };
+                self.automations.history = Some(HistorySheet {
+                    automation: triage,
+                    runs: Some(vec![
+                        run("r1", "slack", a::AutomationRunStatus::Running, 90_000, 0, None),
+                        run("r2", "slack", a::AutomationRunStatus::Completed, 3 * 3_600_000, 64, None),
+                        run(
+                            "r3",
+                            "manual",
+                            a::AutomationRunStatus::Failed,
+                            26 * 3_600_000,
+                            12,
+                            Some("The project directory is unavailable on this host."),
+                        ),
+                        run("r4", "slack", a::AutomationRunStatus::Skipped, 2 * 86_400_000, 0, Some("Rate limit reached")),
+                    ]),
+                    error: None,
+                    cancelling: HashSet::new(),
+                    scroll: gpui::ScrollHandle::new(),
+                    _poll: None,
+                });
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
 }

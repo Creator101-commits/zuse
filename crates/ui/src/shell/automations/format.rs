@@ -1,31 +1,12 @@
-//! Human wording for automations: schedules, triggers, actions, run states
-//! and times. Pure functions so the copy is unit tested.
-use chrono::{DateTime, TimeZone, Utc};
+//! Port of the automations PR's `automation-format.ts` and its English copy
+//! (`locales/en/desktop/automations.json`): trigger, schedule, action and run
+//! wording, schedule presets, and the library filter.
+use chrono::{DateTime, Local, TimeZone, Utc};
 use zuse_protocol::automation as a;
 
-pub(super) const SLACK_EVENTS: &[(&str, &str)] = &[
-    ("message", "Messages"),
-    ("mention", "Mentions"),
-    ("reaction", "Reactions"),
-];
-pub(super) const GITHUB_EVENTS: &[(&str, &str)] = &[
-    ("issues", "Issues"),
-    ("issue_comment", "Issue comments"),
-    ("pull_request", "Pull requests"),
-    ("pull_request_review", "Reviews"),
-    ("pull_request_review_comment", "Review comments"),
-    ("check_run", "Check runs"),
-    ("push", "Pushes"),
-];
-/// One-click schedules; the cron stays editable underneath.
-pub(super) const SCHEDULE_PRESETS: &[(&str, &str)] = &[
-    ("Every hour", "0 * * * *"),
-    ("Every day", "0 9 * * *"),
-    ("Weekdays", "0 9 * * MON-FRI"),
-    ("Every week", "0 9 * * MON"),
-];
+pub(super) type TriggerKind = &'static str;
 
-pub(super) fn trigger_kind(t: &a::AutomationTrigger) -> &'static str {
+pub(super) fn trigger_kind(t: &a::AutomationTrigger) -> TriggerKind {
     match t {
         a::AutomationTrigger::Manual {} => "manual",
         a::AutomationTrigger::Schedule { .. } => "schedule",
@@ -37,23 +18,11 @@ pub(super) fn trigger_kind(t: &a::AutomationTrigger) -> &'static str {
     }
 }
 
-pub(super) fn trigger_icon(kind: &str) -> &'static str {
-    match kind {
-        "schedule" => crate::icons::CLOCK_CIRCLE,
-        "slack" => crate::icons::CHAT_ROUND_LINE,
-        "github" => crate::icons::SITE_GITHUB,
-        "webhook" => crate::icons::GLOBAL,
-        "security_scan" => crate::icons::ALERT_CIRCLE,
-        "snapshot_build" => crate::icons::ACTION_BUILD,
-        _ => crate::icons::ACTION_PLAY,
-    }
-}
-
-pub(super) fn trigger_title(kind: &str) -> &'static str {
+pub(super) fn trigger_label(kind: &str) -> &'static str {
     match kind {
         "schedule" => "Schedule",
-        "slack" => "Slack",
         "github" => "GitHub",
+        "slack" => "Slack",
         "webhook" => "Webhook",
         "security_scan" => "Security scan",
         "snapshot_build" => "Snapshot build",
@@ -61,266 +30,46 @@ pub(super) fn trigger_title(kind: &str) -> &'static str {
     }
 }
 
-fn labels(values: &[String], table: &[(&str, &str)]) -> String {
-    let names: Vec<String> = values
-        .iter()
-        .map(|v| {
-            table
-                .iter()
-                .find(|(id, _)| id == v)
-                .map(|(_, label)| label.to_lowercase())
-                .unwrap_or_else(|| v.replace('_', " "))
-        })
-        .collect();
-    join_or(&names)
-}
-
-fn join_or(items: &[String]) -> String {
-    match items {
-        [] => String::new(),
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
-    }
-}
-
-fn scope(items: &[String], noun: &str) -> String {
-    match items {
-        [] => String::new(),
-        [one] => format!(" in {one}"),
-        [first, rest @ ..] => format!(" in {first} +{} {noun}", rest.len()),
-    }
-}
-
-/// "Weekdays at 09:00 UTC", "Slack messages in C123", "Manual".
-pub(super) fn describe_trigger(t: &a::AutomationTrigger) -> String {
-    match t {
-        a::AutomationTrigger::Manual {} => "Run manually".into(),
-        a::AutomationTrigger::Schedule {
-            cron,
-            timezone,
-            once_at,
-        } => match once_at {
-            Some(at) => chrono::DateTime::parse_from_rfc3339(at)
-                .map(|at| format!("Once on {}", at.format("%b %-d, %Y at %H:%M")))
-                .unwrap_or_else(|_| "Once (invalid time)".into()),
-            None => match describe_cron(cron) {
-                Some(text) => format!("{text} {}", short_zone(timezone)),
-                None => format!("Cron {cron} {}", short_zone(timezone)),
-            },
-        },
-        a::AutomationTrigger::Slack {
-            events,
-            channel_ids,
-            alerts_only,
-            ..
-        } => {
-            let what = if *alerts_only {
-                "production alerts".to_owned()
-            } else if events.is_empty() {
-                "events".to_owned()
-            } else {
-                labels(events, SLACK_EVENTS)
-            };
-            format!("Slack {what}{}", scope(channel_ids, "channels"))
-        }
-        a::AutomationTrigger::Github {
-            events,
-            repositories,
-            ..
-        } => {
-            let what = if events.is_empty() {
-                "events".to_owned()
-            } else {
-                labels(events, GITHUB_EVENTS)
-            };
-            format!("GitHub {what}{}", scope(repositories, "repos"))
-        }
-        a::AutomationTrigger::Webhook {} => "Incoming webhook".into(),
-        a::AutomationTrigger::SecurityScan {} => "When a security scan completes".into(),
-        a::AutomationTrigger::SnapshotBuild {} => "When a snapshot build completes".into(),
-    }
-}
-
-fn short_zone(zone: &str) -> String {
-    if zone.is_empty() {
-        return String::new();
-    }
-    format!("({zone})")
-}
-
-const WEEKDAYS: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
+pub(super) const GITHUB_EVENTS: &[(&str, &str)] = &[
+    ("issue_comment", "Issue comment"),
+    ("issues", "Issue"),
+    ("pull_request", "Pull request"),
+    ("pull_request_review", "PR review"),
+    ("pull_request_review_comment", "PR review comment"),
+    ("check_run", "Check run"),
+    ("push", "Push"),
 ];
 
-fn weekday(field: &str) -> Option<&'static str> {
-    let upper = field.to_ascii_uppercase();
-    let index = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
-        .iter()
-        .position(|d| *d == upper)
-        .or_else(|| field.parse::<usize>().ok().filter(|d| *d <= 6))?;
-    Some(WEEKDAYS[index])
-}
+pub(super) const SLACK_EVENTS: &[(&str, &str)] = &[
+    ("mention", "Mentions"),
+    ("message", "Channel messages"),
+    ("reaction", "Reactions"),
+];
 
-/// Plain wording for the common cron shapes; `None` for anything unusual,
-/// where the raw expression is clearer than a paraphrase.
-pub(super) fn describe_cron(cron: &str) -> Option<String> {
-    let f: Vec<&str> = cron.split_whitespace().collect();
-    let [minute, hour, day, month, week] = f.as_slice() else {
-        return None;
-    };
-    let num = |s: &str| s.parse::<u32>().ok();
-    if let Some(step) = minute.strip_prefix("*/").and_then(num)
-        && [*hour, *day, *month, *week] == ["*"; 4]
-    {
-        return Some(format!("Every {step} minutes"));
-    }
-    if *month != "*" {
-        return None;
-    }
-    let m = num(minute)?;
-    if m > 59 {
-        return None;
-    }
-    if *hour == "*" && *day == "*" && *week == "*" {
-        return Some(if m == 0 {
-            "Every hour".into()
-        } else {
-            format!("Every hour at :{m:02}")
-        });
-    }
-    if let Some(step) = hour.strip_prefix("*/").and_then(num)
-        && *day == "*"
-        && *week == "*"
-    {
-        return Some(format!("Every {step} hours"));
-    }
-    let h = num(hour).filter(|h| *h <= 23)?;
-    let at = format!("at {h:02}:{m:02}");
-    match (*day, *week) {
-        ("*", "*") => Some(format!("Every day {at}")),
-        ("*", "MON-FRI" | "mon-fri" | "1-5") => Some(format!("Weekdays {at}")),
-        ("*", "SAT,SUN" | "sat,sun" | "0,6" | "6,0") => Some(format!("Weekends {at}")),
-        ("*", w) => weekday(w).map(|d| format!("Every {d} {at}")),
-        (d, "*") => num(d)
-            .filter(|d| (1..=31).contains(d))
-            .map(|d| format!("Monthly on day {d} {at}")),
-        _ => None,
-    }
-}
+pub(super) const ACTIONS: &[(a::AutomationAction, &str, &str)] = &[
+    (
+        a::AutomationAction::NewSession,
+        "Start new session",
+        "Start a fresh session for every trigger.",
+    ),
+    (
+        a::AutomationAction::ExistingSession,
+        "Message existing session",
+        "Send each trigger to one ongoing session.",
+    ),
+    (
+        a::AutomationAction::AutoTriage,
+        "Auto-triage",
+        "Triage incoming Slack messages and reply in thread.",
+    ),
+    (
+        a::AutomationAction::CodeScan,
+        "Code scan",
+        "Start a fresh read-only code scan for every trigger.",
+    ),
+];
 
-pub(super) fn action_title(action: a::AutomationAction) -> &'static str {
-    match action {
-        a::AutomationAction::NewSession => "New session",
-        a::AutomationAction::ExistingSession => "Existing session",
-        a::AutomationAction::AutoTriage => "Slack triage",
-        a::AutomationAction::CodeScan => "Read-only scan",
-    }
-}
-
-pub(super) fn action_description(action: a::AutomationAction) -> &'static str {
-    match action {
-        a::AutomationAction::NewSession => "Start a fresh agent session for every run.",
-        a::AutomationAction::ExistingSession => "Send each run into one ongoing session.",
-        a::AutomationAction::AutoTriage => {
-            "Investigate in an isolated worktree and reply in the Slack thread."
-        }
-        a::AutomationAction::CodeScan => "Review the code without changing files.",
-    }
-}
-
-pub(super) fn action_icon(action: a::AutomationAction) -> &'static str {
-    match action {
-        a::AutomationAction::NewSession => crate::icons::PEN_NEW_SQUARE,
-        a::AutomationAction::ExistingSession => crate::icons::CHAT_ROUND_LINE,
-        a::AutomationAction::AutoTriage => crate::icons::TOOL_AGENT,
-        a::AutomationAction::CodeScan => crate::icons::EYE,
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Tone {
-    Success,
-    Danger,
-    Active,
-    Muted,
-}
-
-pub(super) fn run_status(status: a::AutomationRunStatus) -> (&'static str, Tone) {
-    use a::AutomationRunStatus as S;
-    match status {
-        S::Queued => ("Queued", Tone::Muted),
-        S::Running => ("Running", Tone::Active),
-        S::Cancelling => ("Cancelling", Tone::Active),
-        S::Completed => ("Completed", Tone::Success),
-        S::Failed => ("Failed", Tone::Danger),
-        S::Cancelled => ("Cancelled", Tone::Muted),
-        S::Skipped => ("Skipped", Tone::Muted),
-    }
-}
-
-pub(super) fn source_title(source: &str) -> &str {
-    match source {
-        "manual" => "Manual run",
-        "schedule" => "Scheduled",
-        "slack" => "Slack",
-        "github" => "GitHub",
-        "webhook" => "Webhook",
-        "security_scan" => "Security scan",
-        "snapshot_build" => "Snapshot build",
-        other => other,
-    }
-}
-
-/// "in 3h", "in 2d", "5m ago", "just now".
-pub(super) fn relative(ms: i64, now: i64) -> String {
-    let delta = ms - now;
-    let secs = delta.unsigned_abs() / 1000;
-    let unit = if secs < 45 {
-        return "just now".into();
-    } else if secs < 3600 {
-        format!("{}m", (secs + 30) / 60)
-    } else if secs < 86_400 {
-        let h = secs / 3600;
-        let m = (secs % 3600) / 60;
-        if h < 6 && m > 0 {
-            format!("{h}h {m}m")
-        } else {
-            format!("{h}h")
-        }
-    } else if secs < 86_400 * 14 {
-        format!("{}d", secs / 86_400)
-    } else {
-        return absolute(ms);
-    };
-    if delta >= 0 {
-        format!("in {unit}")
-    } else {
-        format!("{unit} ago")
-    }
-}
-
-pub(super) fn absolute(ms: i64) -> String {
-    let Some(at) = Utc.timestamp_millis_opt(ms).single() else {
-        return String::new();
-    };
-    let local: DateTime<chrono::Local> = at.with_timezone(&chrono::Local);
-    local.format("%b %-d, %H:%M").to_string()
-}
-
-pub(super) fn duration(ms: i64) -> String {
-    let secs = (ms.max(0) + 500) / 1000;
-    match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
-        _ => format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60),
-    }
-}
+pub(super) const RATE_WINDOWS: &[(i64, &str)] = &[(60, "minute"), (3600, "hour"), (86400, "day")];
 
 /// The host's IANA zone, falling back to UTC.
 pub(super) fn local_timezone() -> String {
@@ -330,129 +79,489 @@ pub(super) fn local_timezone() -> String {
         .unwrap_or_else(|| "UTC".into())
 }
 
-/// The next `count` occurrences of a schedule, or the validation error.
-pub(super) fn upcoming(
-    trigger: &a::AutomationTrigger,
-    now: i64,
-    count: usize,
-) -> Result<Vec<i64>, String> {
-    zuse_automations::schedule::validate(trigger)?;
-    let mut out = Vec::new();
-    let mut cursor = now;
-    while out.len() < count {
-        match zuse_automations::schedule::next(trigger, cursor)? {
-            Some(at) => {
-                out.push(at);
-                cursor = at;
-            }
-            None => break,
-        }
+pub(super) fn new_trigger(kind: &str) -> a::AutomationTrigger {
+    match kind {
+        "schedule" => a::AutomationTrigger::Schedule {
+            cron: "0 9 * * *".into(),
+            timezone: local_timezone(),
+            once_at: None,
+        },
+        "github" => a::AutomationTrigger::Github {
+            events: vec!["issues".into()],
+            repositories: vec![],
+            actions: vec![],
+        },
+        "slack" => a::AutomationTrigger::Slack {
+            events: vec!["mention".into()],
+            channel_ids: vec![],
+            keywords: vec![],
+            include_bot_messages: false,
+            bot_ids: vec![],
+            alerts_only: false,
+        },
+        "webhook" => a::AutomationTrigger::Webhook {},
+        "security_scan" => a::AutomationTrigger::SecurityScan {},
+        "snapshot_build" => a::AutomationTrigger::SnapshotBuild {},
+        _ => a::AutomationTrigger::Manual {},
     }
-    Ok(out)
 }
 
-/// An occurrence in the schedule's own zone: "Mon, Nov 16 · 09:00".
-pub(super) fn in_zone(ms: i64, zone: &str) -> String {
+pub(super) fn split_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+// ── Schedules ────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScheduleKind {
+    Hourly,
+    Daily,
+    Weekly,
+    Once,
+    Custom,
+}
+
+pub(super) const SCHEDULE_KINDS: &[(ScheduleKind, &str)] = &[
+    (ScheduleKind::Hourly, "Every hour"),
+    (ScheduleKind::Daily, "Every day"),
+    (ScheduleKind::Weekly, "Every week"),
+    (ScheduleKind::Once, "Run once"),
+    (ScheduleKind::Custom, "Custom schedule"),
+];
+
+pub(super) const WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+const WEEKDAY_TOKENS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ScheduleForm {
+    pub kind: ScheduleKind,
+    pub hour: u32,
+    pub minute: u32,
+    pub weekday: u32,
+}
+
+fn field(value: &str, max: u32) -> Option<u32> {
+    (!value.is_empty() && value.len() <= 2 && value.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
+        .filter(|v| *v <= max)
+}
+
+fn weekday_field(value: &str) -> Option<u32> {
+    if let Some(i) = WEEKDAY_TOKENS
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case(value))
+    {
+        return Some(i as u32);
+    }
+    field(value, 7).map(|d| d % 7)
+}
+
+/// Recognise the presets the form can edit; anything else stays custom.
+pub(super) fn schedule_form(cron: &str, once_at: Option<&str>) -> ScheduleForm {
+    let fallback = |kind| ScheduleForm {
+        kind,
+        hour: 9,
+        minute: 0,
+        weekday: 1,
+    };
+    if once_at.is_some() {
+        return fallback(ScheduleKind::Once);
+    }
+    let parts: Vec<&str> = cron.split_whitespace().collect();
+    if parts.len() == 5 && parts[2] == "*" && parts[3] == "*" {
+        let minute = field(parts[0], 59);
+        if let Some(minute) = minute
+            && parts[1] == "*"
+            && parts[4] == "*"
+        {
+            return ScheduleForm {
+                minute,
+                ..fallback(ScheduleKind::Hourly)
+            };
+        }
+        if let (Some(minute), Some(hour)) = (minute, field(parts[1], 23)) {
+            if parts[4] == "*" {
+                return ScheduleForm {
+                    kind: ScheduleKind::Daily,
+                    hour,
+                    minute,
+                    weekday: 1,
+                };
+            }
+            if let Some(weekday) = weekday_field(parts[4]) {
+                return ScheduleForm {
+                    kind: ScheduleKind::Weekly,
+                    hour,
+                    minute,
+                    weekday,
+                };
+            }
+        }
+    }
+    fallback(ScheduleKind::Custom)
+}
+
+/// The cron for a preset; `custom` and `once` keep the caller's own value.
+pub(super) fn preset_cron(form: ScheduleForm) -> String {
+    match form.kind {
+        ScheduleKind::Hourly => format!("{} * * * *", form.minute),
+        ScheduleKind::Weekly => format!("{} {} * * {}", form.minute, form.hour, form.weekday),
+        _ => format!("{} {} * * *", form.minute, form.hour),
+    }
+}
+
+pub(super) fn format_clock(hour: u32, minute: u32) -> String {
+    format!("{hour:02}:{minute:02}")
+}
+
+/// A new schedule trigger of `kind`, as the add menu creates it.
+pub(super) fn schedule_trigger(kind: ScheduleKind) -> a::AutomationTrigger {
+    let timezone = local_timezone();
+    match kind {
+        ScheduleKind::Once => a::AutomationTrigger::Schedule {
+            cron: "0 9 * * *".into(),
+            timezone,
+            once_at: Some(
+                (Utc::now() + chrono::Duration::hours(1))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            ),
+        },
+        ScheduleKind::Custom => a::AutomationTrigger::Schedule {
+            cron: "30 9 * * 1-5".into(),
+            timezone,
+            once_at: None,
+        },
+        kind => a::AutomationTrigger::Schedule {
+            cron: preset_cron(ScheduleForm {
+                kind,
+                hour: 9,
+                minute: 0,
+                weekday: 1,
+            }),
+            timezone,
+            once_at: None,
+        },
+    }
+}
+
+/// `datetime-local`-style `YYYY-MM-DDTHH:MM` in local time for an ISO instant.
+pub(super) fn to_datetime_local(iso: &str) -> String {
+    DateTime::parse_from_rfc3339(iso)
+        .map(|at| at.with_timezone(&Local).format("%Y-%m-%dT%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// Parse a local `YYYY-MM-DDTHH:MM` (or `YYYY-MM-DD HH:MM`) back to ISO UTC.
+pub(super) fn from_datetime_local(value: &str) -> Option<String> {
+    let value = value.trim().replace(' ', "T");
+    let naive = chrono::NaiveDateTime::parse_from_str(&value, "%Y-%m-%dT%H:%M").ok()?;
+    let at = naive.and_local_timezone(Local).earliest()?;
+    Some(
+        at.with_timezone(&Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    )
+}
+
+// ── Summaries ────────────────────────────────────────────────────────────
+
+/// `formatDate({month:"short", day:"numeric", hour:"numeric", minute:"2-digit"})`
+/// in English: "Nov 16, 9:00 AM".
+pub(super) fn format_time(ms: i64) -> String {
     let Some(at) = Utc.timestamp_millis_opt(ms).single() else {
         return String::new();
     };
-    match zone.parse::<chrono_tz::Tz>() {
-        Ok(tz) => at
-            .with_timezone(&tz)
-            .format("%a, %b %-d · %H:%M")
-            .to_string(),
-        Err(_) => at.format("%a, %b %-d · %H:%M UTC").to_string(),
+    at.with_timezone(&Local)
+        .format("%b %-d, %-I:%M %p")
+        .to_string()
+}
+
+fn format_iso(iso: &str) -> String {
+    DateTime::parse_from_rfc3339(iso)
+        .map(|at| format_time(at.timestamp_millis()))
+        .unwrap_or_else(|_| iso.to_owned())
+}
+
+pub(super) fn describe_schedule(cron: &str, timezone: &str, once_at: Option<&str>) -> String {
+    let form = schedule_form(cron, once_at);
+    let zone = if timezone == local_timezone() {
+        String::new()
+    } else {
+        format!(" ({timezone})")
+    };
+    match (form.kind, once_at) {
+        (ScheduleKind::Once, Some(at)) => format!("Once on {}", format_iso(at)),
+        (ScheduleKind::Hourly, _) => format!("Every hour at :{:02}", form.minute),
+        (ScheduleKind::Daily, _) => {
+            format!("Every day at {}{zone}", format_clock(form.hour, form.minute))
+        }
+        (ScheduleKind::Weekly, _) => format!(
+            "Every {} at {}{zone}",
+            WEEKDAYS[form.weekday as usize % 7],
+            format_clock(form.hour, form.minute)
+        ),
+        _ => format!("Cron {cron}{zone}"),
     }
+}
+
+fn labels_for(values: &[String], table: &[(&str, &str)]) -> String {
+    values
+        .iter()
+        .map(|v| {
+            table
+                .iter()
+                .find(|(id, _)| id == v)
+                .map(|(_, label)| (*label).to_owned())
+                .unwrap_or_else(|| v.clone())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Trigger summary without its family name, for places that already show it.
+pub(super) fn trigger_detail(t: &a::AutomationTrigger) -> String {
+    match t {
+        a::AutomationTrigger::Schedule {
+            cron,
+            timezone,
+            once_at,
+        } => describe_schedule(cron, timezone, once_at.as_deref()),
+        a::AutomationTrigger::Github {
+            events,
+            repositories,
+            ..
+        } => {
+            let events = labels_for(events, GITHUB_EVENTS);
+            if repositories.is_empty() {
+                events
+            } else {
+                format!("{events} in {}", repositories.join(", "))
+            }
+        }
+        a::AutomationTrigger::Slack {
+            events,
+            channel_ids,
+            ..
+        } => {
+            let events = labels_for(events, SLACK_EVENTS);
+            match channel_ids.len() {
+                0 => events,
+                1 => format!("{events} in 1 channel"),
+                n => format!("{events} in {n} channels"),
+            }
+        }
+        a::AutomationTrigger::Webhook {}
+        | a::AutomationTrigger::SecurityScan {}
+        | a::AutomationTrigger::SnapshotBuild {} => "Incoming events".into(),
+        a::AutomationTrigger::Manual {} => "Started by hand".into(),
+    }
+}
+
+pub(super) fn describe_trigger(t: &a::AutomationTrigger) -> String {
+    match t {
+        a::AutomationTrigger::Schedule { .. } => trigger_detail(t),
+        a::AutomationTrigger::Github { .. } | a::AutomationTrigger::Slack { .. } => format!(
+            "{} {}",
+            trigger_label(trigger_kind(t)),
+            trigger_detail(t).to_lowercase()
+        ),
+        a::AutomationTrigger::Webhook {} => "Webhook events".into(),
+        a::AutomationTrigger::SecurityScan {} => "Security scan events".into(),
+        a::AutomationTrigger::SnapshotBuild {} => "Snapshot build events".into(),
+        a::AutomationTrigger::Manual {} => "Manual runs only".into(),
+    }
+}
+
+pub(super) fn describe_triggers(triggers: &[a::AutomationTrigger]) -> String {
+    triggers
+        .iter()
+        .map(describe_trigger)
+        .collect::<Vec<_>>()
+        .join(" or ")
+}
+
+/// Schedule problems the host would reject; `None` when valid.
+pub(super) fn schedule_error(t: &a::AutomationTrigger) -> Option<String> {
+    matches!(t, a::AutomationTrigger::Schedule { .. })
+        .then(|| zuse_automations::schedule::validate(t).err())
+        .flatten()
+}
+
+pub(super) fn next_scheduled(t: &a::AutomationTrigger) -> Option<i64> {
+    zuse_automations::schedule::next(t, Utc::now().timestamp_millis())
+        .ok()
+        .flatten()
+}
+
+// ── Runs ─────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunTone {
+    Success,
+    Error,
+    Info,
+    Warning,
+    Outline,
+}
+
+pub(super) fn run_status(status: a::AutomationRunStatus) -> (&'static str, RunTone) {
+    use a::AutomationRunStatus as S;
+    match status {
+        S::Queued => ("Queued", RunTone::Outline),
+        S::Running => ("Running", RunTone::Info),
+        S::Completed => ("Completed", RunTone::Success),
+        S::Failed => ("Failed", RunTone::Error),
+        S::Cancelled => ("Cancelled", RunTone::Outline),
+        S::Cancelling => ("Cancelling", RunTone::Warning),
+        S::Skipped => ("Skipped", RunTone::Outline),
+    }
+}
+
+pub(super) fn run_is_active(run: &a::AutomationRun) -> bool {
+    use a::AutomationRunStatus as S;
+    matches!(run.status, S::Queued | S::Running | S::Cancelling)
+}
+
+pub(super) fn run_source_label(source: &str) -> String {
+    match source {
+        "manual" => "Manual run".into(),
+        "schedule" => "Schedule".into(),
+        "github" => "GitHub event".into(),
+        "slack" => "Slack event".into(),
+        "webhook" => "Webhook".into(),
+        "security_scan" => "Security scan".into(),
+        "snapshot_build" => "Snapshot build".into(),
+        other => other.replace('_', " "),
+    }
+}
+
+pub(super) fn format_duration(ms: i64) -> String {
+    let seconds = (ms.max(0) as f64 / 1000.0).round() as i64;
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        return if seconds % 60 != 0 {
+            format!("{minutes}m {}s", seconds % 60)
+        } else {
+            format!("{minutes}m")
+        };
+    }
+    if minutes % 60 != 0 {
+        format!("{}h {}m", minutes / 60, minutes % 60)
+    } else {
+        format!("{}h", minutes / 60)
+    }
+}
+
+pub(super) fn run_duration(run: &a::AutomationRun, now: i64) -> Option<String> {
+    let start = run.started_at?;
+    Some(format_duration(run.finished_at.unwrap_or(now) - start))
+}
+
+// ── Library filter ───────────────────────────────────────────────────────
+
+pub(super) fn filter_automations<'a>(
+    records: &'a [a::Automation],
+    query: &str,
+) -> Vec<&'a a::Automation> {
+    let search = query.trim().to_lowercase();
+    records
+        .iter()
+        .filter(|record| {
+            search.is_empty() || {
+                let c = &record.config;
+                let mut haystack = vec![c.name.clone(), c.description.clone(), c.prompt.clone()];
+                haystack.extend(c.triggers.iter().map(describe_trigger));
+                haystack.join(" ").to_lowercase().contains(&search)
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn common_crons_read_naturally() {
-        for (cron, text) in [
-            ("0 9 * * MON-FRI", "Weekdays at 09:00"),
-            ("30 7 * * *", "Every day at 07:30"),
-            ("0 * * * *", "Every hour"),
-            ("15 * * * *", "Every hour at :15"),
-            ("*/10 * * * *", "Every 10 minutes"),
-            ("0 */4 * * *", "Every 4 hours"),
-            ("0 9 * * MON", "Every Monday at 09:00"),
-            ("0 9 * * 0", "Every Sunday at 09:00"),
-            ("0 18 1 * *", "Monthly on day 1 at 18:00"),
-        ] {
-            assert_eq!(describe_cron(cron).as_deref(), Some(text), "{cron}");
-        }
-        for cron in [
-            "0 9 * 1 *",
-            "0 9 1 * MON",
-            "bad",
-            "61 9 * * *",
-            "0 9 * * FOO",
-        ] {
-            assert_eq!(describe_cron(cron), None, "{cron}");
+    fn schedule(cron: &str, zone: &str) -> a::AutomationTrigger {
+        a::AutomationTrigger::Schedule {
+            cron: cron.into(),
+            timezone: zone.into(),
+            once_at: None,
         }
     }
 
     #[test]
-    fn triggers_summarize_their_filters() {
+    fn presets_round_trip_like_the_pr() {
+        for (cron, kind) in [
+            ("15 * * * *", ScheduleKind::Hourly),
+            ("0 9 * * *", ScheduleKind::Daily),
+            ("30 18 * * 1", ScheduleKind::Weekly),
+            ("0 9 * * MON", ScheduleKind::Weekly),
+            ("30 9 * * 1-5", ScheduleKind::Custom),
+            ("0 9 1 * *", ScheduleKind::Custom),
+        ] {
+            let form = schedule_form(cron, None);
+            assert_eq!(form.kind, kind, "{cron}");
+            if !matches!(kind, ScheduleKind::Custom) && cron != "0 9 * * MON" {
+                assert_eq!(preset_cron(form), cron);
+            }
+        }
+        assert_eq!(schedule_form("x", Some("2026-01-01T00:00:00Z")).kind, ScheduleKind::Once);
+    }
+
+    #[test]
+    fn summaries_match_the_pr_copy() {
+        assert_eq!(describe_trigger(&schedule("15 * * * *", "UTC")), "Every hour at :15");
+        assert_eq!(
+            describe_trigger(&schedule("0 9 * * 1", "Mars/None")),
+            "Every Monday at 09:00 (Mars/None)"
+        );
+        assert_eq!(
+            describe_trigger(&schedule("30 9 * * 1-5", "Mars/None")),
+            "Cron 30 9 * * 1-5 (Mars/None)"
+        );
         let slack = a::AutomationTrigger::Slack {
-            events: vec!["message".into(), "mention".into()],
+            events: vec!["mention".into(), "message".into()],
             channel_ids: vec!["C1".into(), "C2".into()],
             keywords: vec![],
             include_bot_messages: false,
             bot_ids: vec![],
             alerts_only: false,
         };
-        assert_eq!(
-            describe_trigger(&slack),
-            "Slack messages or mentions in C1 +1 channels"
-        );
+        assert_eq!(trigger_detail(&slack), "Mentions, Channel messages in 2 channels");
+        assert_eq!(describe_trigger(&slack), "Slack mentions, channel messages in 2 channels");
         let github = a::AutomationTrigger::Github {
             events: vec!["issues".into()],
             repositories: vec!["acme/app".into()],
             actions: vec![],
         };
-        assert_eq!(describe_trigger(&github), "GitHub issues in acme/app");
-        let schedule = a::AutomationTrigger::Schedule {
-            cron: "0 9 * * MON-FRI".into(),
-            timezone: "UTC".into(),
-            once_at: None,
-        };
-        assert_eq!(describe_trigger(&schedule), "Weekdays at 09:00 (UTC)");
+        assert_eq!(describe_trigger(&github), "GitHub issue in acme/app");
+        assert_eq!(describe_trigger(&a::AutomationTrigger::Manual {}), "Manual runs only");
     }
 
     #[test]
-    fn times_are_relative_and_durations_compact() {
-        let now = 1_800_000_000_000;
-        assert_eq!(relative(now + 10_000, now), "just now");
-        assert_eq!(relative(now + 5 * 60_000, now), "in 5m");
-        assert_eq!(relative(now - 3 * 3_600_000, now), "3h ago");
-        assert_eq!(relative(now + 2 * 86_400_000, now), "in 2d");
-        assert_eq!(duration(64_000), "1m 04s");
-        assert_eq!(duration(9_400), "9s");
-        assert_eq!(duration(3_723_000), "1h 02m");
-    }
-
-    #[test]
-    fn upcoming_lists_occurrences_or_explains_errors() {
-        let t = a::AutomationTrigger::Schedule {
-            cron: "0 9 * * *".into(),
-            timezone: "UTC".into(),
-            once_at: None,
-        };
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-13T10:00:00Z")
-            .unwrap()
-            .timestamp_millis();
-        let next = upcoming(&t, now, 3).unwrap();
-        assert_eq!(next.len(), 3);
-        assert_eq!(in_zone(next[0], "UTC"), "Sat, Nov 14 · 09:00");
-        let bad = a::AutomationTrigger::Schedule {
-            cron: "* *".into(),
-            timezone: "UTC".into(),
-            once_at: None,
-        };
-        assert!(upcoming(&bad, now, 3).is_err());
+    fn durations_and_local_times() {
+        assert_eq!(format_duration(9_400), "9s");
+        assert_eq!(format_duration(120_000), "2m");
+        assert_eq!(format_duration(64_000), "1m 4s");
+        assert_eq!(format_duration(3_720_000), "1h 2m");
+        let iso = "2026-11-16T09:30:00.000Z";
+        let local = to_datetime_local(iso);
+        assert_eq!(from_datetime_local(&local).as_deref(), Some(iso));
     }
 }

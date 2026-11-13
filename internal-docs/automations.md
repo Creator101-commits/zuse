@@ -8,24 +8,24 @@ Cloudflare Durable Objects.
 
 ## Use
 
-Open **Automations** from a project's context menu, or from the **Automations**
-section of a project session's card (which lists each rule with its next run and a
-hover **Run now**). The manager shows delivery readiness (local host vs. cloud,
-linked Slack teams, Connect Slack), All/Active/Paused filters, and one row per rule
-with a plain-language trigger summary ("Weekdays at 09:00 (Europe/London)"), next
-run, Run now, history and an enable switch. With no rules it shows popular templates.
+The UI mirrors PR #980. **Automations** is a sidebar page (also reachable from a
+project's context menu). The header's **+ New** menu offers Blank automation, From a
+template, Describe to an agent and Suggest automations. **Your automations** lists
+each rule with its trigger summary and agent, status (Off / Next … / On), an enable
+switch and a ⋯ menu (Run now, Runs, Edit, Duplicate, Delete); a search field appears
+past six rules. **Templates** lists the catalog in two columns with a category filter.
 
-**New automation** opens a template gallery (filter by category, or start from
-scratch), then a sectioned form: Basics, When it runs, What it does, Agent, Notify
-when finished, and a collapsed Advanced section (queueing, concurrency, rate limit,
-cloud machine). Schedules offer presets plus a cron field, default to the host's
-IANA timezone, support one-time runs, and preview the next three occurrences or the
-exact validation error. Slack/GitHub events are chips; webhook rules show copyable
-URL and masked token after saving. Fields are validated inline before saving
-(⌘/Ctrl+Enter saves, Escape closes); deleting needs a second confirmation. History
-shows status, source, relative time, duration, expandable output, Open session and
-Cancel. Changes require the current definition revision. Cancel active work before
-deletion.
+Editing opens a right-side sheet: name and description, trigger cards (+ Add menu
+with GitHub, Schedule and Slack submenus, plus Webhook, Security scan, Snapshot build
+and Manual), Instructions with Runs on, Action, Agent or Session, Model and
+Permissions, and a collapsible More options (project, notifications, limits,
+execution). Unsaved changes ask before discarding; ⌘/Ctrl+Enter saves. Runs open in
+a history sheet with status, source, time, duration, Cancel and Open. Describe and
+Suggest open a dialog that starts an agent session using the automation MCP tools.
+
+Settings the PR exposed but this contract does not store are omitted: MCP server
+selection, metadata/agent drafts, child sessions, run-as, network access and the
+cloud fallback switch; spend limit reads "Unavailable in this environment."
 
 The original 16 templates are included, plus Better Stack alert triage. Templates
 are starting points: select the actual Slack channel and bot IDs, GitHub repository,

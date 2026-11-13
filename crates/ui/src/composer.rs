@@ -7080,6 +7080,13 @@ impl Composer {
         cx.notify();
     }
 
+    /// Send `text` as if typed and submitted: on the new-chat canvas this
+    /// creates the session (the Automations page's agent dialog).
+    pub fn start_with_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.set_text(text, cx));
+        self.on_submit(cx);
+    }
+
     /// Review fixtures: type `text` into the prompt.
     #[cfg(feature = "browser-fixture")]
     pub fn fixture_set_draft(&mut self, text: &str, cx: &mut Context<Self>) {
