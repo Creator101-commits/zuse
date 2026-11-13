@@ -21,7 +21,7 @@ and Manual), Instructions with Runs on, Action, Agent or Session, Model and
 Permissions, and a collapsible More options (project, notifications, limits,
 execution). Unsaved changes ask before discarding; ⌘/Ctrl+Enter saves. Runs open in
 a history sheet with status, source, time, duration, Cancel and Open. Describe and
-Suggest open a dialog that starts an agent session using the automation MCP tools.
+Suggest open an ordinary new chat in the project: Describe prefills "Create an automation that " for you to finish, Suggest sends a short request. The automation MCP tool descriptions tell the agent to read the catalog first, save new rules disabled and ask before enabling. Switches use the send key's olive dither texture.
 
 Settings the PR exposed but this contract does not store are omitted: MCP server
 selection, metadata/agent drafts, child sessions, run-as, network access and the

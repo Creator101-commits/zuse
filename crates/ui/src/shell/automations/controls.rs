@@ -329,7 +329,12 @@ pub(super) fn icon_btn(
         .child(icon(path).size(px(14.0)).text_color(theme.text_muted))
 }
 
-/// `Switch` (h-5 w-8) with the shared animated thumb.
+/// The send key's dither ink (`rgb(151 183 76)`), shared by the switch.
+const DITHER_RGB: [u8; 3] = [151, 183, 76];
+
+/// The dither switch: a 32×20 pill whose "on" track is the send key's olive
+/// ordered-dither texture; off it rests on the muted fill. The 14px thumb
+/// sits left when off and right when on.
 pub(super) fn switch(
     theme: &Theme,
     id: impl Into<SharedString>,
@@ -337,15 +342,43 @@ pub(super) fn switch(
     label: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
     let id: SharedString = id.into();
+    let light = theme.appearance == crate::theme::Appearance::Light;
+    let track = div()
+        .relative()
+        .w(px(32.0))
+        .h(px(20.0))
+        .rounded_full()
+        .overflow_hidden()
+        .border_1()
+        .when(on, |el| {
+            el.border_color(theme.accent.opacity(0.45))
+                // A light card gets the send key's deep olive base so the
+                // texture and thumb keep their contrast.
+                .when(light, |el| el.bg(gpui::hsla(80.0 / 360.0, 0.28, 0.2, 1.0)))
+                .child(zuse_viewport::dither::fill(DITHER_RGB, 10.0))
+        })
+        .when(!on, |el| el.border_color(theme.border).bg(theme.muted_fill()))
+        .child(
+            div()
+                .absolute()
+                .top(px(2.0))
+                .left(px(if on { 15.0 } else { 2.0 }))
+                .size(px(14.0))
+                .rounded_full()
+                .bg(if on { gpui::white() } else if light { gpui::white() } else { theme.text })
+                .border_1()
+                .border_color(gpui::black().opacity(if light { 0.1 } else { 0.3 })),
+        );
     div()
-        .id(id.clone())
+        .id(id)
         .flex_none()
         .cursor_pointer()
         .role(gpui::Role::Switch)
         .aria_label(label.into())
         .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
         .tab_index(0)
-        .child(crate::settings::widgets::toggle_switch(theme, on, id))
+        .hover(|s| s.opacity(0.9))
+        .child(track)
 }
 
 /// `Input className="h-7"` frame around a single-line `ComposerInput`.

@@ -7082,6 +7082,12 @@ impl Composer {
 
     /// Send `text` as if typed and submitted: on the new-chat canvas this
     /// creates the session (the Automations page's agent dialog).
+    /// Put `text` in the prompt for the user to finish (nothing is sent).
+    pub fn seed_draft(&mut self, text: String, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.set_text(text, cx));
+        cx.notify();
+    }
+
     pub fn start_with_prompt(&mut self, text: String, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.set_text(text, cx));
         self.on_submit(cx);

@@ -446,13 +446,13 @@ fn catalog() -> Vec<ToolDef> {
     for (name, description, properties, required) in [
         (
             "automation_catalog",
-            "Discover this project's saved automations, capabilities, templates and a config example. Call before saving. Uses your originating chat's project, or supply project when running from a terminal.",
+            "Discover this project's saved automations, capabilities, templates and a config example. Call this first whenever the user asks to create, change or suggest automations (scheduled tasks, Slack/GitHub triggers, webhooks). Uses your originating chat's project, or supply project when running from a terminal.",
             json!({"project":{"type":"string"}}),
             json!([]),
         ),
         (
             "automation_save",
-            "Create or update a project automation. configJson is an AutomationConfig JSON object, using the example returned by automation_catalog. Updating requires id and expectedRevision. Unsupported policy fields are rejected.",
+            "Create or update a project automation. configJson is an AutomationConfig JSON object, using the example returned by automation_catalog. Save new automations with enabled:false so the user can review them on the Automations page, and ask before enabling one. Check triggers against the catalog's capabilities, ask for missing details (channel IDs, repositories, schedule), and only report success with the returned ID. Updating requires id and expectedRevision. Unsupported policy fields are rejected.",
             json!({"project":{"type":"string"},"configJson":{"type":"string"},"id":{"type":"string"},"expectedRevision":{"type":"integer","minimum":1}}),
             json!(["configJson"]),
         ),
@@ -1368,7 +1368,7 @@ impl Tools {
                 });
             return Ok(
                 json!({"projectId":space.id,"automations":rows,"capabilities":capabilities,"templates":templates,
-                "configExample":a::AutomationConfig {project_id:space.id,name:"Daily review".into(),description:String::new(),enabled:true,triggers:vec![a::AutomationTrigger::Schedule {cron:"0 9 * * MON-FRI".into(),timezone:"UTC".into(),once_at:None}],action:a::AutomationAction::CodeScan,session_id:None,prompt:"Review recent commits for bugs. Report findings without changing files.".into(),agent,queue:Default::default(),rate_limit:Default::default(),notifications:vec![],cloud_machine:None}}),
+                "configExample":a::AutomationConfig {project_id:space.id,name:"Daily review".into(),description:String::new(),enabled:false,triggers:vec![a::AutomationTrigger::Schedule {cron:"0 9 * * MON-FRI".into(),timezone:"UTC".into(),once_at:None}],action:a::AutomationAction::CodeScan,session_id:None,prompt:"Review recent commits for bugs. Report findings without changing files.".into(),agent,queue:Default::default(),rate_limit:Default::default(),notifications:vec![],cloud_machine:None}}),
             );
         }
         let id = args["id"].as_str();

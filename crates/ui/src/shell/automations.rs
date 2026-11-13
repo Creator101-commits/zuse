@@ -7,7 +7,6 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 use zuse_protocol::automation as a;
-use zuse_protocol::HarnessId;
 mod controls;
 mod editor;
 mod format;
@@ -16,11 +15,6 @@ use editor::Editor;
 
 /// Endpoint triggers whose URL and token the user copies after creating.
 const ENDPOINT_TRIGGERS: &[&str] = &["webhook", "security_scan", "snapshot_build"];
-const AGENT_EXAMPLES: &[&str] = &[
-    "Every weekday at 9, summarize open pull requests that need review.",
-    "When a check run fails on main, investigate and propose a fix.",
-    "When someone mentions the bot in Slack, triage the report in the thread.",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Pending {
@@ -45,14 +39,6 @@ pub(super) struct HistorySheet {
     _poll: Option<Task<()>>,
 }
 
-pub(super) struct AgentDialog {
-    intent: AgentIntent,
-    project: Option<String>,
-    input: Entity<ComposerInput>,
-    error: Option<String>,
-    _subscription: Subscription,
-}
-
 #[derive(Default)]
 pub(super) struct AutomationsUi {
     /// The project new automations belong to, and its host device.
@@ -74,7 +60,6 @@ pub(super) struct AutomationsUi {
     row_menu: popover::Popup<String>,
     editor: Option<Editor>,
     history: Option<HistorySheet>,
-    agent: Option<AgentDialog>,
     delete: Option<a::Automation>,
     load_generation: u64,
     page_scroll: gpui::ScrollHandle,
@@ -666,61 +651,38 @@ impl Shell {
 
     // ── Agent dialog ────────────────────────────────────────────────────
 
-    fn open_automation_agent(&mut self, intent: AgentIntent, cx: &mut Context<Self>) {
-        self.close_automation_menus(cx);
-        let placeholder = match intent {
-            AgentIntent::Suggest => "Anything to focus on? (optional)",
-            AgentIntent::Generate => "Every weekday at 9, summarize open pull requests…",
-        };
-        let input = cx.new(|cx| ComposerInput::new(placeholder, cx));
-        let subscription = cx.subscribe(&input, |_: &mut Shell, _, _: &crate::composer::ComposerInputEvent, cx| {
-            cx.notify()
-        });
-        self.automations.agent = Some(AgentDialog {
-            intent,
-            project: self.automations.project.as_ref().map(|(p, _)| p.clone()),
-            input,
-            error: None,
-            _subscription: subscription,
-        });
-        cx.notify();
-    }
-
-    fn agent_harness(&self) -> HarnessId {
-        crate::settings::composer::ComposerDefaults::load(&self.data_dir)
-            .harness
-            .unwrap_or(HarnessId::ClaudeCode)
-    }
-
-    fn start_automation_agent(&mut self, cx: &mut Context<Self>) {
-        let Some(dialog) = self.automations.agent.as_ref() else {
-            return;
-        };
-        let Some(project) = dialog.project.clone() else {
-            return;
-        };
-        let description = dialog.input.read(cx).text().trim().to_owned();
-        let suggest = dialog.intent == AgentIntent::Suggest;
-        if !suggest && description.is_empty() {
-            return;
+    /// Describe and Suggest open an ordinary chat in the project. The Zuse
+    /// MCP automation tools carry the how-to (catalog first, save paused,
+    /// confirm before enabling), so the conversation reads like any other.
+    fn open_automation_agent(&mut self, intent: AgentIntent, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_automation_chat(intent, cx);
+        if intent == AgentIntent::Generate {
+            window.focus(&self.composer.focus_handle(cx), cx);
         }
-        let request = if suggest {
-            "Review this project's recent work and suggest valuable recurring or event-driven automations. Explain the trigger, instructions, integrations, and expected benefit for each proposal.".to_owned()
-        } else {
-            format!("Create an automation for this request: {description}")
+    }
+
+    fn start_automation_chat(&mut self, intent: AgentIntent, cx: &mut Context<Self>) {
+        self.close_automation_menus(cx);
+        let Some(project) = self.automations.project.as_ref().map(|(p, _)| p.clone()) else {
+            return;
         };
-        let focus = if suggest && !description.is_empty() {
-            format!("\nFocus: {description}")
-        } else {
-            String::new()
-        };
-        let prompt = format!(
-            "{request}{focus}\n\nUse the native Zuse MCP tools automation_catalog and automation_save to manage the same persisted automations as the Automations page. Read automation_catalog first for the current project, definition schema, templates, capabilities, and existing definitions. Save the complete definition with enabled:false so I can review it in the Automations page. Check triggers and integrations against capabilities. Do not claim creation succeeded unless automation_save confirms the persisted ID. Ask me for missing configuration and before enabling a proposed automation. The target project is {project}. If native tools are unavailable, use `zuse automations --project {project} catalog` and `zuse automations --project {project} save automation.json`. Do not search for another CLI or credentials."
-        );
-        self.automations.agent = None;
         self.open_new_session(Some(project), cx);
-        self.composer
-            .update(cx, |composer, cx| composer.start_with_prompt(prompt, cx));
+        // The canvas swaps its own saved draft in once the selection change
+        // settles; seed after that so it isn't overwritten.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| this.composer.update(cx, |composer, cx| match intent {
+                AgentIntent::Generate => {
+                    composer.seed_draft("Create an automation that ".into(), cx)
+                }
+                AgentIntent::Suggest => composer.start_with_prompt(
+                    "Look at this project's recent work and suggest automations worth setting \
+                     up. For each, explain the trigger, what the agent would do and why it helps."
+                        .into(),
+                    cx,
+                ),
+            }));
+        })
+        .detach();
         cx.notify();
     }
 
@@ -875,13 +837,13 @@ impl Shell {
             .child(
                 Self::menu_item(&theme, "automations-new-describe", icons::AUTOMATION_DESCRIBE, "Describe to an agent", !has_project, false)
                     .when(has_project, |el| {
-                        el.on_click(cx.listener(|this, _, _, cx| this.open_automation_agent(AgentIntent::Generate, cx)))
+                        el.on_click(cx.listener(|this, _, window, cx| this.open_automation_agent(AgentIntent::Generate, window, cx)))
                     }),
             )
             .child(
                 Self::menu_item(&theme, "automations-new-suggest", icons::AUTOMATION_SUGGEST, "Suggest automations", !has_project, false)
                     .when(has_project, |el| {
-                        el.on_click(cx.listener(|this, _, _, cx| this.open_automation_agent(AgentIntent::Suggest, cx)))
+                        el.on_click(cx.listener(|this, _, window, cx| this.open_automation_agent(AgentIntent::Suggest, window, cx)))
                     }),
             )
             .into_any_element()
@@ -933,14 +895,14 @@ impl Shell {
                                 controls::btn(theme, "automations-empty-describe", Variant::Outline, Some(icons::AUTOMATION_DESCRIBE), "Describe to an agent")
                                     .when(!has_project, |b| b.opacity(0.5))
                                     .when(has_project, |b| {
-                                        b.on_click(cx.listener(|this, _, _, cx| this.open_automation_agent(AgentIntent::Generate, cx)))
+                                        b.on_click(cx.listener(|this, _, window, cx| this.open_automation_agent(AgentIntent::Generate, window, cx)))
                                     }),
                             )
                             .child(
                                 controls::btn(theme, "automations-empty-suggest", Variant::Ghost, None, "Suggest for me")
                                     .when(!has_project, |b| b.opacity(0.5))
                                     .when(has_project, |b| {
-                                        b.on_click(cx.listener(|this, _, _, cx| this.open_automation_agent(AgentIntent::Suggest, cx)))
+                                        b.on_click(cx.listener(|this, _, window, cx| this.open_automation_agent(AgentIntent::Suggest, window, cx)))
                                     }),
                             ),
                     ),
@@ -1326,9 +1288,6 @@ impl Shell {
         if self.automations.delete.is_some() {
             return Some(self.render_automation_delete(viewport, cx));
         }
-        if self.automations.agent.is_some() {
-            return Some(self.render_automation_agent(viewport, cx));
-        }
         if self.automations.history.is_some() {
             return Some(self.render_automation_history(viewport, cx));
         }
@@ -1382,169 +1341,6 @@ impl Shell {
                     ),
             );
         popover::modal("automation-delete", viewport, card.into_any_element())
-    }
-
-    fn render_automation_agent(&mut self, viewport: gpui::Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::of(cx).clone();
-        let harness = self.agent_harness();
-        let dialog = self.automations.agent.as_ref().unwrap();
-        let suggest = dialog.intent == AgentIntent::Suggest;
-        let input = dialog.input.clone();
-        let text_empty = input.read(cx).text().trim().is_empty();
-        let error = dialog.error.clone();
-        let project = dialog.project.clone();
-        let spaces: Vec<(String, String)> = self
-            .state
-            .read(cx)
-            .spaces
-            .iter()
-            .map(|s| (s.id.clone(), s.display_name().to_owned()))
-            .collect();
-        let can_start = project.is_some() && (suggest || !text_empty);
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .text_size(controls::xs())
-            .child(
-                div()
-                    .min_h(px(96.0))
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.ink(0.02))
-                    .child(div().min_h(px(80.0)).child(input.clone())),
-            );
-        if !suggest && text_empty {
-            let mut examples = div().flex().flex_col().gap(px(2.0));
-            for (index, example) in AGENT_EXAMPLES.iter().enumerate() {
-                let text_color = theme.text;
-                let wash = theme.ink(0.05);
-                let fill = input.clone();
-                examples = examples.child(
-                    div()
-                        .id(("automation-agent-example", index))
-                        .mx(px(-6.0))
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .truncate()
-                        .text_color(theme.text_muted)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(wash).text_color(text_color))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            fill.update(cx, |input, cx| input.set_text((*example).to_owned(), cx));
-                        }))
-                        .child(*example),
-                );
-            }
-            panel = panel.child(examples);
-        }
-        if spaces.len() > 1 {
-            let key: SharedString = "agent-project".into();
-            self.automations.selects.entry(key.clone()).or_default();
-            let selected = spaces.iter().position(|(id, _)| Some(id) == project.as_ref()).unwrap_or(0);
-            let ids: Vec<String> = spaces.iter().map(|(id, _)| id.clone()).collect();
-            let reach_key = key.clone();
-            let select = crate::settings::widgets::select(
-                "automation-agent-project",
-                "Project",
-                &theme,
-                move |shell: &mut Shell| shell.automations.selects.entry(reach_key.clone()).or_default(),
-            )
-            .options(
-                spaces.iter().map(|(_, name)| crate::settings::widgets::SelectOption::new(name.clone())),
-                selected,
-            )
-            .width(224.0)
-            .on_select(move |shell, ix, _, cx| {
-                if let (Some(dialog), Some(id)) = (shell.automations.agent.as_mut(), ids.get(ix)) {
-                    dialog.project = Some(id.clone());
-                }
-                cx.notify();
-            })
-            .render(&self.automations.selects[&key], cx)
-            .h(px(28.0))
-            .text_size(controls::xs());
-            panel = panel.child(controls::row(&theme, "Project", None, select));
-        }
-        if let Some(error) = error {
-            panel = panel.child(controls::notice(&theme, NoticeTone::Error, div().child(error), None));
-        }
-        let (mark, _) = crate::pickers::harness_brand_icon(harness.clone());
-        let card = popover::dialog_card(&theme)
-            .w(px(448.0))
-            .gap(px(16.0))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                let keystroke = &event.keystroke;
-                if keystroke.key == "escape" {
-                    this.automations.agent = None;
-                    cx.notify();
-                } else if keystroke.key == "enter" && (keystroke.modifiers.platform || keystroke.modifiers.control) {
-                    cx.stop_propagation();
-                    this.start_automation_agent(cx);
-                }
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(popover::dialog_title(
-                        &theme,
-                        if suggest { "Suggest automations" } else { "Describe an automation" },
-                    ))
-                    .child(popover::dialog_body(
-                        &theme,
-                        if suggest {
-                            "An agent looks at recent work and proposes automations."
-                        } else {
-                            "An agent sets it up and saves it as a draft for you to review."
-                        },
-                    )),
-            )
-            .child(panel)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(controls::xxs())
-                            .text_color(theme.text_muted)
-                            .child(icon(mark).size(px(12.0)).text_color(theme.text_muted))
-                            .child(format!("Opens a {} session", crate::pickers::harness_display_name(harness))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.0))
-                            .child(
-                                controls::btn(&theme, "automation-agent-cancel", Variant::Ghost, None, "Cancel").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.automations.agent = None;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                controls::btn(&theme, "automation-agent-start", Variant::Primary, None, "Start")
-                                    .when(!can_start, |b| b.opacity(0.5).cursor_default())
-                                    .when(can_start, |b| {
-                                        b.on_click(cx.listener(|this, _, _, cx| this.start_automation_agent(cx)))
-                                    }),
-                            ),
-                    ),
-            );
-        popover::modal("automation-agent", viewport, card.into_any_element())
     }
 
     fn render_automation_history(&mut self, viewport: gpui::Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
@@ -1768,7 +1564,6 @@ impl Shell {
         self.automations.project = Some((project_id.clone(), device));
         self.automations.editor = None;
         self.automations.history = None;
-        self.automations.agent = None;
         self.automations.delete = None;
         self.automations.load_error = None;
         // Each fixture route starts with every menu closed.
@@ -1781,7 +1576,7 @@ impl Shell {
             .unwrap_or_default();
         let now = chrono::Utc::now().timestamp_millis();
         let agent = zuse_protocol::ChatConfig {
-            harness: HarnessId::ClaudeCode,
+            harness: zuse_protocol::HarnessId::ClaudeCode,
             model: None,
             reasoning: None,
             model_options: Default::default(),
@@ -1817,7 +1612,7 @@ impl Shell {
             "menu" => self.automations.new_menu.open(()),
             "row-menu" => self.automations.row_menu.open("triage".into()),
             "delete" => self.automations.delete = Some(triage.clone()),
-            "agent" => self.open_automation_agent(AgentIntent::Generate, cx),
+            "agent" => self.start_automation_chat(AgentIntent::Generate, cx),
             "editor" => self.open_automation_editor(triage.config.clone(), Some(triage.clone()), cx),
             "editor-new" => {
                 let config = self.default_automation_config(project_id.clone(), cx);
