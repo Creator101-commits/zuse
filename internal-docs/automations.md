@@ -8,12 +8,24 @@ Cloudflare Durable Objects.
 
 ## Use
 
-Open **Automations** in a project's context menu or a project session's information
-panel. The manager supports templates, enable/disable, edits, run now, history,
-output, session links and cancellation. The editor supports multiple triggers,
-new/existing sessions, code scans, Slack auto-triage, agent/model/access settings,
-queue and rate limits, Slack/email notifications and optional cloud machines.
-Changes require the current definition revision. Cancel active work before deletion.
+Open **Automations** from a project's context menu, or from the **Automations**
+section of a project session's card (which lists each rule with its next run and a
+hover **Run now**). The manager shows delivery readiness (local host vs. cloud,
+linked Slack teams, Connect Slack), All/Active/Paused filters, and one row per rule
+with a plain-language trigger summary ("Weekdays at 09:00 (Europe/London)"), next
+run, Run now, history and an enable switch. With no rules it shows popular templates.
+
+**New automation** opens a template gallery (filter by category, or start from
+scratch), then a sectioned form: Basics, When it runs, What it does, Agent, Notify
+when finished, and a collapsed Advanced section (queueing, concurrency, rate limit,
+cloud machine). Schedules offer presets plus a cron field, default to the host's
+IANA timezone, support one-time runs, and preview the next three occurrences or the
+exact validation error. Slack/GitHub events are chips; webhook rules show copyable
+URL and masked token after saving. Fields are validated inline before saving
+(⌘/Ctrl+Enter saves, Escape closes); deleting needs a second confirmation. History
+shows status, source, relative time, duration, expandable output, Open session and
+Cancel. Changes require the current definition revision. Cancel active work before
+deletion.
 
 The original 16 templates are included, plus Better Stack alert triage. Templates
 are starting points: select the actual Slack channel and bot IDs, GitHub repository,

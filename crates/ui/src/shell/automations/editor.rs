@@ -1,6 +1,12 @@
+//! The automation editor: a template gallery for new automations, then one
+//! sectioned form (basics, triggers, action, agent, notifications, advanced)
+//! with live schedule previews and inline validation.
+use super::format;
 use super::*;
 use std::collections::BTreeMap;
 use zuse_protocol::{ChatConfig, HarnessId, SandboxLevel};
+
+const EDITOR_WIDTH: f32 = 640.0;
 
 pub(super) struct Editor {
     pub(super) project: String,
@@ -9,52 +15,103 @@ pub(super) struct Editor {
     draft: a::AutomationConfig,
     inputs: BTreeMap<&'static str, Entity<ComposerInput>>,
     trigger: usize,
-    template_picker: bool,
+    /// New automations open on the template gallery.
+    gallery: bool,
+    category: Option<String>,
+    advanced: bool,
+    /// The selected schedule runs once rather than repeating.
+    once: bool,
     focus_pending: bool,
     hook: Option<a::AutomationHook>,
+    copied: Option<&'static str>,
     pub(super) saving: bool,
+    pub(super) confirm_delete: bool,
     pub(super) error: Option<String>,
+    field_errors: BTreeMap<&'static str, String>,
     _subscriptions: Vec<Subscription>,
 }
+
 const FIELDS: &[(&str, &str)] = &[
-    ("name", "Automation name"),
-    ("description", "What is this automation for?"),
-    ("prompt", "Instructions for the agent"),
+    ("name", "Daily code review"),
+    ("description", "Optional — a note for your team"),
+    (
+        "prompt",
+        "Review commits from the last day. Report bugs and missing tests with file references.",
+    ),
     ("cron", "0 9 * * MON-FRI"),
     ("timezone", "UTC"),
-    ("once", "Optional ISO time with offset"),
-    ("events", "message, mention, reaction"),
-    ("channels", "C123, C456"),
-    ("keywords", "bug, error"),
-    ("bots", "B123"),
+    ("once", "2026-11-14T09:00:00+00:00"),
+    ("channels", "C0123456, C0789012"),
+    ("keywords", "bug, error, incident"),
+    ("bots", "B0123456"),
     ("repositories", "owner/repository"),
     ("actions", "opened, reopened"),
     ("session", "Session ID"),
-    ("slack", "T123/C123"),
+    ("slack", "C0123456 or T0123456/C0123456"),
     ("email", "you@example.com"),
     ("concurrency", "1"),
     ("rate", "60"),
     ("window", "3600"),
-    ("harness", "claude-code"),
-    ("model", "Agent's default model"),
+    ("model", "Default for this agent"),
     ("cloud_project", "Connected cloud project ID"),
-    ("cloud_ref", "HEAD"),
+    ("cloud_ref", "main"),
 ];
-const TRIGGERS: &[(&str, &str)] = &[
-    ("manual", "Manual"),
-    ("schedule", "Schedule"),
-    ("slack", "Slack"),
-    ("github", "GitHub"),
-    ("webhook", "Webhook"),
-    ("security_scan", "Security scan"),
-    ("snapshot_build", "Snapshot build"),
+
+const TRIGGERS: &[&str] = &[
+    "manual",
+    "schedule",
+    "slack",
+    "github",
+    "webhook",
+    "security_scan",
+    "snapshot_build",
 ];
+
+const HARNESSES: &[HarnessId] = &[
+    HarnessId::ClaudeCode,
+    HarnessId::Codex,
+    HarnessId::Cursor,
+    HarnessId::Gemini,
+    HarnessId::Opencode,
+];
+
+const ACCESS: &[(SandboxLevel, &str, &str)] = &[
+    (
+        SandboxLevel::ReadOnly,
+        "Read-only",
+        "The agent can read the project but not change files.",
+    ),
+    (
+        SandboxLevel::WorkspaceWrite,
+        "Edits",
+        "The agent can edit files in the project workspace.",
+    ),
+    (
+        SandboxLevel::Auto,
+        "Auto",
+        "Edits are allowed; risky commands are reviewed automatically.",
+    ),
+    (
+        SandboxLevel::DangerFullAccess,
+        "Full access",
+        "No sandbox. Only use this for trusted, well-scoped instructions.",
+    ),
+];
+
+fn needs_cloud(trigger: &a::AutomationTrigger) -> bool {
+    !matches!(
+        trigger,
+        a::AutomationTrigger::Manual {} | a::AutomationTrigger::Schedule { .. }
+    )
+}
+
 impl Shell {
     #[cfg(feature = "browser-fixture")]
     pub(in crate::shell) fn fixture_automations(&mut self, variant: &str, cx: &mut Context<Self>) {
         self.automations.project = Some(("project".into(), "local".into()));
         self.automations.manager = true;
         self.automations.loading = false;
+        self.automations.loaded = true;
         self.automations.capabilities = serde_json::json!({"cloudWake":true,"slackConfigured":true,"slackTeams":[{"id":"T123"}],"cloudMachines":true});
         self.edit_automation(None, cx);
         self.select_automation_template(serde_json::json!({"name":"Production alert triage","description":"Investigate actionable production alerts from Slack.","prompt":"Investigate the alert, find the cause, and post a concise triage report with evidence and next steps.","action":"auto_triage","trigger":{"_tag":"slack","events":["message"],"channelIds":["C123"],"keywords":["error","incident"],"includeBotMessages":true,"botIds":["B123"],"alertsOnly":true}}), cx);
@@ -78,110 +135,7 @@ impl Shell {
         }
         cx.notify();
     }
-    pub(in crate::shell) fn open_automations(&mut self, project: String, cx: &mut Context<Self>) {
-        let Some(space) = self.state.read(cx).space_row(&project).cloned() else {
-            return;
-        };
-        self.close_space_menu(cx);
-        self.close_session_info_overlay(cx);
-        self.automations.editor_generation = self.automations.editor_generation.wrapping_add(1);
-        self.automations.history_generation = self.automations.history_generation.wrapping_add(1);
-        self.automations.hook_task = None;
-        self.automations.manager = true;
-        self.automations.editor = None;
-        self.automations.history = None;
-        self.refresh_automations(project, space.device_id, cx);
-    }
-    pub(super) fn render_automation_manager(
-        &mut self,
-        viewport: gpui::Size<Pixels>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = Theme::of(cx).clone();
-        let name = self
-            .automations
-            .project
-            .as_ref()
-            .and_then(|(id, _)| self.state.read(cx).space_row(id))
-            .map(|s| s.name.clone().unwrap_or_else(|| s.path.clone()))
-            .unwrap_or_else(|| "Project".into());
-        let rows = self.render_automation_list(&theme, cx);
-        let readiness = self.automation_readiness(&theme, cx);
-        let card = popover::dialog_card(&theme)
-            .id("automations-manager-card")
-            .w(px(680.0))
-            .max_h(viewport.height - px(96.0))
-            .overflow_y_scroll()
-            .child(popover::dialog_title(
-                &theme,
-                &format!("{name} · Automations"),
-            ))
-            .child(
-                div()
-                    .mt(px(6.0))
-                    .mb(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child("Scheduled tasks, Slack triage, GitHub events and webhooks."),
-            )
-            .child(readiness)
-            .children(rows)
-            .child(div().mt(px(16.0)).flex().justify_end().child(
-                button(&theme, "Close", "automations-manager-close").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.automations.manager = false;
-                        cx.notify();
-                    },
-                )),
-            ));
-        popover::modal("automations-manager", viewport, card.into_any_element())
-    }
-    fn automation_readiness(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
-        let capabilities = &self.automations.capabilities;
-        let hosted = capabilities["environment"] == "cloud" || capabilities["cloudWake"] == true;
-        let teams = capabilities["slackTeams"]
-            .as_array()
-            .map(|teams| {
-                teams
-                    .iter()
-                    .filter_map(|team| team.as_str().or_else(|| team["id"].as_str()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        let status = if self.automations.loading {
-            "Checking host capabilities…".to_owned()
-        } else if !hosted {
-            "Schedules on this host require Zuse to stay running. Open a cloud project for Slack, GitHub and public webhook ingress. Disable this automation to save a local draft.".to_owned()
-        } else if capabilities["cloudWake"] != true {
-            "Cloud automation delivery is not ready. Save a disabled draft until this project's automation service is available.".to_owned()
-        } else if capabilities["slackConfigured"] == true {
-            if teams.is_empty() {
-                "Cloud event delivery is ready. Link a Slack workspace to receive Slack events and triage alerts.".to_owned()
-            } else {
-                format!("Cloud event delivery is ready. Connected Slack teams: {teams}.")
-            }
-        } else {
-            "Cloud event delivery is ready. Slack event delivery is not configured on this host."
-                .to_owned()
-        };
-        let mut content = div()
-            .my(px(8.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(note(theme, &status));
-        if let Some(url) = capabilities["slackConnectUrl"]
-            .as_str()
-            .filter(|url| url.starts_with("https://"))
-        {
-            let url = url.to_owned();
-            content = content.child(
-                button(theme, "Connect Slack", "automation-connect-slack")
-                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
-            );
-        }
-        content
-    }
+
     pub(super) fn edit_automation(
         &mut self,
         original: Option<a::Automation>,
@@ -230,22 +184,40 @@ impl Shell {
             let input = cx.new(|cx| ComposerInput::new(placeholder, cx));
             subscriptions.push(cx.subscribe(
                 &input,
-                |_: &mut Shell, _, _: &crate::composer::ComposerInputEvent, cx| cx.notify(),
+                move |this: &mut Shell, _, _: &crate::composer::ComposerInputEvent, cx| {
+                    if let Some(editor) = this.automations.editor.as_mut()
+                        && editor.field_errors.remove(key).is_some()
+                    {
+                        editor.error = None;
+                    }
+                    cx.notify()
+                },
             ));
             inputs.insert(key, input);
         }
+        let advanced = original.as_ref().is_some_and(|a| {
+            a.config.cloud_machine.is_some()
+                || a.config.queue != a::AutomationQueue::default()
+                || a.config.rate_limit != a::AutomationRateLimit::default()
+        });
         let mut editor = Editor {
             project,
             device,
-            template_picker: original.is_none(),
+            gallery: original.is_none() && !self.automations.templates.is_empty(),
+            category: None,
+            advanced,
+            once: false,
             original,
             draft,
             inputs,
             trigger: 0,
             focus_pending: true,
             hook: None,
+            copied: None,
             saving: false,
+            confirm_delete: false,
             error: None,
+            field_errors: BTreeMap::new(),
             _subscriptions: subscriptions,
         };
         load_config(&mut editor, cx);
@@ -293,6 +265,7 @@ impl Shell {
             }));
         }
     }
+
     pub(super) fn save_automation(&mut self, cx: &mut Context<Self>) {
         if self.automations.busy {
             return;
@@ -300,22 +273,38 @@ impl Shell {
         let Some(editor) = self.automations.editor.as_mut() else {
             return;
         };
-        if editor.saving {
+        if editor.saving || editor.gallery {
             return;
         }
-        let config = match read_config(editor, cx) {
+        let config = match validate(editor, cx) {
             Ok(c) => c,
-            Err(e) => {
-                editor.error = Some(e);
+            Err(()) => {
+                if editor.error.is_none() && !editor.field_errors.is_empty() {
+                    editor.error = Some("Fix the highlighted fields to save.".into());
+                }
                 cx.notify();
                 return;
             }
         };
         let params = serde_json::json!({"id":editor.original.as_ref().map(|a|&a.id),"expectedRevision":editor.original.as_ref().map(|a|a.revision),"config":config});
         editor.saving = true;
+        editor.error = None;
         self.automation_operation(a::SAVE, params, cx);
     }
-    fn select_automation_template(&mut self, template: serde_json::Value, cx: &mut Context<Self>) {
+
+    pub(super) fn start_blank_automation(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.automations.editor.as_mut() {
+            editor.gallery = false;
+            editor.focus_pending = true;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_automation_template(
+        &mut self,
+        template: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
         if self.automations.busy {
             return;
         }
@@ -332,14 +321,83 @@ impl Shell {
         if let Ok(action) = serde_json::from_value(template["action"].clone()) {
             editor.draft.action = action;
         }
-        if let Ok(trigger) = serde_json::from_value(template["trigger"].clone()) {
+        if let Ok(mut trigger) =
+            serde_json::from_value::<a::AutomationTrigger>(template["trigger"].clone())
+        {
+            // Templates are written in UTC; schedule them in the user's zone.
+            if let a::AutomationTrigger::Schedule { timezone, .. } = &mut trigger
+                && timezone == "UTC"
+            {
+                *timezone = format::local_timezone();
+            }
             editor.draft.triggers = vec![trigger];
             editor.trigger = 0;
             load_trigger(editor, cx);
         }
-        editor.template_picker = false;
+        editor.gallery = false;
+        editor.focus_pending = true;
+        editor.field_errors.clear();
+        editor.error = None;
         cx.notify();
     }
+
+    fn select_automation_trigger(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(editor) = self.automations.editor.as_mut() else {
+            return;
+        };
+        if index == editor.trigger || index >= editor.draft.triggers.len() {
+            return;
+        }
+        editor.draft.triggers[editor.trigger] = read_trigger(editor, cx);
+        editor.trigger = index;
+        load_trigger(editor, cx);
+        cx.notify();
+    }
+
+    fn add_automation_trigger(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.automations.editor.as_mut() else {
+            return;
+        };
+        if editor.draft.triggers.len() >= 20 {
+            editor.error = Some("An automation can have up to 20 triggers.".into());
+            cx.notify();
+            return;
+        }
+        editor.draft.triggers[editor.trigger] = read_trigger(editor, cx);
+        let kind = if editor
+            .draft
+            .triggers
+            .iter()
+            .any(|t| matches!(t, a::AutomationTrigger::Schedule { .. }))
+        {
+            "manual"
+        } else {
+            "schedule"
+        };
+        editor.draft.triggers.push(default_trigger(kind));
+        editor.trigger = editor.draft.triggers.len() - 1;
+        load_trigger(editor, cx);
+        cx.notify();
+    }
+
+    fn remove_automation_trigger(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(editor) = self.automations.editor.as_mut() else {
+            return;
+        };
+        if editor.draft.triggers.len() <= 1 {
+            return;
+        }
+        editor.draft.triggers[editor.trigger] = read_trigger(editor, cx);
+        editor.draft.triggers.remove(index);
+        editor.trigger = if editor.trigger > index {
+            editor.trigger - 1
+        } else {
+            editor.trigger.min(editor.draft.triggers.len() - 1)
+        };
+        load_trigger(editor, cx);
+        cx.notify();
+    }
+
     fn automation_trigger_kind(&mut self, kind: &'static str, cx: &mut Context<Self>) {
         if self.automations.busy {
             return;
@@ -347,41 +405,26 @@ impl Shell {
         let Some(editor) = self.automations.editor.as_mut() else {
             return;
         };
-        if trigger_kind(&editor.draft.triggers[editor.trigger]) == kind {
+        if format::trigger_kind(&editor.draft.triggers[editor.trigger]) == kind {
             return;
         }
         editor.draft.triggers[editor.trigger] = default_trigger(kind);
+        editor.field_errors.clear();
         load_trigger(editor, cx);
         cx.notify();
     }
-    fn automation_trigger_step(&mut self, add: bool, remove: bool, cx: &mut Context<Self>) {
-        if self.automations.busy {
-            return;
+
+    fn update_automation_editor(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Editor, &mut Context<Self>),
+    ) {
+        if let Some(editor) = self.automations.editor.as_mut() {
+            f(editor, cx);
         }
-        let Some(editor) = self.automations.editor.as_mut() else {
-            return;
-        };
-        editor.draft.triggers[editor.trigger] = read_trigger(editor, cx);
-        if add {
-            if editor.draft.triggers.len() >= 20 {
-                editor.error = Some("Up to 20 triggers are supported".into());
-                cx.notify();
-                return;
-            }
-            editor.draft.triggers.push(a::AutomationTrigger::Manual {});
-            editor.trigger = editor.draft.triggers.len() - 1;
-        } else if remove {
-            editor.draft.triggers.remove(editor.trigger);
-            if editor.draft.triggers.is_empty() {
-                editor.draft.triggers.push(a::AutomationTrigger::Manual {});
-            }
-            editor.trigger = editor.trigger.min(editor.draft.triggers.len() - 1);
-        } else {
-            editor.trigger = (editor.trigger + 1) % editor.draft.triggers.len();
-        }
-        load_trigger(editor, cx);
         cx.notify();
     }
+
     pub(super) fn render_automation_editor(
         &mut self,
         viewport: gpui::Size<Pixels>,
@@ -390,296 +433,1225 @@ impl Shell {
     ) -> Option<AnyElement> {
         let theme = Theme::of(cx).clone();
         let editor = self.automations.editor.as_mut()?;
-        if std::mem::take(&mut editor.focus_pending) {
+        if !editor.gallery && std::mem::take(&mut editor.focus_pending) {
             window.focus(&editor.inputs["name"].focus_handle(cx), cx);
         }
-        let fields = editor.inputs.clone();
-        let draft = editor.draft.clone();
-        let trigger = draft.triggers[editor.trigger].clone();
-        let kind = trigger_kind(&trigger);
+        let gallery = editor.gallery;
         let original = editor.original.clone();
         let saving = editor.saving;
-        let error = editor.error.clone();
-        let hook = editor.hook.clone();
-        let template_picker = editor.template_picker;
-        let trigger_index = editor.trigger;
-        let mut card = popover::dialog_card(&theme)
+        let enabled = editor.draft.enabled;
+        let from_gallery = original.is_none() && !self.automations.templates.is_empty();
+        let title = if gallery {
+            "New automation"
+        } else if original.is_some() {
+            "Edit automation"
+        } else {
+            "New automation"
+        };
+        let subtitle = if gallery {
+            "Start from a template or build your own."
+        } else {
+            ""
+        };
+        let leading = (!gallery && from_gallery).then(|| {
+            icon_button(
+                &theme,
+                "automation-editor-back",
+                icons::ARROW_LEFT,
+                "Templates",
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.update_automation_editor(cx, |e, _| e.gallery = true)
+            }))
+            .into_any_element()
+        });
+        let enabled_toggle = (!gallery).then(|| {
+            div()
+                .id("automation-enabled")
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(6.0))
+                .cursor_pointer()
+                .role(gpui::Role::Switch)
+                .aria_label("Enabled")
+                .aria_toggled(if enabled {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+                .text_size(crate::typography::text_xs())
+                .text_color(theme.text_muted)
+                .child(if enabled { "Enabled" } else { "Disabled" })
+                .child(crate::settings::widgets::toggle_switch(
+                    &theme,
+                    enabled,
+                    "automation-enabled",
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_automation_editor(cx, |e, _| e.draft.enabled = !e.draft.enabled)
+                }))
+                .into_any_element()
+        });
+        let header = modal_header(
+            &theme,
+            title,
+            subtitle,
+            leading,
+            vec![
+                enabled_toggle,
+                Some(
+                    icon_button(&theme, "automation-editor-x", icons::CLOSE, "Close")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.automations.busy {
+                                this.automations.editor = None;
+                                cx.notify();
+                            }
+                        }))
+                        .into_any_element(),
+                ),
+            ],
+        );
+        let mut card = modal_card(&theme, EDITOR_WIDTH, viewport)
             .id("automation-editor-card")
-            .w(px(600.0))
-            .max_h(viewport.height - px(80.0))
-            .overflow_y_scroll()
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && !this.automations.busy {
+                let keystroke = &event.keystroke;
+                if keystroke.key == "escape" && !this.automations.busy {
                     this.automations.editor = None;
                     cx.notify();
+                } else if keystroke.key == "enter"
+                    && (keystroke.modifiers.platform || keystroke.modifiers.control)
+                {
+                    cx.stop_propagation();
+                    this.save_automation(cx);
                 }
             }))
-            .child(popover::dialog_title(
-                &theme,
-                if original.is_some() {
-                    "Edit automation"
-                } else {
-                    "New automation"
-                },
-            ))
-            .child(
-                button(
-                    &theme,
-                    if template_picker {
-                        "Hide templates"
-                    } else {
-                        "Browse templates"
-                    },
-                    "automation-templates-toggle",
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(e) = this.automations.editor.as_mut() {
-                        e.template_picker = !e.template_picker;
-                    }
-                    cx.notify();
-                })),
-            );
-        if template_picker {
-            let mut templates = div()
-                .id("automation-template-list")
-                .max_h(px(180.0))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col();
-            for template in self.automations.templates.clone() {
-                let title = template["name"].as_str().unwrap_or("Template").to_owned();
-                let id = template["id"].as_str().unwrap_or("template").to_owned();
-                templates = templates.child(
-                    button(&theme, &title, format!("automation-template-{id}")).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.select_automation_template(template.clone(), cx)
-                        }),
-                    ),
-                );
-            }
-            card = card.child(templates);
-        }
-        card = card
-            .child(field(&theme, "Name", &fields["name"], false))
-            .child(field(&theme, "Description", &fields["description"], false))
-            .child(field(&theme, "Instructions", &fields["prompt"], true));
-        card = card.child(label(&theme, "Action"));
-        let mut actions = div().flex().flex_wrap().gap(px(4.0));
-        for (action, title, id) in [
-            (a::AutomationAction::NewSession, "New session", "new"),
-            (
-                a::AutomationAction::ExistingSession,
-                "Existing session",
-                "existing",
-            ),
-            (a::AutomationAction::AutoTriage, "Slack triage", "triage"),
-            (a::AutomationAction::CodeScan, "Read-only scan", "scan"),
-        ] {
-            actions = actions.child(
-                button(
-                    &theme,
-                    &format!("{} {title}", if draft.action == action { "●" } else { "○" }),
-                    format!("automation-action-{id}"),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(e) = this.automations.editor.as_mut() {
-                        e.draft.action = action;
-                    }
-                    cx.notify();
-                })),
-            );
-        }
-        card = card.child(actions);
-        if draft.action == a::AutomationAction::ExistingSession {
-            card = card.child(field(
-                &theme,
-                "Existing session ID",
-                &fields["session"],
-                false,
+            .child(header);
+        if gallery {
+            card = card.child(self.render_template_gallery(&theme, viewport, cx));
+            return Some(popover::modal(
+                "automation-editor",
+                viewport,
+                card.into_any_element(),
             ));
         }
-        card = card.child(label(
-            &theme,
-            &format!("Trigger {} of {}", trigger_index + 1, draft.triggers.len()),
-        ));
-        let mut kinds = div().flex().flex_wrap().gap(px(4.0));
-        for &(key, title) in TRIGGERS {
+        let body = self.render_editor_form(&theme, cx);
+        let editor = self.automations.editor.as_ref()?;
+        let error = editor.error.clone();
+        let confirm_delete = editor.confirm_delete;
+        let hosted = self.automations.capabilities["environment"] == "cloud"
+            || self.automations.capabilities["cloudWake"] == true;
+        let cloud_warning = enabled
+            && !hosted
+            && self.automations.loaded
+            && editor.draft.triggers.iter().any(needs_cloud);
+        card = card
+            .child(
+                div()
+                    .id("automation-editor-scroll")
+                    .max_h(viewport.height - px(210.0))
+                    .overflow_y_scroll()
+                    .mx(px(-20.0))
+                    .px(px(20.0))
+                    .child(body),
+            )
+            .when(cloud_warning, |card| {
+                card.child(
+                    crate::settings::widgets::warning_strip(
+                        &theme,
+                        "Slack, GitHub and webhook triggers only fire in a cloud project. Turn off \
+                     Enabled to save this as a draft.",
+                    )
+                    .mt(px(0.0)),
+                )
+            })
+            .when_some(error, |card, error| {
+                card.child(crate::settings::widgets::error_strip(&theme, error).mt(px(0.0)))
+            })
+            .child(
+                div()
+                    .pt(px(12.0))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when_some(original, |row, automation| {
+                        row.child(if confirm_delete {
+                            popover::btn_danger(&theme, "Delete permanently")
+                                .id("automation-delete")
+                                .when(!saving, |b| {
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.automation_operation(
+                                            a::DELETE,
+                                            serde_json::json!({"id":automation.id}),
+                                            cx,
+                                        )
+                                    }))
+                                })
+                                .into_any_element()
+                        } else {
+                            button(&theme, "Delete", "automation-delete")
+                                .text_color(theme.danger)
+                                .when(!saving, |b| {
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_automation_editor(cx, |e, _| {
+                                            e.confirm_delete = true
+                                        })
+                                    }))
+                                })
+                                .into_any_element()
+                        })
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(crate::typography::text_xs())
+                            .text_color(theme.text_muted.opacity(0.7))
+                            .child(if cfg!(target_os = "macos") {
+                                "⌘↵ to save"
+                            } else {
+                                "Ctrl+Enter to save"
+                            }),
+                    )
+                    .child(
+                        button(&theme, "Cancel", "automation-editor-close").when(!saving, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.automations.editor = None;
+                                cx.notify();
+                            }))
+                        }),
+                    )
+                    .child(
+                        popover::btn_primary(
+                            &theme,
+                            if saving {
+                                "Saving…"
+                            } else if self
+                                .automations
+                                .editor
+                                .as_ref()
+                                .is_some_and(|e| e.original.is_some())
+                            {
+                                "Save changes"
+                            } else {
+                                "Create automation"
+                            },
+                        )
+                        .id("automation-save")
+                        .when(saving, |b| b.opacity(0.6))
+                        .when(!saving, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| this.save_automation(cx)))
+                        }),
+                    ),
+            );
+        Some(popover::modal(
+            "automation-editor",
+            viewport,
+            card.into_any_element(),
+        ))
+    }
+
+    fn render_template_gallery(
+        &mut self,
+        theme: &Theme,
+        viewport: gpui::Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self
+            .automations
+            .editor
+            .as_ref()
+            .and_then(|e| e.category.clone());
+        let mut categories: Vec<String> = Vec::new();
+        for template in &self.automations.templates {
+            if let Some(category) = template["category"].as_str()
+                && !categories.iter().any(|c| c == category)
+            {
+                categories.push(category.to_owned());
+            }
+        }
+        let mut chips = div().flex().flex_wrap().gap(px(6.0)).child(
+            chip(
+                theme,
+                "automation-category-all",
+                "All",
+                selected.is_none(),
+                None,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.update_automation_editor(cx, |e, _| e.category = None)
+            })),
+        );
+        for (index, category) in categories.into_iter().enumerate() {
+            let active = selected.as_deref() == Some(category.as_str());
+            let pick = category.clone();
+            chips = chips.child(
+                chip(
+                    theme,
+                    ("automation-category", index),
+                    &category,
+                    active,
+                    None,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let pick = pick.clone();
+                    this.update_automation_editor(cx, move |e, _| e.category = Some(pick))
+                })),
+            );
+        }
+        let templates: Vec<serde_json::Value> = self
+            .automations
+            .templates
+            .iter()
+            .filter(|t| {
+                selected
+                    .as_deref()
+                    .is_none_or(|c| t["category"].as_str() == Some(c))
+            })
+            .cloned()
+            .collect();
+        let grid = self.template_grid(theme, &templates, selected.is_none(), cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(chips)
+            .child(
+                div()
+                    .id("automation-template-scroll")
+                    .max_h(viewport.height - px(200.0))
+                    .overflow_y_scroll()
+                    .child(grid),
+            )
+            .into_any_element()
+    }
+
+    fn render_editor_form(&mut self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let editor = self.automations.editor.as_ref().unwrap();
+        let fields = editor.inputs.clone();
+        let errors = editor.field_errors.clone();
+        let err = |key: &str| errors.get(key).cloned();
+        let basics = section(theme, "Basics", None)
+            .child(field(
+                theme,
+                "Name",
+                &fields["name"],
+                20.0,
+                err("name"),
+                None,
+            ))
+            .child(field(
+                theme,
+                "Instructions",
+                &fields["prompt"],
+                132.0,
+                err("prompt"),
+                Some(
+                    "Sent to the agent on every run. Trigger content (Slack messages, issue \
+                     text) is attached as untrusted evidence.",
+                ),
+            ))
+            .child(field(
+                theme,
+                "Description",
+                &fields["description"],
+                20.0,
+                None,
+                None,
+            ));
+        let triggers = self.render_trigger_section(theme, cx);
+        let action = self.render_action_section(theme, cx);
+        let agent = self.render_agent_section(theme, cx);
+        let editor = self.automations.editor.as_ref().unwrap();
+        let notify = section(
+            theme,
+            "Notify when finished",
+            Some("Optional. Each run's result is posted here as well as in its session."),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(12.0))
+                .child(
+                    field(
+                        theme,
+                        "Slack channels",
+                        &fields["slack"],
+                        20.0,
+                        err("slack"),
+                        None,
+                    )
+                    .flex_1(),
+                )
+                .child(
+                    field(
+                        theme,
+                        "Email addresses",
+                        &fields["email"],
+                        20.0,
+                        err("email"),
+                        None,
+                    )
+                    .flex_1(),
+                ),
+        );
+        let advanced_open = editor.advanced;
+        let advanced = self.render_advanced_section(theme, advanced_open, cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(22.0))
+            .pb(px(4.0))
+            .child(basics)
+            .child(triggers)
+            .child(action)
+            .child(agent)
+            .child(notify)
+            .child(advanced)
+    }
+
+    fn render_trigger_section(&mut self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let editor = self.automations.editor.as_ref().unwrap();
+        let selected = editor.trigger;
+        let live = read_trigger(editor, cx);
+        let count = editor.draft.triggers.len();
+        let kind = format::trigger_kind(&live);
+        let mut tabs = div().flex().flex_wrap().items_center().gap(px(6.0));
+        for (index, trigger) in editor.draft.triggers.iter().enumerate() {
+            let shown = if index == selected { &live } else { trigger };
+            let k = format::trigger_kind(shown);
+            tabs = tabs.child(
+                chip(
+                    theme,
+                    ("automation-trigger-tab", index),
+                    format::trigger_title(k),
+                    index == selected,
+                    Some(format::trigger_icon(k)),
+                )
+                .tooltip(crate::settings::widgets::text_tooltip(
+                    format::describe_trigger(shown),
+                ))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.select_automation_trigger(index, cx)),
+                )
+                .when(count > 1, |chip| {
+                    chip.child(
+                        div()
+                            .id(("automation-trigger-remove", index))
+                            .ml(px(2.0))
+                            .size(px(16.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(crate::theme::ink(0.1)))
+                            .tooltip(crate::settings::widgets::text_tooltip("Remove trigger"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.remove_automation_trigger(index, cx)
+                            }))
+                            .child(
+                                icon(icons::CLOSE)
+                                    .size(px(10.0))
+                                    .text_color(theme.text_muted),
+                            ),
+                    )
+                }),
+            );
+        }
+        if count < 20 {
+            tabs = tabs.child(
+                chip(
+                    theme,
+                    "automation-trigger-add",
+                    "Add trigger",
+                    false,
+                    Some(icons::PLUS),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.add_automation_trigger(cx))),
+            );
+        }
+        let mut kinds = div().flex().flex_wrap().gap(px(6.0));
+        for &key in TRIGGERS {
             kinds = kinds.child(
-                button(
-                    &theme,
-                    &format!("{} {title}", if key == kind { "●" } else { "○" }),
-                    format!("automation-trigger-{key}"),
+                chip(
+                    theme,
+                    SharedString::from(format!("automation-trigger-{key}")),
+                    format::trigger_title(key),
+                    key == kind,
+                    Some(format::trigger_icon(key)),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.automation_trigger_kind(key, cx))),
             );
         }
-        card = card.child(kinds);
-        match &trigger {
-            a::AutomationTrigger::Schedule { .. } => {
-                card = card
-                    .child(field(
-                        &theme,
-                        "Cron · minute hour day month weekday",
-                        &fields["cron"],
-                        false,
-                    ))
-                    .child(field(&theme, "Timezone", &fields["timezone"], false))
-                    .child(field(
-                        &theme,
-                        "Run once at (optional ISO timestamp)",
-                        &fields["once"],
-                        false,
+        let detail = self.render_trigger_detail(theme, &live, cx);
+        let mut section = section(
+            theme,
+            "When it runs",
+            Some("Runs whenever any of these triggers fires."),
+        );
+        if count > 1 {
+            section = section.child(tabs);
+        }
+        section
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.ink(0.02))
+                    .child(div().child(label(theme, "Trigger")).child(kinds))
+                    .child(detail),
+            )
+            .when(count <= 1, |el| {
+                el.child(
+                    div().child(
+                        button(theme, "+ Add another trigger", "automation-trigger-add").on_click(
+                            cx.listener(|this, _, _, cx| this.add_automation_trigger(cx)),
+                        ),
+                    ),
+                )
+            })
+    }
+
+    fn render_trigger_detail(
+        &mut self,
+        theme: &Theme,
+        live: &a::AutomationTrigger,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let editor = self.automations.editor.as_ref().unwrap();
+        let fields = editor.inputs.clone();
+        let errors = editor.field_errors.clone();
+        let err = |key: &str| errors.get(key).cloned();
+        match live {
+            a::AutomationTrigger::Schedule { cron, timezone, .. } => {
+                let once = editor.once;
+                let mode = segmented(
+                    theme,
+                    "automation-schedule-mode",
+                    &[("Repeats", None), ("One time", None)],
+                    usize::from(once),
+                    cx.listener(|this, index: &usize, _, cx| {
+                        let once = *index == 1;
+                        this.update_automation_editor(cx, move |e, cx| {
+                            if e.once == once {
+                                return;
+                            }
+                            e.once = once;
+                            if once && get(e, "once", cx).is_empty() {
+                                let tomorrow = chrono::Local::now() + chrono::Duration::days(1);
+                                let at = tomorrow
+                                    .date_naive()
+                                    .and_hms_opt(9, 0, 0)
+                                    .and_then(|t| t.and_local_timezone(chrono::Local).single())
+                                    .unwrap_or(tomorrow);
+                                put(
+                                    e,
+                                    "once",
+                                    &at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+                                    cx,
+                                );
+                            }
+                            e.field_errors.remove("cron");
+                            e.field_errors.remove("once");
+                        })
+                    }),
+                );
+                let preview = schedule_preview(theme, live);
+                let mut out = div().flex().flex_col().gap(px(12.0)).child(mode);
+                if once {
+                    out = out.child(
+                        div()
+                            .flex()
+                            .gap(px(12.0))
+                            .child(
+                                field(
+                                    theme,
+                                    "Run at",
+                                    &fields["once"],
+                                    20.0,
+                                    err("once"),
+                                    Some("Date and time with a UTC offset."),
+                                )
+                                .flex_1(),
+                            )
+                            .child(
+                                field(
+                                    theme,
+                                    "Timezone",
+                                    &fields["timezone"],
+                                    20.0,
+                                    err("timezone"),
+                                    None,
+                                )
+                                .w(px(200.0)),
+                            ),
+                    );
+                } else {
+                    let mut presets = div().flex().flex_wrap().gap(px(6.0));
+                    let mut matched = false;
+                    for (index, &(title, expr)) in format::SCHEDULE_PRESETS.iter().enumerate() {
+                        let active = cron.trim() == expr;
+                        matched |= active;
+                        presets = presets.child(
+                            chip(theme, ("automation-preset", index), title, active, None)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_automation_editor(cx, move |e, cx| {
+                                        put(e, "cron", expr, cx);
+                                        e.field_errors.remove("cron");
+                                    })
+                                })),
+                        );
+                    }
+                    presets = presets.child(chip(
+                        theme,
+                        "automation-preset-custom",
+                        "Custom",
+                        !matched,
+                        None,
                     ));
+                    out = out.child(presets).child(
+                        div()
+                            .flex()
+                            .gap(px(12.0))
+                            .child(
+                                field(
+                                    theme,
+                                    "Cron expression",
+                                    &fields["cron"],
+                                    20.0,
+                                    err("cron"),
+                                    Some("minute · hour · day · month · weekday"),
+                                )
+                                .flex_1(),
+                            )
+                            .child(
+                                field(
+                                    theme,
+                                    "Timezone",
+                                    &fields["timezone"],
+                                    20.0,
+                                    err("timezone"),
+                                    None,
+                                )
+                                .w(px(200.0)),
+                            ),
+                    );
+                }
+                let _ = timezone;
+                out.child(preview).child(note(
+                    theme,
+                    "Missed runs while the host is offline are combined into one.",
+                ))
             }
             a::AutomationTrigger::Slack {
+                events,
                 include_bot_messages,
                 alerts_only,
                 ..
             } => {
-                card = card
-                    .child(field(
-                        &theme,
-                        "Slack events · message, mention, reaction",
-                        &fields["events"],
-                        false,
-                    ))
-                    .child(field(
-                        &theme,
-                        "Channel IDs · comma separated, empty means all visible channels",
-                        &fields["channels"],
-                        false,
-                    ))
-                    .child(field(
-                        &theme,
-                        "Keywords · comma separated, any match",
-                        &fields["keywords"],
-                        false,
-                    ))
-                    .child(field(
-                        &theme,
-                        "Bot IDs · optional allowlist",
-                        &fields["bots"],
-                        false,
-                    ));
-                for (key, title, value) in [
-                    ("bots", "Include bot messages", *include_bot_messages),
-                    ("alerts", "Only actionable production alerts", *alerts_only),
-                ] {
-                    card = card.child(
-                        button(
-                            &theme,
-                            &format!("{} {title}", if value { "✓" } else { "○" }),
-                            format!("automation-slack-{key}"),
+                let mut chips = div().flex().flex_wrap().gap(px(6.0));
+                for &(id, title) in format::SLACK_EVENTS {
+                    let on = events.iter().any(|e| e == id);
+                    chips = chips.child(
+                        chip(
+                            theme,
+                            SharedString::from(format!("automation-slack-event-{id}")),
+                            title,
+                            on,
+                            None,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(e) = this.automations.editor.as_mut()
-                                && let a::AutomationTrigger::Slack {
-                                    include_bot_messages,
-                                    alerts_only,
-                                    ..
-                                } = &mut e.draft.triggers[e.trigger]
-                            {
-                                if key == "bots" {
-                                    *include_bot_messages = !*include_bot_messages
-                                } else {
-                                    *alerts_only = !*alerts_only
+                            this.update_automation_editor(cx, move |e, _| {
+                                if let a::AutomationTrigger::Slack { events, .. } =
+                                    &mut e.draft.triggers[e.trigger]
+                                {
+                                    toggle_value(events, id);
                                 }
-                            }
-                            cx.notify();
+                                e.field_errors.remove("events");
+                            })
                         })),
                     );
                 }
-                card = card.child(note(
-                    &theme,
-                    "Slack filters match incoming events from your connected workspace.",
-                ));
+                let include_bots = *include_bot_messages;
+                let alerts = *alerts_only;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .child(label(theme, "Listen for"))
+                            .child(chips)
+                            .when_some(err("events"), |el, e| el.child(field_error(theme, e))),
+                    )
+                    .child(field(
+                        theme,
+                        "Channels",
+                        &fields["channels"],
+                        20.0,
+                        err("channels"),
+                        Some("Slack channel IDs. Leave empty for every channel the app can see."),
+                    ))
+                    .child(field(
+                        theme,
+                        "Keywords",
+                        &fields["keywords"],
+                        20.0,
+                        err("keywords"),
+                        Some("Only run when a message contains one of these words."),
+                    ))
+                    .child(switch_row(
+                        theme,
+                        "automation-slack-bots",
+                        "Include bot messages",
+                        "Let alerts and integrations posted by bots trigger this automation.",
+                        include_bots,
+                        cx.listener(|this, _, _, cx| {
+                            this.update_automation_editor(cx, |e, _| {
+                                if let a::AutomationTrigger::Slack {
+                                    include_bot_messages,
+                                    ..
+                                } = &mut e.draft.triggers[e.trigger]
+                                {
+                                    *include_bot_messages = !*include_bot_messages;
+                                }
+                            })
+                        }),
+                    ))
+                    .when(include_bots, |el| {
+                        el.child(field(
+                            theme,
+                            "Allowed bot IDs",
+                            &fields["bots"],
+                            20.0,
+                            err("bots"),
+                            Some("Optional. Only these bots can trigger it."),
+                        ))
+                    })
+                    .child(switch_row(
+                        theme,
+                        "automation-slack-alerts",
+                        "Only actionable production alerts",
+                        "Ignore resolved, recovered, status and deployment notices. Needs a \
+                         channel, bot ID and bot messages.",
+                        alerts,
+                        cx.listener(|this, _, _, cx| {
+                            this.update_automation_editor(cx, |e, _| {
+                                if let a::AutomationTrigger::Slack { alerts_only, .. } =
+                                    &mut e.draft.triggers[e.trigger]
+                                {
+                                    *alerts_only = !*alerts_only;
+                                }
+                            })
+                        }),
+                    ))
             }
-            a::AutomationTrigger::Github { .. } => {
-                for (key, title) in [
-                    ("events", "GitHub events"),
-                    ("repositories", "Repositories · owner/repository"),
-                    ("actions", "Actions · opened, reopened"),
-                ] {
-                    card = card.child(field(&theme, title, &fields[key], false));
+            a::AutomationTrigger::Github { events, .. } => {
+                let mut chips = div().flex().flex_wrap().gap(px(6.0));
+                for &(id, title) in format::GITHUB_EVENTS {
+                    let on = events.iter().any(|e| e == id);
+                    chips = chips.child(
+                        chip(
+                            theme,
+                            SharedString::from(format!("automation-github-event-{id}")),
+                            title,
+                            on,
+                            None,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_automation_editor(cx, move |e, _| {
+                                if let a::AutomationTrigger::Github { events, .. } =
+                                    &mut e.draft.triggers[e.trigger]
+                                {
+                                    toggle_value(events, id);
+                                }
+                                e.field_errors.remove("events");
+                            })
+                        })),
+                    );
                 }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .child(label(theme, "Events"))
+                            .child(chips)
+                            .when_some(err("events"), |el, e| el.child(field_error(theme, e))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.0))
+                            .child(
+                                field(
+                                    theme,
+                                    "Repositories",
+                                    &fields["repositories"],
+                                    20.0,
+                                    err("repositories"),
+                                    Some("Leave empty for every repository the app can access."),
+                                )
+                                .flex_1(),
+                            )
+                            .child(
+                                field(
+                                    theme,
+                                    "Actions",
+                                    &fields["actions"],
+                                    20.0,
+                                    err("actions"),
+                                    Some("Leave empty for all actions."),
+                                )
+                                .flex_1(),
+                            ),
+                    )
             }
-            a::AutomationTrigger::Webhook {} => {
-                card = card.child(note(
-                    &theme,
-                    "Save this automation to obtain its authenticated webhook URL.",
-                ));
-                if let Some(hook) = hook {
-                    for (key, title, value) in [
-                        ("url", "Copy webhook URL", hook.url),
-                        ("token", "Copy bearer token", hook.token),
-                    ] {
-                        if !value.is_empty() {
-                            card = card.child(
-                                button(&theme, title, format!("automation-hook-{key}")).on_click(
-                                    cx.listener(move |_, _, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            value.clone(),
-                                        ))
-                                    }),
-                                ),
-                            );
-                        }
+            a::AutomationTrigger::Manual {} => div().child(note(
+                theme,
+                "Start it with Run now from the automations list or the session card, or from a \
+                 terminal with `zuse automations run`.",
+            )),
+            other => {
+                let what = match other {
+                    a::AutomationTrigger::SecurityScan {} => {
+                        "Your scanner calls this URL when a scan completes."
                     }
-                }
-            }
-            a::AutomationTrigger::Manual {} => {
-                card = card.child(note(
-                    &theme,
-                    "Run this automation on demand from its project.",
-                ));
-            }
-            a::AutomationTrigger::SecurityScan {} => {
-                card = card.child(note(
-                    &theme,
-                    "Run when a connected security scan completes.",
-                ));
-            }
-            a::AutomationTrigger::SnapshotBuild {} => {
-                card = card.child(note(
-                    &theme,
-                    "Run when a connected snapshot build completes.",
-                ));
+                    a::AutomationTrigger::SnapshotBuild {} => {
+                        "Your build system calls this URL when a snapshot build completes."
+                    }
+                    _ => "POST JSON to this URL with the bearer token to start a run.",
+                };
+                self.render_hook_box(theme, what, cx)
             }
         }
-        let mut trigger_controls = div().flex().gap(px(6.0));
-        for (operation, title) in [
-            ("next", "Next trigger"),
-            ("add", "Add trigger"),
-            ("remove", "Remove trigger"),
-        ] {
-            trigger_controls = trigger_controls.child(
-                button(&theme, title, format!("automation-trigger-{operation}")).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.automation_trigger_step(operation == "add", operation == "remove", cx)
-                    }),
+    }
+
+    fn render_hook_box(&mut self, theme: &Theme, what: &str, cx: &mut Context<Self>) -> gpui::Div {
+        let editor = self.automations.editor.as_ref().unwrap();
+        let Some(hook) = editor.hook.clone().filter(|h| !h.url.is_empty()) else {
+            return div().child(note(
+                theme,
+                &format!(
+                    "{what} The URL and token appear here after you save this automation in a \
+                     cloud project."
                 ),
+            ));
+        };
+        let copied = editor.copied;
+        let row = |key: &'static str, title: &str, shown: String, value: String| {
+            let done = copied == Some(key);
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w(px(52.0))
+                        .flex_none()
+                        .text_size(crate::typography::text_xs())
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(title.to_owned())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .bg(theme.ink(0.05))
+                        .font_family(crate::typography::code_effective_family_name(cx))
+                        .text_size(crate::typography::text_xs())
+                        .child(SharedString::from(shown)),
+                )
+                .child(
+                    icon_button(
+                        theme,
+                        format!("automation-hook-{key}"),
+                        if done { icons::CHECK } else { icons::COPY },
+                        if done { "Copied" } else { "Copy" },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.clone()));
+                        this.update_automation_editor(cx, |e, _| e.copied = Some(key));
+                    })),
+                )
+        };
+        let masked = format!("{}••••••••", hook.token.chars().take(6).collect::<String>());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(note(theme, what).mt(px(0.0)))
+            .child(row("url", "URL", hook.url.clone(), hook.url.clone()))
+            .child(row("token", "Token", masked, hook.token.clone()))
+    }
+
+    fn render_action_section(&mut self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let editor = self.automations.editor.as_ref().unwrap();
+        let action = editor.draft.action;
+        let slack_only = editor.draft.triggers.iter().enumerate().all(|(i, t)| {
+            let t = if i == editor.trigger {
+                read_trigger(editor, cx)
+            } else {
+                t.clone()
+            };
+            matches!(t, a::AutomationTrigger::Slack { .. })
+        });
+        let mut list = div().flex().flex_col().gap(px(4.0));
+        for option in [
+            a::AutomationAction::NewSession,
+            a::AutomationAction::ExistingSession,
+            a::AutomationAction::AutoTriage,
+            a::AutomationAction::CodeScan,
+        ] {
+            let disabled = option == a::AutomationAction::AutoTriage && !slack_only;
+            let selected = option == action;
+            let description = if disabled {
+                "Available when Slack is the only trigger."
+            } else {
+                format::action_description(option)
+            };
+            let wash = theme.ink(0.04);
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("automation-action-{option:?}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .role(gpui::Role::ListBoxOption)
+                    .aria_selected(selected)
+                    .tab_index(0)
+                    .when(selected, |el| {
+                        el.border_color(theme.accent.opacity(0.5))
+                            .bg(theme.accent.opacity(0.07))
+                    })
+                    .when(!selected, |el| el.border_color(theme.border))
+                    .when(disabled, |el| el.opacity(0.45))
+                    .when(!disabled && !selected, |el| {
+                        el.cursor_pointer().hover(move |s| s.bg(wash))
+                    })
+                    .when(!disabled, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_automation_editor(cx, move |e, _| {
+                                e.draft.action = option;
+                                e.field_errors.remove("session");
+                            })
+                        }))
+                    })
+                    .child(icon(format::action_icon(option)).size(px(16.0)).text_color(
+                        if selected {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(crate::typography::text_sm())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_strong)
+                                    .child(format::action_title(option)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(crate::typography::text_xs())
+                                    .text_color(theme.text_muted)
+                                    .child(description),
+                            ),
+                    )
+                    .child(popover::radio_dot(theme, selected)),
             );
         }
-        card = card.child(trigger_controls);
-        if draft.action == a::AutomationAction::AutoTriage {
-            card = card.child(note(&theme, "Triage incoming alerts, deduplicate related incidents, and investigate actionable failures."));
+        let mut section = section(theme, "What it does", None).child(list);
+        if action == a::AutomationAction::ExistingSession {
+            section = section.child(self.render_session_picker(theme, cx));
         }
-        card = card
-            .child(field(&theme, "Agent harness", &fields["harness"], false))
-            .child(field(&theme, "Model (optional)", &fields["model"], false));
-        if self.automations.capabilities["cloudMachines"] == true || draft.cloud_machine.is_some() {
-            card = card.child(
-                button(
-                    &theme,
-                    if draft.cloud_machine.is_some() {
-                        "✓ Run on a cloud machine"
-                    } else {
-                        "○ Run on a cloud machine"
-                    },
-                    "automation-cloud-toggle",
+        section
+    }
+
+    fn render_session_picker(&mut self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let editor = self.automations.editor.as_ref().unwrap();
+        let current = get(editor, "session", cx);
+        let error = editor.field_errors.get("session").cloned();
+        let device = editor.device.clone();
+        let chats: Vec<(String, String, Option<chrono::DateTime<chrono::Utc>>)> = self
+            .state
+            .read(cx)
+            .chats_in_space(&editor.project)
+            .into_iter()
+            .filter(|c| !c.archived && c.device_id == device)
+            .take(6)
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    c.title.clone().unwrap_or_else(|| "Untitled session".into()),
+                    c.last_message_at,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(editor) = this.automations.editor.as_mut() {
+            })
+            .collect();
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut list = div().flex().flex_col().gap(px(2.0));
+        if chats.is_empty() {
+            list = list.child(note(
+                theme,
+                "This project has no open sessions on its host yet.",
+            ));
+        }
+        for (id, title, last) in chats {
+            let selected = current == id;
+            let pick = id.clone();
+            list = list.child(
+                popover::picker_row(theme, selected, false, format!("automation-session-{id}"))
+                    .id(SharedString::from(format!("automation-session-{id}")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let pick = pick.clone();
+                        this.update_automation_editor(cx, move |e, cx| {
+                            put(e, "session", &pick, cx);
+                            e.field_errors.remove("session");
+                        })
+                    }))
+                    .child(
+                        icon(icons::CHAT_ROUND_LINE)
+                            .size(px(14.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(title)),
+                    )
+                    .when_some(last, |row, at| {
+                        row.child(
+                            div()
+                                .text_size(crate::typography::text_xs())
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(format::relative(
+                                    at.timestamp_millis(),
+                                    now,
+                                ))),
+                        )
+                    })
+                    .child(popover::radio_dot(theme, selected)),
+            );
+        }
+        div()
+            .child(label(theme, "Session"))
+            .child(list)
+            .when_some(error, |el, e| el.child(field_error(theme, e)))
+    }
+
+    fn render_agent_section(&mut self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let editor = self.automations.editor.as_ref().unwrap();
+        let agent = editor.draft.agent.clone();
+        let scan = editor.draft.action == a::AutomationAction::CodeScan;
+        let fields = editor.inputs.clone();
+        let mut harnesses: Vec<HarnessId> = HARNESSES.to_vec();
+        if !harnesses.contains(&agent.harness) {
+            harnesses.insert(0, agent.harness.clone());
+        }
+        let mut chips = div().flex().flex_wrap().gap(px(6.0));
+        for (index, harness) in harnesses.into_iter().enumerate() {
+            let selected = harness == agent.harness;
+            let (mark, _) = crate::pickers::harness_brand_icon(harness.clone());
+            let pick = harness.clone();
+            chips = chips.child(
+                chip(
+                    theme,
+                    ("automation-harness", index),
+                    crate::pickers::harness_display_name(harness),
+                    selected,
+                    Some(mark),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let pick = pick.clone();
+                    this.update_automation_editor(cx, move |e, cx| {
+                        if e.draft.agent.harness != pick {
+                            e.draft.agent.harness = pick;
+                            e.draft.agent.model_options.clear();
+                            e.draft.agent.reasoning = None;
+                            e.draft.agent.model = None;
+                            put(e, "model", "", cx);
+                        }
+                    })
+                })),
+            );
+        }
+        let access = if scan {
+            SandboxLevel::ReadOnly
+        } else {
+            agent.sandbox
+        };
+        let index = ACCESS
+            .iter()
+            .position(|(level, ..)| *level == access)
+            .unwrap_or(1);
+        let access_control = segmented(
+            theme,
+            "automation-access",
+            &ACCESS
+                .iter()
+                .map(|(_, title, _)| (*title, None))
+                .collect::<Vec<_>>(),
+            index,
+            cx.listener(move |this, index: &usize, _, cx| {
+                if scan {
+                    return;
+                }
+                let level = ACCESS[*index].0;
+                this.update_automation_editor(cx, move |e, _| e.draft.agent.sandbox = level)
+            }),
+        );
+        let access_note = if scan {
+            "Read-only scans always run without write access."
+        } else {
+            ACCESS[index].2
+        };
+        section(
+            theme,
+            "Agent",
+            Some("New automations start with this session's agent."),
+        )
+        .child(div().child(label(theme, "Agent")).child(chips))
+        .child(field(theme, "Model", &fields["model"], 20.0, None, None))
+        .child(
+            div()
+                .child(label(theme, "Access"))
+                .child(access_control.when(scan, |el| el.opacity(0.5)))
+                .child(note(theme, access_note)),
+        )
+    }
+
+    fn render_advanced_section(
+        &mut self,
+        theme: &Theme,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let editor = self.automations.editor.as_ref().unwrap();
+        let fields = editor.inputs.clone();
+        let errors = editor.field_errors.clone();
+        let err = |key: &str| errors.get(key).cloned();
+        let queue = editor.draft.queue.enabled;
+        let cloud = editor.draft.cloud_machine.is_some();
+        let cloud_available = self.automations.capabilities["cloudMachines"] == true || cloud;
+        let text = theme.text;
+        let toggle = div()
+            .id("automation-advanced")
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .text_size(crate::typography::text_sm())
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(theme.text_muted)
+            .hover(move |s| s.text_color(text))
+            .role(gpui::Role::Button)
+            .aria_expanded(open)
+            .child(
+                icon(if open {
+                    icons::ALT_ARROW_DOWN
+                } else {
+                    icons::ALT_ARROW_RIGHT
+                })
+                .size(px(14.0))
+                .text_color(theme.text_muted),
+            )
+            .child("Advanced")
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::NORMAL)
+                    .text_size(crate::typography::text_xs())
+                    .text_color(theme.text_muted.opacity(0.7))
+                    .child("Concurrency, rate limits, cloud machine"),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.update_automation_editor(cx, |e, _| e.advanced = !e.advanced)
+            }));
+        let mut out = div().flex().flex_col().gap(px(14.0)).child(toggle);
+        if !open {
+            return out;
+        }
+        out = out
+            .child(switch_row(
+                theme,
+                "automation-queue",
+                "Queue runs while busy",
+                "When off, triggers that arrive at the concurrency limit are skipped.",
+                queue,
+                cx.listener(|this, _, _, cx| {
+                    this.update_automation_editor(cx, |e, _| {
+                        e.draft.queue.enabled = !e.draft.queue.enabled
+                    })
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.0))
+                    .child(
+                        field(
+                            theme,
+                            "Max concurrent runs",
+                            &fields["concurrency"],
+                            20.0,
+                            err("concurrency"),
+                            Some("1–20"),
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        field(
+                            theme,
+                            "Rate limit (runs)",
+                            &fields["rate"],
+                            20.0,
+                            err("rate"),
+                            None,
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        field(
+                            theme,
+                            "Per (seconds)",
+                            &fields["window"],
+                            20.0,
+                            err("window"),
+                            None,
+                        )
+                        .flex_1(),
+                    ),
+            );
+        if cloud_available {
+            out = out.child(switch_row(
+                theme,
+                "automation-cloud-toggle",
+                "Run on a cloud machine",
+                "Each run starts a fresh cloud workspace instead of using this host.",
+                cloud,
+                cx.listener(|this, _, _, cx| {
+                    this.update_automation_editor(cx, |editor, cx| {
                         editor.draft.cloud_machine = if editor.draft.cloud_machine.is_some() {
                             None
                         } else {
@@ -689,142 +1661,247 @@ impl Shell {
                                 base_ref: get(editor, "cloud_ref", cx),
                             })
                         };
-                    }
-                    cx.notify();
-                })),
-            );
-            if draft.cloud_machine.is_some() {
-                card = card.child(field(&theme, "Cloud project ID", &fields["cloud_project"], false))
-                    .child(field(&theme, "Base ref", &fields["cloud_ref"], false))
-                    .child(note(&theme, "Each run starts a cloud workspace. Network isolation, spend limits and MCP selection are not configurable here."));
+                    })
+                }),
+            ));
+            if cloud {
+                out = out.child(
+                    div()
+                        .flex()
+                        .gap(px(12.0))
+                        .child(
+                            field(
+                                theme,
+                                "Cloud project ID",
+                                &fields["cloud_project"],
+                                20.0,
+                                err("cloud_project"),
+                                None,
+                            )
+                            .flex_1(),
+                        )
+                        .child(
+                            field(
+                                theme,
+                                "Base branch",
+                                &fields["cloud_ref"],
+                                20.0,
+                                err("cloud_ref"),
+                                None,
+                            )
+                            .w(px(180.0)),
+                        ),
+                );
             }
         }
-        card = card
-            .child(field(
-                &theme,
-                "Slack completion destinations · team/channel",
-                &fields["slack"],
-                false,
-            ))
-            .child(field(
-                &theme,
-                "Email completion addresses",
-                &fields["email"],
-                false,
-            ))
-            .child(field(
-                &theme,
-                "Maximum concurrent runs (1–20)",
-                &fields["concurrency"],
-                false,
-            ))
-            .child(field(&theme, "Rate limit · runs", &fields["rate"], false))
-            .child(field(
-                &theme,
-                "Rate window · seconds",
-                &fields["window"],
-                false,
-            ));
-        for (key, title, value) in [
-            ("enabled", "Enabled", draft.enabled),
-            ("queue", "Queue while busy", draft.queue.enabled),
-        ] {
-            card = card.child(
-                button(
-                    &theme,
-                    &format!("{} {title}", if value { "✓" } else { "○" }),
-                    format!("automation-option-{key}"),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(editor) = this.automations.editor.as_mut() {
-                        if key == "enabled" {
-                            editor.draft.enabled = !editor.draft.enabled;
-                        } else {
-                            editor.draft.queue.enabled = !editor.draft.queue.enabled;
-                        }
-                    }
-                    cx.notify();
-                })),
-            );
-        }
-        card = card.child(self.automation_readiness(&theme, cx));
-        if let Some(error) = error {
-            card = card.child(
-                div()
-                    .mt(px(8.0))
-                    .text_color(theme.danger)
-                    .child(SharedString::from(error)),
-            );
-        }
-        card = card.child(
-            div()
-                .mt(px(16.0))
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .when_some(original, |row, a| {
-                    row.child(
-                        button(&theme, "Delete", "automation-delete")
-                            .text_color(theme.danger)
-                            .when(!saving, |b| {
-                                b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.automation_operation(
-                                        a::DELETE,
-                                        serde_json::json!({"id":a.id}),
-                                        cx,
-                                    )
-                                }))
-                            }),
-                    )
-                })
-                .child(
-                    button(&theme, "Cancel", "automation-editor-close").when(!saving, |b| {
-                        b.on_click(cx.listener(|this, _, _, cx| {
-                            this.automations.editor = None;
-                            cx.notify();
-                        }))
-                    }),
-                )
-                .child(
-                    popover::btn_primary(
-                        &theme,
-                        if saving {
-                            "Saving…"
-                        } else {
-                            "Save automation"
-                        },
-                    )
-                    .id("automation-save")
-                    .when(!saving, |b| {
-                        b.on_click(cx.listener(|this, _, _, cx| this.save_automation(cx)))
-                    }),
-                ),
-        );
-        Some(popover::modal(
-            "automation-editor",
-            viewport,
-            card.into_any_element(),
-        ))
+        out
     }
 }
+
+fn section(theme: &Theme, title: &str, description: Option<&str>) -> gpui::Div {
+    div().flex().flex_col().gap(px(12.0)).child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(crate::typography::text_sm())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text_strong)
+                    .child(SharedString::from(title.to_owned())),
+            )
+            .when_some(description, |el, d| {
+                el.child(
+                    div()
+                        .text_size(crate::typography::text_xs())
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(d.to_owned())),
+                )
+            }),
+    )
+}
+
 fn note(theme: &Theme, text: &str) -> gpui::Div {
     div()
         .mt(px(6.0))
-        .text_size(px(11.0))
+        .text_size(crate::typography::text_xs())
+        .line_height(px(16.0))
         .text_color(theme.text_muted)
         .child(SharedString::from(text.to_owned()))
 }
-fn field(theme: &Theme, title: &str, input: &Entity<ComposerInput>, multiline: bool) -> gpui::Div {
+
+fn field_error(theme: &Theme, text: String) -> gpui::Div {
     div()
-        .child(label(theme, title))
-        .child(popover::dialog_field(
-            div()
-                .h(px(if multiline { 112.0 } else { 28.0 }))
-                .overflow_hidden()
-                .child(input.clone())
-                .into_any_element(),
-        ))
+        .mt(px(6.0))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(crate::typography::text_xs())
+        .text_color(theme.danger)
+        .child(
+            icon(icons::ALERT_CIRCLE)
+                .size(px(12.0))
+                .text_color(theme.danger),
+        )
+        .child(SharedString::from(text))
 }
+
+fn field(
+    theme: &Theme,
+    title: &str,
+    input: &Entity<ComposerInput>,
+    height: f32,
+    error: Option<String>,
+    hint: Option<&str>,
+) -> gpui::Div {
+    let invalid = error.is_some();
+    div()
+        .min_w_0()
+        .child(label(theme, title))
+        .child(
+            popover::dialog_field(
+                div()
+                    .h(px(height))
+                    .overflow_hidden()
+                    .child(input.clone())
+                    .into_any_element(),
+            )
+            .when(invalid, |el| el.border_color(theme.danger.opacity(0.6))),
+        )
+        .when_some(error, |el, e| el.child(field_error(theme, e)))
+        .when(!invalid, |el| {
+            el.when_some(hint, |el, h| el.child(note(theme, h)))
+        })
+}
+
+fn switch_row(
+    theme: &Theme,
+    id: &'static str,
+    title: &str,
+    description: &str,
+    on: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .cursor_pointer()
+        .role(gpui::Role::Switch)
+        .aria_label(SharedString::from(title.to_owned()))
+        .aria_toggled(if on {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .tab_index(0)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(crate::typography::text_sm())
+                        .text_color(theme.text)
+                        .child(SharedString::from(title.to_owned())),
+                )
+                .child(
+                    div()
+                        .text_size(crate::typography::text_xs())
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(description.to_owned())),
+                ),
+        )
+        .child(crate::settings::widgets::toggle_switch(theme, on, id))
+        .on_click(on_click)
+}
+
+/// "Weekdays at 09:00 (UTC)" with the next three runs, or why it's invalid.
+fn schedule_preview(theme: &Theme, trigger: &a::AutomationTrigger) -> gpui::Div {
+    let a::AutomationTrigger::Schedule { timezone, .. } = trigger else {
+        return div();
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let frame = div()
+        .flex()
+        .items_start()
+        .gap(px(10.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(9.0))
+        .bg(theme.ink(0.04));
+    match format::upcoming(trigger, now, 3) {
+        Ok(next) if !next.is_empty() => frame
+            .child(
+                icon(icons::CALENDAR)
+                    .mt(px(1.0))
+                    .size(px(14.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(crate::typography::text_sm())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(SharedString::from(format::describe_trigger(trigger))),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::typography::text_xs())
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(format!(
+                                "Next: {}",
+                                next.iter()
+                                    .map(|at| format::in_zone(*at, timezone))
+                                    .collect::<Vec<_>>()
+                                    .join("  ·  ")
+                            ))),
+                    ),
+            ),
+        Ok(_) => frame
+            .child(
+                icon(icons::INFO_CIRCLE)
+                    .size(px(14.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .text_size(crate::typography::text_xs())
+                    .text_color(theme.text_muted)
+                    .child("This time has passed — it won't run again."),
+            ),
+        Err(error) => frame
+            .bg(theme.danger.opacity(0.06))
+            .child(
+                icon(icons::ALERT_CIRCLE)
+                    .size(px(14.0))
+                    .text_color(theme.danger),
+            )
+            .child(
+                div()
+                    .text_size(crate::typography::text_xs())
+                    .text_color(theme.danger)
+                    .child(SharedString::from(error)),
+            ),
+    }
+}
+
+fn toggle_value(values: &mut Vec<String>, id: &str) {
+    if let Some(at) = values.iter().position(|v| v == id) {
+        values.remove(at);
+    } else {
+        values.push(id.to_owned());
+    }
+}
+
 fn put(editor: &Editor, key: &'static str, text: &str, cx: &mut Context<Shell>) {
     editor.inputs[key].update(cx, |input, cx| input.set_text(text.to_owned(), cx));
 }
@@ -844,7 +1921,6 @@ fn load_config(editor: &mut Editor, cx: &mut Context<Shell>) {
         ("name", c.name),
         ("description", c.description),
         ("prompt", c.prompt),
-        ("harness", String::from(c.agent.harness)),
         ("model", c.agent.model.unwrap_or_default()),
         ("session", c.session_id.unwrap_or_default()),
         ("concurrency", c.queue.max_concurrency.to_string()),
@@ -879,19 +1955,21 @@ fn load_config(editor: &mut Editor, cx: &mut Context<Shell>) {
             "cloud_ref",
             c.cloud_machine
                 .map(|m| m.base_ref)
-                .unwrap_or_else(|| "HEAD".into()),
+                .unwrap_or_else(|| "main".into()),
         ),
     ] {
         put(editor, key, &value, cx);
     }
 }
 fn load_trigger(editor: &mut Editor, cx: &mut Context<Shell>) {
+    editor.copied = None;
     match editor.draft.triggers[editor.trigger].clone() {
         a::AutomationTrigger::Schedule {
             cron,
             timezone,
             once_at,
         } => {
+            editor.once = once_at.is_some();
             for (k, v) in [
                 ("cron", cron),
                 ("timezone", timezone),
@@ -901,14 +1979,12 @@ fn load_trigger(editor: &mut Editor, cx: &mut Context<Shell>) {
             }
         }
         a::AutomationTrigger::Slack {
-            events,
             channel_ids,
             keywords,
             bot_ids,
             ..
         } => {
             for (k, v) in [
-                ("events", events),
                 ("channels", channel_ids),
                 ("keywords", keywords),
                 ("bots", bot_ids),
@@ -917,37 +1993,22 @@ fn load_trigger(editor: &mut Editor, cx: &mut Context<Shell>) {
             }
         }
         a::AutomationTrigger::Github {
-            events,
             repositories,
             actions,
+            ..
         } => {
-            for (k, v) in [
-                ("events", events),
-                ("repositories", repositories),
-                ("actions", actions),
-            ] {
+            for (k, v) in [("repositories", repositories), ("actions", actions)] {
                 put(editor, k, &v.join(", "), cx)
             }
         }
         _ => {}
     }
 }
-fn trigger_kind(t: &a::AutomationTrigger) -> &'static str {
-    match t {
-        a::AutomationTrigger::Manual {} => "manual",
-        a::AutomationTrigger::Schedule { .. } => "schedule",
-        a::AutomationTrigger::Slack { .. } => "slack",
-        a::AutomationTrigger::Github { .. } => "github",
-        a::AutomationTrigger::Webhook {} => "webhook",
-        a::AutomationTrigger::SecurityScan {} => "security_scan",
-        a::AutomationTrigger::SnapshotBuild {} => "snapshot_build",
-    }
-}
 fn default_trigger(kind: &str) -> a::AutomationTrigger {
     match kind {
         "schedule" => a::AutomationTrigger::Schedule {
             cron: "0 9 * * MON-FRI".into(),
-            timezone: "UTC".into(),
+            timezone: format::local_timezone(),
             once_at: None,
         },
         "slack" => a::AutomationTrigger::Slack {
@@ -976,23 +2037,28 @@ fn read_trigger(e: &Editor, cx: &App) -> a::AutomationTrigger {
             a::AutomationTrigger::Schedule {
                 cron: get(e, "cron", cx),
                 timezone: get(e, "timezone", cx),
-                once_at: (!once.is_empty()).then_some(once),
+                once_at: (e.once && !once.is_empty()).then_some(once),
             }
         }
         a::AutomationTrigger::Slack {
+            events,
             include_bot_messages,
             alerts_only,
             ..
         } => a::AutomationTrigger::Slack {
-            events: csv(get(e, "events", cx)),
+            events: events.clone(),
             channel_ids: csv(get(e, "channels", cx)),
             keywords: csv(get(e, "keywords", cx)),
-            bot_ids: csv(get(e, "bots", cx)),
+            bot_ids: if *include_bot_messages {
+                csv(get(e, "bots", cx))
+            } else {
+                vec![]
+            },
             include_bot_messages: *include_bot_messages,
             alerts_only: *alerts_only,
         },
-        a::AutomationTrigger::Github { .. } => a::AutomationTrigger::Github {
-            events: csv(get(e, "events", cx)),
+        a::AutomationTrigger::Github { events, .. } => a::AutomationTrigger::Github {
+            events: events.clone(),
             repositories: csv(get(e, "repositories", cx)),
             actions: csv(get(e, "actions", cx)),
         },
@@ -1004,15 +2070,12 @@ fn read_config(e: &Editor, cx: &App) -> Result<a::AutomationConfig, String> {
     c.name = get(e, "name", cx);
     c.description = get(e, "description", cx);
     c.prompt = e.inputs["prompt"].read(cx).text().to_owned();
-    let harness =
-        HarnessId::try_from(get(e, "harness", cx)).map_err(|_| "Choose a valid agent harness")?;
     let model = get(e, "model", cx);
     let model = (!model.is_empty()).then_some(model);
-    if harness != c.agent.harness || model != c.agent.model {
+    if model != c.agent.model {
         c.agent.model_options.clear();
         c.agent.reasoning = None;
     }
-    c.agent.harness = harness;
     c.agent.model = model;
     c.session_id = if c.action == a::AutomationAction::ExistingSession {
         Some(get(e, "session", cx))
@@ -1050,9 +2113,155 @@ fn read_config(e: &Editor, cx: &App) -> Result<a::AutomationConfig, String> {
     Ok(c)
 }
 
+/// Field-level checks first, so errors sit beside what caused them; then
+/// the shared validator the host enforces, for anything left.
+fn validate(e: &mut Editor, cx: &App) -> Result<a::AutomationConfig, ()> {
+    let mut errors: BTreeMap<&'static str, String> = BTreeMap::new();
+    if get(e, "name", cx).is_empty() {
+        errors.insert("name", "Give this automation a name.".into());
+    }
+    if e.inputs["prompt"].read(cx).text().trim().is_empty() {
+        errors.insert("prompt", "Tell the agent what to do on each run.".into());
+    }
+    for (key, label, range) in [
+        ("concurrency", "Use a whole number from 1 to 20.", 1..=20u64),
+        ("rate", "Use a whole number from 1 to 10,000.", 1..=10_000),
+        ("window", "Use 1 to 2,592,000 seconds.", 1..=2_592_000),
+    ] {
+        if !get(e, key, cx)
+            .parse::<u64>()
+            .is_ok_and(|v| range.contains(&v))
+        {
+            errors.insert(key, label.into());
+        }
+    }
+    let live = read_trigger(e, cx);
+    match &live {
+        a::AutomationTrigger::Schedule { timezone, .. } => {
+            if timezone.parse::<chrono_tz::Tz>().is_err() {
+                errors.insert("timezone", "Use an IANA zone such as Europe/London.".into());
+            } else if let Err(error) = zuse_automations::schedule::validate(&live) {
+                errors.insert(if e.once { "once" } else { "cron" }, error);
+            }
+        }
+        a::AutomationTrigger::Slack {
+            events,
+            channel_ids,
+            bot_ids,
+            ..
+        } => {
+            if events.is_empty() {
+                errors.insert("events", "Choose at least one Slack event.".into());
+            }
+            if channel_ids
+                .iter()
+                .any(|id| !zuse_automations::identifier(id, b"CG"))
+            {
+                errors.insert(
+                    "channels",
+                    "Use channel IDs like C0123456, not #names.".into(),
+                );
+            }
+            if bot_ids
+                .iter()
+                .any(|id| !zuse_automations::identifier(id, b"B"))
+            {
+                errors.insert("bots", "Use bot IDs like B0123456.".into());
+            }
+        }
+        a::AutomationTrigger::Github { events, .. } => {
+            if events.is_empty() {
+                errors.insert("events", "Choose at least one GitHub event.".into());
+            }
+        }
+        _ => {}
+    }
+    if e.draft.action == a::AutomationAction::ExistingSession && get(e, "session", cx).is_empty() {
+        errors.insert("session", "Choose the session runs are sent to.".into());
+    }
+    for (key, channel) in [
+        ("slack", a::NotificationChannel::Slack),
+        ("email", a::NotificationChannel::Email),
+    ] {
+        let bad = csv(get(e, key, cx)).into_iter().find(|destination| {
+            zuse_automations::validate_notification(&a::AutomationNotification {
+                channel,
+                destination: destination.clone(),
+            })
+            .is_err()
+        });
+        if let Some(bad) = bad {
+            errors.insert(key, format!("“{bad}” isn't a valid destination."));
+        }
+    }
+    if let Some(machine) = &e.draft.cloud_machine {
+        let _ = machine;
+        if get(e, "cloud_project", cx).is_empty() {
+            errors.insert("cloud_project", "Enter the connected cloud project.".into());
+        }
+    }
+    e.field_errors = errors;
+    if !e.field_errors.is_empty() {
+        return Err(());
+    }
+    let config = match read_config(e, cx) {
+        Ok(config) => config,
+        Err(error) => {
+            e.error = Some(error);
+            return Err(());
+        }
+    };
+    if let Err(error) = zuse_automations::validate_config(&config) {
+        // Point at the trigger when another (unselected) one is the cause.
+        let culprit = config
+            .triggers
+            .iter()
+            .position(|t| zuse_automations::validate_triggers(std::slice::from_ref(t)).is_err());
+        e.error = Some(match culprit {
+            Some(index) if config.triggers.len() > 1 => format!("Trigger {}: {error}", index + 1),
+            _ => error,
+        });
+        return Err(());
+    }
+    Ok(config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn editor_with(draft: a::AutomationConfig, trigger: usize, cx: &mut App) -> Editor {
+        let inputs = FIELDS
+            .iter()
+            .map(|&(key, placeholder)| (key, cx.new(|cx| ComposerInput::new(placeholder, cx))))
+            .collect();
+        Editor {
+            project: "project".into(),
+            device: "device".into(),
+            original: None,
+            draft,
+            inputs,
+            trigger,
+            gallery: false,
+            category: None,
+            advanced: false,
+            once: false,
+            focus_pending: false,
+            hook: None,
+            copied: None,
+            saving: false,
+            confirm_delete: false,
+            error: None,
+            field_errors: BTreeMap::new(),
+            _subscriptions: vec![],
+        }
+    }
+
+    fn fill(editor: &Editor, values: &[(&str, &str)], cx: &mut App) {
+        for (key, value) in values {
+            editor.inputs[key].update(cx, |input, cx| input.set_text((*value).to_owned(), cx));
+        }
+    }
 
     #[gpui::test]
     fn editing_one_trigger_preserves_other_triggers_and_agent_options(
@@ -1070,19 +2279,12 @@ mod tests {
                     "includeBotMessages":true,"botIds":["B123"],"alertsOnly":true}],
                 "cloudMachine":{"projectId":"cloud-project","providerId":"boxd","baseRef":"main"}
             })).unwrap();
-            let inputs = FIELDS.iter().map(|&(key, placeholder)| {
-                (key, cx.new(|cx| ComposerInput::new(placeholder, cx)))
-            }).collect();
-            let editor = Editor { project:"project".into(), device:"device".into(), original:None,
-                draft:draft.clone(), inputs, trigger:1, template_picker:false, focus_pending:false,
-                hook:None, saving:false, error:None, _subscriptions:vec![] };
-            for (key, value) in [("name","Updated triage"),("description","Existing rule"),("prompt","Investigate"),
-                ("harness","claude-code"),("model","custom-model"),("concurrency","1"),("rate","60"),
-                ("window","3600"),("events","message"),("channels","C123, C456"),("keywords","alert"),
+            let editor = editor_with(draft.clone(), 1, cx);
+            fill(&editor, &[("name","Updated triage"),("description","Existing rule"),("prompt","Investigate"),
+                ("model","custom-model"),("concurrency","1"),("rate","60"),
+                ("window","3600"),("channels","C123, C456"),("keywords","alert"),
                 ("bots","B123"),("cloud_project","cloud-project"),("cloud_ref","main"),
-                ("slack","T123/C123"),("email","ops@example.test")] {
-                editor.inputs[key].update(cx, |input, cx| input.set_text(value.to_owned(), cx));
-            }
+                ("slack","T123/C123"),("email","ops@example.test")], cx);
             let saved = read_config(&editor, cx).unwrap();
             assert_eq!(saved.triggers[0], draft.triggers[0]);
             assert_eq!(saved.agent, draft.agent);
@@ -1092,6 +2294,54 @@ mod tests {
                 if channel_ids == &["C123", "C456"] && bot_ids == &["B123"]));
             editor.inputs["model"].update(cx, |input, cx| input.set_text("different-model".to_owned(), cx));
             assert!(read_config(&editor, cx).unwrap().agent.model_options.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn validation_points_at_the_fields_that_need_fixing(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let draft: a::AutomationConfig = serde_json::from_value(serde_json::json!({
+                "projectId":"project", "name":"", "enabled":true, "action":"new_session", "prompt":"",
+                "agent":{"harness":"claude-code","model":null,"reasoning":null,"modelOptions":{},"sandbox":"workspace-write"},
+                "triggers":[{"_tag":"slack","events":[],"channelIds":[],"keywords":[],"includeBotMessages":false}]
+            })).unwrap();
+            let mut editor = editor_with(draft, 0, cx);
+            fill(&editor, &[("concurrency","0"),("rate","60"),("window","3600"),
+                ("channels","#general"),("email","not-an-email")], cx);
+            assert!(validate(&mut editor, cx).is_err());
+            for key in ["name", "prompt", "concurrency", "events", "channels", "email"] {
+                assert!(editor.field_errors.contains_key(key), "{key}");
+            }
+            assert!(!editor.field_errors.contains_key("rate"));
+            fill(&editor, &[("name","Bugs"),("prompt","Triage"),("concurrency","1"),
+                ("channels","C0123"),("email","ops@example.test")], cx);
+            if let a::AutomationTrigger::Slack { events, .. } = &mut editor.draft.triggers[0] {
+                events.push("message".into());
+            }
+            let config = validate(&mut editor, cx).unwrap();
+            assert!(editor.field_errors.is_empty());
+            assert_eq!(config.name, "Bugs");
+        });
+    }
+
+    #[gpui::test]
+    fn invalid_schedules_are_reported_on_the_cron_field(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let draft: a::AutomationConfig = serde_json::from_value(serde_json::json!({
+                "projectId":"project", "name":"Nightly", "enabled":true, "action":"code_scan", "prompt":"Scan",
+                "agent":{"harness":"claude-code","model":null,"reasoning":null,"modelOptions":{},"sandbox":"read-only"},
+                "triggers":[{"_tag":"schedule","cron":"0 9 * * *","timezone":"UTC"}]
+            })).unwrap();
+            let mut editor = editor_with(draft, 0, cx);
+            fill(&editor, &[("name","Nightly"),("prompt","Scan"),("concurrency","1"),("rate","60"),
+                ("window","3600"),("cron","* *"),("timezone","UTC")], cx);
+            assert!(validate(&mut editor, cx).is_err());
+            assert!(editor.field_errors.contains_key("cron"));
+            fill(&editor, &[("cron","0 2 * * *"),("timezone","Mars/Base")], cx);
+            assert!(validate(&mut editor, cx).is_err());
+            assert!(editor.field_errors.contains_key("timezone"));
+            fill(&editor, &[("timezone","Asia/Kolkata")], cx);
+            assert!(validate(&mut editor, cx).is_ok());
         });
     }
 }
