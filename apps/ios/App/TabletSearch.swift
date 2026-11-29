@@ -30,7 +30,7 @@ import ZuseCore
         !store.keepsChat($0.id) && (matches($0.title) || matches(names[$0.projectId] ?? ""))
       }
     clouds = workspace.cloudChats.filter {
-      !$0.isArchived && (matches($0.title) || matches($0.repositoryDisplayName))
+      !$0.isArchived && (matches($0.title) || matches($0.repositoryName))
     }
     issues = IssueBoard.entries(store.zappers).filter {
       matches($0.issue.details.title) || matches($0.issue.code)
@@ -276,7 +276,7 @@ import ZuseCore
       Button {
         openCloud(chat)
       } label: {
-        ChatRowLabel(title: chat.title, meta: chat.repositoryDisplayName) { DitherCloudIcon() }
+        ChatRowLabel(title: chat.title, meta: chat.summary()) { DitherCloudIcon() }
       }
       .buttonStyle(.plain).searchRow()
     }

@@ -15,8 +15,24 @@ public struct CloudChat: Codable, Identifiable, Sendable {
   public let state: String
   public let desiredState: String?
   public let runtimeState: String
+  /// The branch the workspace works on, when the server names one.
+  public var branch: String? = nil
+  /// When the workspace last had activity, in Unix milliseconds.
+  public var lastActivityAt: Int? = nil
   public var id: String { workspaceId + ":" + chatId }
   public var sessionID: String { activeSessionId ?? initialSessionId }
+  /// The repository's name for display. Never the raw project id, which older catalogs (and
+  /// caches written by older versions) used as a stand-in.
+  public var repositoryName: String {
+    let name = repositoryDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+    return name.isEmpty || name == projectId ? Self.unknownRepository : name
+  }
+  /// When the workspace last had activity, when the server says.
+  public var lastActivity: Date? {
+    lastActivityAt.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }
+  }
+  /// What a chat's repository is called when the projects list can't name it.
+  public static let unknownRepository = "Cloud"
 }
 
 public struct CloudClient: Sendable {
@@ -104,8 +120,22 @@ public struct CloudClient: Sendable {
     if data.isEmpty { return .null }
     return try JSONDecoder().decode(JSONValue.self, from: data)
   }
+  /// The account's cloud chats. `/v1/cloud/workspaces` rows only carry a `projectId`, so the
+  /// projects list is fetched alongside to name each chat's repository; when that fails the
+  /// chats still load, under a generic name rather than the raw id.
   public func chats(scope: CloudChatScope = .active) async throws -> [CloudChat] {
+    async let listed = try? projects()
     let rows = try await request("/v1/cloud/workspaces")["workspaces"].array
+    return try Self.chats(rows, projects: await listed, scope: scope)
+  }
+  /// Decodes `/v1/cloud/workspaces` rows into the chats in `scope`, naming each repository from
+  /// `projects` (nil when the projects list couldn't be loaded).
+  public static func chats(
+    _ rows: [JSONValue], projects: [CloudProject]?, scope: CloudChatScope = .active
+  ) throws -> [CloudChat] {
+    let names = Dictionary(
+      (projects ?? []).map { ($0.projectId, $0.displayName) },
+      uniquingKeysWith: { first, _ in first })
     return try rows.filter { row in
       guard !["deleted", "deleting"].contains(row["state"].string ?? "") else { return false }
       let archived =
@@ -116,10 +146,18 @@ public struct CloudClient: Sendable {
       guard case .object(var value) = row else {
         throw ClientError("Invalid cloud workspace record.")
       }
+      let projectID = row["projectId"].string ?? ""
+      let repository = [row["repositoryDisplayName"].string, names[projectID]]
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty && $0 != projectID }
       value["title"] = .string(row["title"].string ?? "Cloud chat")
-      value["repositoryDisplayName"] = .string(
-        row["repositoryDisplayName"].string ?? row["projectId"].string ?? "Cloud")
+      value["repositoryDisplayName"] = .string(repository ?? CloudChat.unknownRepository)
       value["runtimeState"] = .string(row["runtimeState"].string ?? "unknown")
+      let branch = row["branch"].string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      value["branch"] = branch.isEmpty ? .null : .string(branch)
+      // Unix milliseconds; anything else (an older server's date string) is dropped.
+      let activity = row["lastActivityAt"].int ?? row["updatedAt"].int
+      value["lastActivityAt"] = activity.map { .number(Double($0)) } ?? .null
       return try JSONValue.object(value).decode(CloudChat.self)
     }
   }

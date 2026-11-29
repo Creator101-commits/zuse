@@ -196,7 +196,7 @@ struct ArchivedChatsView: View {
       ForEach(clouds) { chat in
         ArchivedChatRow(
           title: chat.title.isEmpty ? "Untitled chat" : chat.title, cloud: true,
-          project: chat.repositoryDisplayName,
+          project: chat.repositoryName,
           busy: workspace.cloudRequestsBusy.contains(chat.workspaceId)
         ) { reopen in
           Task {

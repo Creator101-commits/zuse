@@ -49,7 +49,7 @@ struct WorkspaceView: View {
   @State private var modelCatalog: [ModelProvider] = []
   @State private var branchName: String?
   @FocusState private var composerFocused: Bool
-  @SceneStorage("native.tab") private var tab: AppTab = .zappers
+  @SceneStorage("native.tab") private var tab: AppTab = .chats
   /// The Pull requests tab's stack, and a pull request opened from a link elsewhere.
   @State private var pullRequestPath: [PullRequestRoute] = []
   @State private var linkedPullRequest: PullRequestLink?
@@ -72,7 +72,7 @@ struct WorkspaceView: View {
   @State private var searchPath: [ZapperRoute] = []
   @State private var searchText = ""
   /// Where iPad's search close button returns to.
-  @State private var tabBeforeSearch: AppTab = .zappers
+  @State private var tabBeforeSearch: AppTab = .chats
   @State private var chatActions: ChatActionsTarget?
   /// The wide layout: the sidebar's place, the Zapper overview inspector, the open issue
   /// stack and the open settings page.
@@ -746,16 +746,6 @@ struct WorkspaceView: View {
 
   private var tabs: some View {
     TabView(selection: $tab) {
-      Tab(value: AppTab.zappers) {
-        zappersTab
-      } label: {
-        Label {
-          Text("Zappers")
-        } icon: {
-          TabIcon.asset(AppIcon.zapper)
-        }
-      }
-      .badge(needsYouCount)
       Tab(value: AppTab.chats) {
         chatsTab
       } label: {
@@ -766,6 +756,16 @@ struct WorkspaceView: View {
         }
         .environment(\.symbolVariants, .none)
       }
+      Tab(value: AppTab.zappers) {
+        zappersTab
+      } label: {
+        Label {
+          Text("Zappers")
+        } icon: {
+          TabIcon.asset(AppIcon.zapper)
+        }
+      }
+      .badge(needsYouCount)
       Tab(value: AppTab.prs) {
         PullRequestsTab(workspace: workspace, path: $pullRequestPath)
       } label: {

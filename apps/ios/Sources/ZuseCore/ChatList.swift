@@ -40,9 +40,14 @@ public struct ChatListRow: Hashable, Identifiable, Sendable {
   public let archived: Bool
   /// When the chat last had a message, when the host says.
   public let lastActivity: Date?
+  /// The branch a cloud chat works on.
+  public let branch: String?
+  /// A readable state for chats that have one, like a cloud workspace's "Paused".
+  public let status: String?
   public init(
     id: String, chatID: String, placeKey: String, placeLabel: String, projectKey: String,
-    projectName: String?, title: String, archived: Bool = false, lastActivity: Date? = nil
+    projectName: String?, title: String, archived: Bool = false, lastActivity: Date? = nil,
+    branch: String? = nil, status: String? = nil
   ) {
     self.id = id
     self.chatID = chatID
@@ -53,8 +58,38 @@ public struct ChatListRow: Hashable, Identifiable, Sendable {
     self.title = title
     self.archived = archived
     self.lastActivity = lastActivity
+    self.branch = branch
+    self.status = status
   }
   public var isCloud: Bool { placeKey == ChatList.cloudPlace }
+  /// The row's second line: its branch, its state (`status` replaces the row's own) and how
+  /// long ago it was active, like "main · Paused · 2h". The section header already names the
+  /// project, so it leads only when `showsProject` is set, for lists that mix projects.
+  public func meta(showsProject: Bool = false, status: String? = nil, now: Date = Date()) -> String
+  {
+    [
+      showsProject
+        ? projectName ?? (isCloud ? CloudChat.unknownRepository : ChatList.noProject)
+        : nil,
+      branch, status ?? self.status ?? (archived ? "Archived" : nil),
+      lastActivity.map { CompactTime.label($0, now: now) },
+    ].compactMap { $0 }.joined(separator: " · ")
+  }
+}
+
+/// One project's chats in the Chats list, under the project's name. Cloud chats get sections of
+/// their own, one per repository.
+public struct ChatListSection: Hashable, Identifiable, Sendable {
+  public let id: String
+  public let title: String
+  public let isCloud: Bool
+  public let rows: [ChatListRow]
+  public init(id: String, title: String, isCloud: Bool, rows: [ChatListRow]) {
+    self.id = id
+    self.title = title
+    self.isCloud = isCloud
+    self.rows = rows
+  }
 }
 
 public struct ChatListGroup: Hashable, Identifiable, Sendable {
@@ -107,15 +142,48 @@ public enum ChatList {
         }
       }
     }
-    for chat in cloudChats {
-      rows.append(
-        ChatListRow(
-          id: cloudPlace + "|" + chat.id, chatID: chat.chatId, placeKey: cloudPlace,
-          placeLabel: "Zuse Cloud", projectKey: chat.projectId,
-          projectName: chat.repositoryDisplayName,
-          title: chat.title.isEmpty ? "Untitled chat" : chat.title, archived: chat.isArchived))
+    return rows + cloudChats.map(row(cloud:))
+  }
+
+  /// A Zuse Cloud chat's row, under its repository's name.
+  public static func row(cloud chat: CloudChat) -> ChatListRow {
+    ChatListRow(
+      id: cloudPlace + "|" + chat.id, chatID: chat.chatId, placeKey: cloudPlace,
+      placeLabel: "Zuse Cloud", projectKey: chat.projectId, projectName: chat.repositoryName,
+      title: chat.title.isEmpty ? "Untitled chat" : chat.title, archived: chat.isArchived,
+      lastActivity: chat.lastActivity, branch: chat.branch,
+      // An archived chat says so on its own; one coming back says "Restoring".
+      status: chat.isArchived && !chat.isTransitioning ? nil : chat.statusLabel)
+  }
+
+  /// The Chats list grouped by project: one section per project, the most recently active
+  /// first, each with its chats newest first (`recent` decides both, so projects with no dated
+  /// chats follow in the order given). Cloud chats get their own sections by repository, even
+  /// when a computer project has the same name, so where a chat runs stays clear.
+  public static func sections(
+    _ rows: [ChatListRow], query: String = "", archive: ArchiveFilter = .active,
+    project: String? = nil
+  ) -> [ChatListSection] {
+    var order: [String] = []
+    var members: [String: [ChatListRow]] = [:]
+    for row in recent(rows, query: query, archive: archive, project: project) {
+      let name = row.projectName?.trimmingCharacters(in: .whitespaces) ?? ""
+      let key =
+        row.isCloud
+        ? cloudPlace + "|" + (name.isEmpty ? CloudChat.unknownRepository : name).lowercased()
+        : row.placeKey + "|" + row.projectKey
+      if members[key] == nil { order.append(key) }
+      members[key, default: []].append(row)
     }
-    return rows
+    return order.map { key in
+      let chats = members[key] ?? []
+      let first = chats[0]
+      let name = first.projectName?.trimmingCharacters(in: .whitespaces) ?? ""
+      return ChatListSection(
+        id: key,
+        title: name.isEmpty ? (first.isCloud ? CloudChat.unknownRepository : noProject) : name,
+        isCloud: first.isCloud, rows: chats)
+    }
   }
 
   /// One flat list, most recent first: chats with a known last message by time, then the rest in
@@ -198,6 +266,14 @@ public enum ChatList {
         id: id, title: name.isEmpty ? noProject : name,
         place: severalPlaces && !first.isCloud ? first.placeLabel : nil, rows: chats)
     }
+  }
+}
+
+extension CloudChat {
+  /// The chat's second line where chats from several repositories mix, like search results:
+  /// its repository, branch, state and age ("acme/web · main · Paused · 2h").
+  public func summary(now: Date = Date()) -> String {
+    ChatList.row(cloud: self).meta(showsProject: true, now: now)
   }
 }
 
