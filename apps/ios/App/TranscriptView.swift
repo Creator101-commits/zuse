@@ -202,10 +202,12 @@ import ZuseCore
           // A new width changes every row's height: measure them all again.
           dataSource.applySnapshotUsingReloadData(snapshot, completion: done)
         } else {
-          // A new viewport height changes no row's height, only where rows sit: lay them out
-          // again with the heights they have. Re-rendering their content here made rows
-          // overlap for a few frames while it re-measured.
-          done()
+          // A new viewport (the tab bar hiding, the keyboard) can change how visible rows lay
+          // out, so they measure again.
+          var reconfigured = snapshot
+          reconfigured.reconfigureItems(
+            collection.indexPathsForVisibleItems.compactMap { dataSource.itemIdentifier(for: $0) })
+          dataSource.apply(reconfigured, animatingDifferences: false, completion: done)
         }
       }
     }
