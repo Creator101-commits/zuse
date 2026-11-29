@@ -148,6 +148,16 @@ pub trait Provider: Send + Sync {
         }
     }
     async fn allocate(&self, request: &Allocation<'_>) -> Result<Machine, ProviderError>;
+    /// Whether [`Self::apply_size`] can change an existing machine's size, so
+    /// launch checks the guest's own CPU and memory against its plan.
+    fn applies_size(&self) -> bool {
+        false
+    }
+    /// Bring an existing machine to its plan size and confirm the provider
+    /// reports it. Providers that size machines only at create refuse.
+    async fn apply_size(&self, _id: &str, _size: &str) -> Result<(), ProviderError> {
+        Err(ProviderError::Rejected)
+    }
     async fn sleep(&self, id: &str) -> Result<ProviderOperation, ProviderError>;
     /// Only an authenticated, checked-flushed in-process park may request RAM preservation.
     async fn sleep_memory(&self, _id: &str) -> Result<ProviderOperation, ProviderError> {

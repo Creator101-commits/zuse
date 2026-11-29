@@ -114,6 +114,17 @@ pub struct Resize {
     pub memory_bytes: u64,
 }
 
+/// The size Boxd persisted for the machine; `rebooted` when it was running.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Resized {
+    #[prost(uint32, tag = "1")]
+    pub vcpu: u32,
+    #[prost(uint64, tag = "2")]
+    pub memory_bytes: u64,
+    #[prost(bool, tag = "3")]
+    pub rebooted: bool,
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct HibernateTimeout {
     #[prost(string, tag = "1")]

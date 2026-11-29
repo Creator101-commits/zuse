@@ -28,6 +28,9 @@ pub struct Boxd {
     regions: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// The cluster to search when an override does not know a machine.
     default_endpoint: String,
+    /// How many times, and how far apart, allocation re-reads a resized
+    /// machine before giving up on it reaching its plan size.
+    pub(crate) size_checks: (u32, Duration),
 }
 
 /// Boxd's default cluster, where machines created without an override live.
@@ -195,6 +198,7 @@ impl Boxd {
             token: Mutex::new(None),
             regions: Default::default(),
             default_endpoint: DEFAULT_ENDPOINT.into(),
+            size_checks: (10, Duration::from_millis(500)),
         })
     }
 
@@ -699,27 +703,30 @@ impl Boxd {
         }
     }
     /// Change a machine's vCPU and memory. A running machine reboots.
+    /// Returns the size Boxd persisted; `None` from servers that omit it.
     pub async fn resize(
         &self,
         id: &str,
         vcpu: u32,
         memory_bytes: u64,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<Option<(u32, u64)>, ProviderError> {
         if !(1..=64).contains(&vcpu) || !(1 << 30..=256 << 30).contains(&memory_bytes) {
             return Err(ProviderError::Rejected);
         }
-        self.unary_on::<wire::Empty>(
-            id,
-            "ResizeVm",
-            wire::Resize {
-                vm_id: machine_id(id)?.vm_id,
-                vcpu,
-                memory_bytes,
-            },
-            true,
-        )
-        .await
-        .map(|_| ())
+        let resized: wire::Resized = self
+            .unary_on(
+                id,
+                "ResizeVm",
+                wire::Resize {
+                    vm_id: machine_id(id)?.vm_id,
+                    vcpu,
+                    memory_bytes,
+                },
+                true,
+            )
+            .await?;
+        Ok((resized.vcpu > 0 && resized.memory_bytes > 0)
+            .then_some((resized.vcpu, resized.memory_bytes)))
     }
     pub async fn set_auto_hibernate(&self, id: &str, seconds: u32) -> Result<(), ProviderError> {
         if seconds > 2592000 {
