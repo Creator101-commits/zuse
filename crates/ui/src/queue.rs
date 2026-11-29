@@ -83,7 +83,15 @@ impl Composer {
             self.queued_after_turn.as_ref(),
             state.selected_chat.as_deref(),
             self.run_live(cx),
-            state.queue.iter().map(|row| row.id.as_str()),
+            // A row being edited or reviewed does not send by itself.
+            state
+                .queue
+                .iter()
+                .filter(|row| {
+                    row.delivery_gate.is_none()
+                        && self.editing_queued.as_deref() != Some(row.id.as_str())
+                })
+                .map(|row| row.id.as_str()),
         ) {
             return None;
         }
@@ -2405,6 +2413,14 @@ impl Composer {
                             // turn: it stays queued and sends when the turn
                             // ends. A quiet note, not a failure.
                             composer.queued_after_turn = Some((chat_id.clone(), id.clone()));
+                            // An earlier failure of this same delivery is superseded.
+                            if composer.failure.as_ref().is_some_and(|shown| {
+                                let shown = shown.to_string();
+                                shown == failure
+                                    || shown == queue_action_failure_message(&error, failure)
+                            }) {
+                                composer.failure = None;
+                            }
                         } else {
                             composer.failure =
                                 Some(queue_action_failure_message(&error, failure).into());
