@@ -58,13 +58,15 @@ public enum ConnectionAttempt: Sendable {
 /// Immediate first recovery, with bounded jitter when a transport repeatedly flaps.
 public struct RetryBackoff: Sendable {
   public private(set) var attempt = 0
-  public init() {}
+  /// The longest wait between attempts, in seconds.
+  public let maximum: Double
+  public init(maximum: Double = 30) { self.maximum = maximum }
   public mutating func nextDelay(
     healthyForSeconds: Double = 0, jitter: Double = Double.random(in: 0.75...1.25)
   ) -> Double {
     precondition((0.75...1.25).contains(jitter))
     if healthyForSeconds >= 30 { attempt = 0 }
-    let delay = attempt == 0 ? 0 : min(30, pow(2, Double(min(attempt - 1, 5))) * jitter)
+    let delay = attempt == 0 ? 0 : min(maximum, pow(2, Double(min(attempt - 1, 5))) * jitter)
     attempt = min(attempt + 1, 32)
     return delay
   }

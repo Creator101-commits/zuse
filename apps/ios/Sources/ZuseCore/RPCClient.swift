@@ -19,6 +19,7 @@ public actor RPCClient {
   private var nextID = 0
   private var accountIdentity: String?
   private var cloudExpiresAt: Int?
+  private var onClose: (@Sendable (Error) -> Void)?
   private let transport: RPCTransport
   private let requestTimeout: Duration
   private let readinessTimeout: Duration
@@ -436,10 +437,21 @@ public actor RPCClient {
           : .object(["_tag": .string("Interrupt"), "requestId": .string(id)]))
     }
   }
+  /// Called once when the connection ends, whether it failed or was closed.
+  public func setOnClose(_ handler: @escaping @Sendable (Error) -> Void) {
+    if closed {
+      handler(ClientError("The connection closed."))
+    } else {
+      onClose = handler
+    }
+  }
   public func close(error: Error = CancellationError()) {
     guard !closed else { return }
     ZuseTrace.log("rpc", "closed: \(error)")
     closed = true
+    let notify = onClose
+    onClose = nil
+    defer { notify?(error) }
     reader?.cancel()
     reader = nil
     readinessTimer?.cancel()

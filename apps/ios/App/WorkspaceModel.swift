@@ -196,7 +196,8 @@ import ZuseCore
   private var canonicalRuntimeRow: JSONValue = .null
   private var hydrationTask: Task<Void, Never>?
   private var sessionGeneration: UUID { sessionActivity.generation }
-  private var recoveryBackoff = RetryBackoff()
+  /// Computers are retried at most every 8 seconds, so one that comes back is picked up quickly.
+  private var recoveryBackoff = RetryBackoff(maximum: 8)
   private var healthySince: ContinuousClock.Instant?
   private var foreground = true
   private var networkAvailable = true
@@ -928,6 +929,7 @@ import ZuseCore
           return
         }
         rpc = client
+        watchClose(of: client)
         ZuseTrace.log("connect", "socket up after \(ZuseTrace.ms(since: attemptStart))ms")
         healthySince = .now
         // The socket is up; the post-connect RPC calls carry their own timeouts, so the
@@ -1941,6 +1943,31 @@ import ZuseCore
       }
       await refreshSessionCatalog()
     }
+  }
+  /// A connection that ends on its own is noticed at once instead of at the next ping: the live
+  /// one is replaced, a parked one is let go while the list keeps its snapshot.
+  private func watchClose(of client: RPCClient) {
+    let identity = ObjectIdentifier(client)
+    Task { [weak self] in
+      await client.setOnClose { [weak self] error in
+        Task { @MainActor in self?.connectionClosed(identity, error: error) }
+      }
+    }
+  }
+  private func connectionClosed(_ identity: ObjectIdentifier, error: Error) {
+    if let parkedClient = parked?.client, ObjectIdentifier(parkedClient) == identity {
+      ZuseTrace.log("connect", "parked computer's connection ended; keeping its list")
+      parked?.client = nil
+      return
+    }
+    guard let rpc, ObjectIdentifier(rpc) == identity,
+      ["Connected", "Synchronizing…"].contains(connectionState), !(error is CancellationError)
+    else { return }
+    ZuseTrace.log("connect", "connection ended on its own → reconnecting now")
+    self.rpc = nil
+    connectionProblem = error.localizedDescription
+    connectionState = "Offline · reconnecting"
+    scheduleRecovery()
   }
   /// Pings the parked computer; a dead connection is dropped and the list keeps its last
   /// snapshot until you go back.
