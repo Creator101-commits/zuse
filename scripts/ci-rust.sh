@@ -35,8 +35,19 @@ case "$suite" in
       cargo build "${build[@]}" "${args[@]}" --tests --bins
       # Keep cloud's opt-in PostgreSQL/guest tests enabled. Other packages retain
       # their normal ignore policy, including subprocess-only projection helpers.
-      cargo nextest run "${tests[@]}" "${args[@]}" --run-ignored all \
-        -E '(package(zuse-cloud) | package(zuse-cloud-runtime)) & !test(rust_cloud_composer_launch_close_and_reopen)'
+      cloud='(package(zuse-cloud) | package(zuse-cloud-runtime)) & !test(rust_cloud_composer_launch_close_and_reopen)'
+      if [ "${CI_SERIAL_POSTGRES:-}" = 1 ]; then
+        # Smaller runners: the PostgreSQL acceptance guests collide even two at
+        # a time, so that binary runs alone, one test at a time.
+        postgres='package(zuse-cloud) & binary(postgres)'
+        status=0
+        cargo nextest run "${tests[@]}" "${args[@]}" --run-ignored all -E "$cloud & !($postgres)" || status=$?
+        cargo nextest run --locked --cargo-profile ci --profile ci --test-threads 1 "${args[@]}" \
+          --run-ignored all -E "$cloud & $postgres" || status=$?
+        [ "$status" = 0 ]
+      else
+        cargo nextest run "${tests[@]}" "${args[@]}" --run-ignored all -E "$cloud"
+      fi
       cargo nextest run "${tests[@]}" "${args[@]}" \
         -E '!(package(zuse-cloud) | package(zuse-cloud-runtime))'
       cargo test "${build[@]}" "${args[@]}" --doc
