@@ -135,11 +135,10 @@ const TOOL_GROUP_HEADER_HEIGHT: f32 = 26.0;
 /// Compact rows retain the analytic heights used by row and group folds.
 const TOOL_TREE_ROW_HEIGHT: f32 = 32.0;
 const TOOL_FOLD: motion::MotionSpec = motion::MotionSpec::new(140, motion::EASE_OUT);
-/// BoardUI task-list cadence: a slow light sweep keeps the active summary
-/// legible, while each newly appended row reveals quickly enough to read as a
-/// continuous log rather than a stack of discrete pop-ins.
-const TOOL_GROUP_SHIMMER_DURATION: Duration = Duration::from_millis(3_400);
-const TOOL_GROUP_SHIMMER_HALF_WIDTH: f32 = 0.36;
+/// A broad, bright sweep makes running commands visible even when folded.
+/// Row reveals stay quick enough to read as a continuous log.
+const TOOL_GROUP_SHIMMER_DURATION: Duration = Duration::from_millis(2_400);
+const TOOL_GROUP_SHIMMER_HALF_WIDTH: f32 = 0.48;
 const TOOL_GROUP_SHIMMER_STRIP_WIDTH: f32 = 2.0;
 const TOOL_ROW_REVEAL: motion::MotionSpec = motion::MotionSpec::new(360, motion::EASE_OUT_EXPO);
 /// The connector draws briskly, then eases into the branch tip so its arrival
@@ -1657,7 +1656,13 @@ pub fn rows_for_entry(
                 return;
             }
             let tools = std::mem::take(group);
-            let live = streaming && last_ix == last_part_ix;
+            // Narration or a parallel tool can follow an unfinished call.
+            // Keep that call's running label and shimmer until it resolves.
+            let live = streaming
+                && (last_ix == last_part_ix
+                    || tools
+                        .iter()
+                        .any(|t| t.kind == ToolItemKind::Call && !t.resolved));
             rows.push(Row {
                 id: format!("{}#g{}", entry.id, group_ix).into(),
                 version: tool_fingerprint(&tools, live),
@@ -2684,7 +2689,13 @@ pub fn tool_group_summary(tools: &[ToolItem], live: bool) -> ToolGroupSummary {
 }
 
 fn tool_group_title(text: SharedString, shimmer_phase: Option<f32>, theme: &Theme) -> AnyElement {
-    shimmer_title(text, shimmer_phase, theme.text_muted, theme.text, theme)
+    shimmer_title(
+        text,
+        shimmer_phase,
+        theme.text_muted,
+        theme.text_strong,
+        theme,
+    )
 }
 
 /// [`tool_group_title`] in any pair of tones: the line rests in `base` and
@@ -2944,15 +2955,34 @@ fn waiting_for_subagents_label(count: u32) -> String {
     }
 }
 
-/// The working row's word. Sending, queueing and subagent waits outrank an
-/// agent's transient notice ("Reconnecting to the model… 2/5"), which in
-/// turn replaces the plain "<agent> is working". Pure.
+// Keep the phrases and six-second cadence aligned with the Solid web trailer.
+const ANIME_WORKING_PHRASES: &[&str] = &[
+    "Expanding domain…",
+    "Summoning shadow army…",
+    "Activating Gear 5…",
+    "Charging total concentration breathing…",
+    "Unlocking bankai…",
+    "Gathering chakra…",
+    "Going Super Saiyan…",
+    "Raising power level past 9000…",
+    "Charging a Kamehameha…",
+    "Spinning up a Rasengan…",
+    "Activating sharingan…",
+    "Entering sage mode…",
+    "Opening the Eight Gates…",
+    "Naruto running to the answer…",
+    "Loading training arc…",
+    "Engaging Ultra Instinct…",
+];
+
+/// Sending, queueing, subagent waits and transient notices take priority over
+/// the anime phrase, which rotates every six seconds of the current turn.
 fn working_word(
     queued: bool,
     sending: bool,
     waiting: u32,
     notice: Option<String>,
-    agent: &str,
+    elapsed_secs: i64,
 ) -> String {
     if queued {
         "Queued — will send automatically".to_owned()
@@ -2963,7 +2993,8 @@ fn working_word(
     } else if let Some(notice) = notice.filter(|notice| !notice.trim().is_empty()) {
         notice
     } else {
-        format!("{agent} is working")
+        let index = (elapsed_secs.max(0) / 6) % ANIME_WORKING_PHRASES.len() as i64;
+        ANIME_WORKING_PHRASES[index as usize].to_owned()
     }
 }
 
@@ -3418,7 +3449,7 @@ fn compact_fold_geometry(
 }
 
 /// BoardUI's measured recipe: a 300%-wide repeating gradient moves from 200%
-/// to -100%. Its 38→50→62% highlight maps to a 36%-of-title shoulder around
+/// to -100%. The broad highlight has a 48%-of-title shoulder around
 /// each peak; adjacent copies sit three title-widths apart. Sampling this by
 /// x-coordinate lets the paint clips reproduce the continuous pattern.
 fn tool_title_shimmer_amount(x: f32, phase: f32) -> f32 {
@@ -9591,16 +9622,6 @@ impl Transcript {
                 self.compact_last_elapsed.insert(entry_id, elapsed_secs);
             }
         }
-        // Who is working, by name: the chat's agent ("Claude Code is
-        // working"); a subagent tab reads its parent chat's agent.
-        let agent = self
-            .chat_id
-            .as_deref()
-            .and_then(|id| self.state.read(cx).chats.iter().find(|chat| chat.id == id))
-            .and_then(|chat| chat.config.as_ref())
-            .map_or("Agent", |config| {
-                crate::pickers::harness_display_name(config.harness)
-            });
         // A transient status the agent reported (its model connection dropped
         // and it is reconnecting) replaces the word until it streams again;
         // the engine clears it on the next event or when the turn settles.
@@ -9610,7 +9631,7 @@ impl Transcript {
             .filter(|_| self.doc_override.is_none())
             .and_then(|id| self.state.read(cx).session_for(id))
             .and_then(|session| session.notice.clone());
-        let word = working_word(queued, sending, waiting, notice, agent);
+        let word = working_word(queued, sending, waiting, notice, elapsed_secs);
         Some(self.render_activity_line(
             SharedString::from(word),
             Some(turn),
@@ -17020,6 +17041,53 @@ mod tests {
     }
 
     #[test]
+    fn running_command_keeps_its_label_when_narration_follows() {
+        let mut command = tool_part("cmd", "cargo build");
+        if let MessagePart::Tool { resolved, .. } = &mut command {
+            *resolved = false;
+        }
+        let mut entry = assistant(
+            "a1",
+            MessageStatus::Streaming,
+            vec![command, text_part("note", "Checking the build output.")],
+        );
+        for compact in [false, true] {
+            let rows = rows_for_entry(&entry, false, compact, &mut parse);
+            let RowKind::ToolGroup { summary, live, .. } = &rows[0].kind else {
+                panic!("expected a tool group");
+            };
+            assert!(summary.is_running());
+            if !compact {
+                assert!(*live, "the pending command stays live behind narration");
+            }
+            assert_eq!(
+                summary.text(&zuse_i18n::Localizer::new(zuse_i18n::Locale::En)),
+                "Running command…"
+            );
+        }
+        // Interrupted history must not keep an unresolved call shimmering.
+        entry.status = Some(MessageStatus::Complete);
+        let rows = rows_for_entry(&entry, false, false, &mut parse);
+        let RowKind::ToolGroup { summary, live, .. } = &rows[0].kind else {
+            panic!("expected a tool group");
+        };
+        assert!(!*live);
+        assert!(!summary.is_running());
+
+        // A completed command returns to the quiet summary during narration.
+        entry.status = Some(MessageStatus::Streaming);
+        if let MessagePart::Tool { resolved, .. } = &mut entry.parts[0] {
+            *resolved = true;
+        }
+        let rows = rows_for_entry(&entry, false, false, &mut parse);
+        let RowKind::ToolGroup { summary, live, .. } = &rows[0].kind else {
+            panic!("expected a tool group");
+        };
+        assert!(!*live);
+        assert!(!summary.is_running());
+    }
+
+    #[test]
     fn image_generation_cards_stay_visible_and_own_their_results_in_both_modes() {
         for compact in [false, true] {
             let mut part = tool_part("gen", "unused");
@@ -20958,29 +21026,44 @@ mod tests {
     }
 
     #[test]
+    fn anime_working_words_rotate_and_restart_with_the_turn() {
+        for (secs, expected) in [
+            (-1, "Expanding domain…"),
+            (0, "Expanding domain…"),
+            (5, "Expanding domain…"),
+            (6, "Summoning shadow army…"),
+            (12, "Activating Gear 5…"),
+            (95, "Engaging Ultra Instinct…"),
+            (96, "Expanding domain…"),
+        ] {
+            assert_eq!(working_word(false, false, 0, None, secs), expected);
+        }
+    }
+
+    #[test]
     fn a_reconnect_notice_replaces_the_working_word_until_it_clears() {
         let notice = || Some("Reconnecting to the model… 2/5".to_owned());
         assert_eq!(
-            working_word(false, false, 0, notice(), "Codex"),
+            working_word(false, false, 0, notice(), 12),
             "Reconnecting to the model… 2/5"
         );
-        // Cleared (the agent streams again): back to the plain word.
+        // Cleared (the agent streams again): resume the current anime phrase.
         assert_eq!(
-            working_word(false, false, 0, None, "Codex"),
-            "Codex is working"
+            working_word(false, false, 0, None, 12),
+            "Activating Gear 5…"
         );
         assert_eq!(
-            working_word(false, false, 0, Some("  ".into()), "Codex"),
-            "Codex is working"
+            working_word(false, false, 0, Some("  ".into()), 12),
+            "Activating Gear 5…"
         );
         // Sending, queueing and subagent waits keep their own words.
-        assert_eq!(working_word(false, true, 0, notice(), "Codex"), "Sending…");
+        assert_eq!(working_word(false, true, 0, notice(), 12), "Sending…");
         assert_eq!(
-            working_word(true, true, 0, notice(), "Codex"),
+            working_word(true, true, 0, notice(), 12),
             "Queued — will send automatically"
         );
         assert_eq!(
-            working_word(false, false, 2, notice(), "Codex"),
+            working_word(false, false, 2, notice(), 12),
             "Waiting for 2 subagents"
         );
     }
