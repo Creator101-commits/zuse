@@ -16,6 +16,8 @@ pub struct Cursor {
 pub struct Head {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub slack_results: std::collections::BTreeMap<String, zuse_protocol::slack::TurnResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_usage: Option<zuse_protocol::usage::CheckpointUsage>,
     pub schema_version: u32,
     pub payload_format: String,
     pub workspace_id: String,

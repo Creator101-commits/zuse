@@ -359,6 +359,7 @@ fn allowed(method: &str) -> bool {
             | methods::CLOUD_AGENT_DISCONNECT
             | methods::CLOUD_BILLING_SUMMARY
             | methods::CLOUD_BILLING_USAGE
+            | methods::CLOUD_AGENT_USAGE
             | methods::CLOUD_BILLING_CAP
             | methods::CLOUD_PREPAID_BALANCE
             | methods::CLOUD_PREPAID_CHECKOUT

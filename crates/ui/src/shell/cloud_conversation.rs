@@ -3674,6 +3674,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             initialize(cx);
+            gpui_tokio::init_from_handle(cx, runtime.handle().clone());
             settings::init(UiSettings::default(), directory.path(), cx);
             crate::history::init(
                 Default::default(),
@@ -3772,6 +3773,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             initialize(cx);
+            gpui_tokio::init_from_handle(cx, runtime.handle().clone());
             settings::init(UiSettings::default(), directory.path(), cx);
             crate::history::init(
                 Default::default(),
@@ -3894,6 +3896,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             initialize(cx);
+            gpui_tokio::init_from_handle(cx, runtime.handle().clone());
             settings::init(UiSettings::default(), directory.path(), cx);
             crate::history::init(
                 Default::default(),
@@ -4592,6 +4595,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             initialize(cx);
+            gpui_tokio::init_from_handle(cx, runtime.handle().clone());
             settings::init(UiSettings::default(), directory.path(), cx);
             crate::history::init(
                 Default::default(),
@@ -4707,6 +4711,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             initialize(cx);
+            gpui_tokio::init_from_handle(cx, runtime.handle().clone());
             settings::init(UiSettings::default(), directory.path(), cx);
             crate::history::init(
                 Default::default(),

@@ -18,6 +18,8 @@ pub struct Record {
     pub provider_id: String,
     pub model: String,
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_session_id: Option<String>,
     pub project_path: Option<String>,
     pub workspace_path: Option<String>,
     pub started_at: DateTime<Utc>,
@@ -42,8 +44,26 @@ impl Record {
         self.cost_usd = self.cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.);
     }
 }
+#[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SessionLink {
+    pub chat_id: String,
+    pub source_id: String,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FundingWindow {
+    pub chat_id: String,
+    pub session_id: String,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub funding: FundingSource,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Data {
     pub records: Vec<Record>,
     pub sources: Vec<SourceStatus>,
+    pub session_links: Vec<SessionLink>,
+    pub funding_windows: Vec<FundingWindow>,
 }

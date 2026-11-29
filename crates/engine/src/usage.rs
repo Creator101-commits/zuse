@@ -140,13 +140,9 @@ impl Usage {
         Self::persistent(sources, profile.join("usage.sqlite"))
             .with_pricing(Pricing::cached(&profile.join("usage-pricing")))
     }
-    async fn data(&self, force: bool) -> Result<Arc<Data>, RpcError> {
+    async fn data(&self, force: bool, max_age: Duration) -> Result<Arc<Data>, RpcError> {
         let mut cache = self.inner.clone().lock_owned().await;
-        if !force
-            && cache
-                .refreshed
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
-        {
+        if !force && cache.refreshed.is_some_and(|at| at.elapsed() < max_age) {
             if let Some(data) = cache.data.clone() {
                 return Ok(data);
             }
@@ -180,6 +176,116 @@ impl Usage {
             RpcError::Failed("Local usage history could not be read. Retry to scan again.".into())
         })?
     }
+    pub async fn attributed(
+        &self,
+        workspace: &crate::workspace_host::WorkspaceHost,
+        device_id: &str,
+        force_refresh: bool,
+    ) -> Result<Vec<zuse_usage::aggregate::AttributedRecord>, RpcError> {
+        use std::collections::HashMap;
+        use zuse_protocol::usage::MeteredRecord;
+        use zuse_usage::aggregate::AttributedRecord;
+        use zuse_usage::import::source_for_harness;
+
+        let chats = workspace
+            .read_chats()
+            .map_err(|err| RpcError::Failed(err.to_string()))?;
+        let data = self.data(force_refresh, Duration::from_secs(5)).await?;
+        let local_chats: Vec<_> = chats
+            .iter()
+            .filter(|chat| chat.device_id == device_id)
+            .collect();
+        let by_chat: HashMap<_, _> = local_chats
+            .iter()
+            .map(|chat| (chat.id.as_str(), *chat))
+            .collect();
+        let mut by_session = HashMap::new();
+        let mut associate = |source, session, chat: &zuse_protocol::Chat| {
+            let existing = by_session
+                .entry((source, session))
+                .or_insert_with(|| Some(chat.id.clone()));
+            if existing.as_deref() != Some(chat.id.as_str()) {
+                *existing = None;
+            }
+        };
+        for chat in local_chats {
+            let Some(session) = chat
+                .harness_session_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let harness = workspace
+                .chat_harness_session_owner(&chat.id, session)
+                .or_else(|| chat.config.as_ref().map(|config| config.harness));
+            if let Some(source) = harness.and_then(source_for_harness) {
+                associate(source, session, chat);
+            }
+        }
+        for link in &data.session_links {
+            if let Some(chat) = by_chat.get(link.chat_id.as_str()) {
+                associate(link.source_id.as_str(), link.session_id.as_str(), chat);
+            }
+        }
+        let mut funding_by_session = HashMap::<_, Vec<_>>::new();
+        for window in &data.funding_windows {
+            funding_by_session
+                .entry((window.chat_id.as_str(), window.session_id.as_str()))
+                .or_default()
+                .push(window);
+        }
+        for windows in funding_by_session.values_mut() {
+            windows.sort_by_key(|window| window.start);
+        }
+        Ok(data
+            .records
+            .iter()
+            .filter_map(|record| {
+                if record.possible_duplicate {
+                    return None;
+                }
+                let session = record
+                    .harness_session_id
+                    .as_deref()
+                    .or(record.session_id.as_deref())?;
+                let chat = if record.source_id == "zuse" && record.confidence == "partial" {
+                    by_chat.get(session).copied()
+                } else {
+                    by_session
+                        .get(&(record.source_id.as_str(), session))
+                        .and_then(Option::as_deref)
+                        .and_then(|id| by_chat.get(id).copied())
+                }?;
+                let funding = (record.source_id == "codex")
+                    .then(|| {
+                        let windows = funding_by_session.get(&(chat.id.as_str(), session))?;
+                        let end =
+                            windows.partition_point(|window| window.start <= record.started_at);
+                        let window = windows.get(end.checked_sub(1)?)?;
+                        (record.ended_at <= window.end).then_some(window.funding)
+                    })
+                    .flatten();
+                Some(AttributedRecord {
+                    machine_id: device_id.into(),
+                    machine_label: device_id.into(),
+                    chat_id: chat.id.clone(),
+                    chat_label: chat.title.clone().unwrap_or_else(|| "Untitled chat".into()),
+                    usage: MeteredRecord {
+                        id: record.id.clone(),
+                        model: record.model.clone(),
+                        started_at: record.started_at,
+                        ended_at: record.ended_at,
+                        tokens: record.tokens.clone(),
+                        cost_usd: record.cost_usd,
+                        funding,
+                        partial: record.confidence == "partial" || record.source_id == "grok",
+                    },
+                })
+            })
+            .collect())
+    }
+
     pub async fn handle(
         &self,
         method: &str,
@@ -216,7 +322,9 @@ impl Usage {
             timezone: request.timezone.clone(),
         };
         selection.validate().map_err(RpcError::BadParams)?;
-        let data = self.data(request.force_refresh).await?;
+        let data = self
+            .data(request.force_refresh, Duration::from_secs(60))
+            .await?;
         if method == OVERVIEW {
             RpcReply::value(
                 &data

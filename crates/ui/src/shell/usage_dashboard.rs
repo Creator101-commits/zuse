@@ -52,6 +52,7 @@ impl Shell {
             target: project
                 .map(|s| s.device_id.clone())
                 .or_else(|| state.effective_device_id()),
+            zappers: state.zappers.iter().map(Into::into).collect(),
             project: project.map(|s| Project {
                 id: s.id.clone(),
                 label: s.display_name().to_owned(),

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use zuse_protocol::{
     AgentAccountsSnapshot, methods,
-    usage::{Overview, Request, SessionSort, SessionsPage},
+    usage::{Overview, Request, ScopedSummary, SessionSort, SessionsPage},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,11 +21,34 @@ pub struct Project {
     pub label: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZapperUsage {
+    pub id: String,
+    pub label: String,
+    pub home: String,
+    pub conversations: std::collections::BTreeSet<String>,
+}
+
+impl From<&zuse_protocol::zappers::Zapper> for ZapperUsage {
+    fn from(zapper: &zuse_protocol::zappers::Zapper) -> Self {
+        Self {
+            id: zapper.id.clone(),
+            label: zapper.config.name.clone(),
+            home: zapper.config.home_device_id.clone(),
+            conversations: std::iter::once(zapper.coordinator_chat_id.clone())
+                .chain(zapper.previous_coordinator_chats.iter().cloned())
+                .chain(zapper.workers.iter().map(|worker| worker.chat_id.clone()))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Properties {
     pub available: bool,
     pub owner: String,
     pub target: Option<String>,
     pub project: Option<Project>,
+    pub zappers: Vec<ZapperUsage>,
 }
 pub enum Event {
     Call {
@@ -47,6 +70,11 @@ enum Kind {
 enum Action {
     Refresh,
     Scope(bool),
+    Cloud(bool),
+    CloudBreakdown(usize),
+    CloudMachine(Option<String>),
+    CloudChat(String, String),
+    CloudZapper(String),
     Period(i64),
     Measure(bool),
     Contributors(usize),
@@ -65,6 +93,14 @@ pub struct UsageDashboard {
     embedded: bool,
     visible: bool,
     project_scope: bool,
+    cloud: bool,
+    cloud_report: Option<ScopedSummary>,
+    cloud_machine: Option<String>,
+    cloud_chat: Option<String>,
+    cloud_zapper: Option<String>,
+    cloud_breakdown: usize,
+    /// Machine and chat labels seen in cloud reports, for the drill-down breadcrumb.
+    cloud_names: BTreeMap<String, String>,
     period: i64,
     range: Option<(DateTime<Utc>, DateTime<Utc>, String)>,
     report: Option<Arc<Overview>>,
@@ -126,10 +162,18 @@ impl UsageDashboard {
                 owner: String::new(),
                 target: None,
                 project: None,
+                zappers: Vec::new(),
             },
             embedded: false,
             visible: false,
             project_scope: false,
+            cloud: false,
+            cloud_report: None,
+            cloud_machine: None,
+            cloud_chat: None,
+            cloud_zapper: None,
+            cloud_breakdown: 0,
+            cloud_names: BTreeMap::new(),
             period: 7,
             range: None,
             report: None,
@@ -199,6 +243,10 @@ impl UsageDashboard {
             if owner {
                 self.report_cache.clear();
                 self.report = None;
+                self.cloud_report = None;
+                self.cloud_machine = None;
+                self.cloud_chat = None;
+                self.cloud_zapper = None;
             }
             self.page = None;
             self.report_error = None;
@@ -226,6 +274,10 @@ impl UsageDashboard {
             self.limits_error = None;
             self.report_cache.clear();
             self.report = None;
+            self.cloud_report = None;
+            self.cloud_machine = None;
+            self.cloud_chat = None;
+            self.cloud_zapper = None;
         }
         self.cost = true;
         self.contributor = 0;
@@ -324,7 +376,11 @@ impl UsageDashboard {
             cx.notify();
             return;
         }
-        if let Some(target) = &self.properties.target {
+        if !matches!(
+            method,
+            methods::CLOUD_AGENT_USAGE | zuse_protocol::usage::ZAPPER_SUMMARY
+        ) && let Some(target) = &self.properties.target
+        {
             params["targetDeviceId"] = json!(target);
         }
         self.next += 1;
@@ -362,6 +418,33 @@ impl UsageDashboard {
             return;
         }
         self.report_error = None;
+        if self.cloud {
+            let request = self.query_request(cx);
+            self.cancel(Kind::Report, cx);
+            let (method, params) = if let Some(zapper) = self.cloud_zapper.as_ref().and_then(|id| {
+                self.properties
+                    .zappers
+                    .iter()
+                    .find(|zapper| &zapper.id == id)
+            }) {
+                (
+                    zuse_protocol::usage::ZAPPER_SUMMARY,
+                    json!({
+                        "since":request.since,"until":request.until,"zapperId":zapper.id,
+                        "targetDeviceId":zapper.home,"cloudOnly":true,
+                    }),
+                )
+            } else {
+                (
+                    methods::CLOUD_AGENT_USAGE,
+                    json!({
+                        "since":request.since,"until":request.until,"machineId":self.cloud_machine,"chatId":self.cloud_chat,
+                    }),
+                )
+            };
+            self.request(Kind::Report, method, params, cx);
+            return;
+        }
         if let Some(report) = self.report_cache.get(&self.report_key()).cloned() {
             self.report = Some(report);
         }
@@ -400,6 +483,25 @@ impl UsageDashboard {
             return;
         };
         match kind {
+            Kind::Report if self.cloud => {
+                self.cloud_report = None;
+                match result.and_then(|mut v| {
+                    if v.get("data").is_some() {
+                        v = v["data"].take();
+                    }
+                    serde_json::from_value(v).map_err(|_| "Cloud usage unavailable".into())
+                }) {
+                    Ok(report) => {
+                        let report: ScopedSummary = report;
+                        for group in report.by_machine.iter().chain(&report.by_chat) {
+                            self.cloud_names
+                                .insert(group.key.clone(), group.label.clone());
+                        }
+                        self.cloud_report = Some(report);
+                    }
+                    Err(error) => self.report_error = Some(error),
+                }
+            }
             Kind::Report => match result.and_then(|v| {
                 serde_json::from_value::<Overview>(v)
                     .map_err(|_| "Usage report could not be read. Refresh to try again.".into())
@@ -442,6 +544,37 @@ impl UsageDashboard {
                     self.refresh(true, cx);
                 }
             }
+            Action::Cloud(cloud) => {
+                if self.cloud != cloud {
+                    self.cancel_all(cx);
+                    self.cloud = cloud;
+                    self.cloud_report = None;
+                    self.range = None;
+                    self.refresh(false, cx);
+                }
+            }
+            Action::CloudBreakdown(value) => self.cloud_breakdown = value,
+            Action::CloudZapper(id) => {
+                self.cloud_zapper = Some(id);
+                self.cloud_breakdown = 0;
+                self.cloud_report = None;
+                self.refresh(false, cx);
+            }
+            Action::CloudMachine(id) => {
+                self.cloud_zapper = None;
+                self.cloud_machine = id;
+                self.cloud_chat = None;
+                self.cloud_breakdown = 0;
+                self.cloud_report = None;
+                self.refresh(false, cx);
+            }
+            Action::CloudChat(machine, id) => {
+                self.cloud_machine = Some(machine);
+                self.cloud_chat = Some(id);
+                self.cloud_breakdown = 2;
+                self.cloud_report = None;
+                self.refresh(false, cx);
+            }
             Action::Scope(project) => {
                 if self.project_scope == project || project && self.properties.project.is_none() {
                     return;
@@ -455,6 +588,7 @@ impl UsageDashboard {
                 self.refresh(false, cx);
             }
             Action::Period(period) => {
+                self.cloud_report = None;
                 self.period = period;
                 self.range = None;
                 self.page = None;
@@ -517,6 +651,20 @@ impl UsageDashboard {
                 self.cancel(Kind::Sessions, cx);
                 self.load_sessions(cx);
             }
+            Action::Day(index) if self.cloud => {
+                if let Some(group) = self
+                    .cloud_report
+                    .as_ref()
+                    .and_then(|r| r.by_day.get(r.by_day.len().saturating_sub(90) + index))
+                    && let Ok(day) = chrono::NaiveDate::parse_from_str(&group.key, "%Y-%m-%d")
+                    && let Some(start) = day.and_hms_opt(0, 0, 0)
+                {
+                    let start = start.and_utc();
+                    self.range = Some((start, start + Duration::days(1), group.label.clone()));
+                    self.cloud_report = None;
+                    self.refresh(false, cx);
+                }
+            }
             Action::Day(index) => {
                 window.focus(&self.root_focus, cx);
                 if let Some(group) = self
@@ -539,6 +687,7 @@ impl UsageDashboard {
                 }
             }
             Action::ClearDay => {
+                self.cloud_report = None;
                 window.focus(&self.root_focus, cx);
                 self.range = None;
                 self.page = None;

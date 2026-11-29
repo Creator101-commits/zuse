@@ -109,6 +109,7 @@ mod search_warm;
 mod session_info;
 mod settings_cloud;
 pub(crate) use settings_cloud::SETUP_PROJECT_FLAG;
+mod agent_usage;
 mod side_chats;
 #[cfg(test)]
 mod sidebar_background_tests;
@@ -2444,6 +2445,7 @@ pub struct Shell {
     archived_page: Option<Entity<ArchivedPage>>,
     archive_project: Option<String>,
     usage_settings_tokens: bool,
+    agent_usage: agent_usage::AgentUsage,
     usage_dashboard: Option<Entity<zuse_viewport::usage_dashboard::UsageDashboard>>,
     usage_tasks: std::collections::BTreeMap<u64, Task<()>>,
     usage_project: Option<String>,
@@ -3159,6 +3161,7 @@ impl Shell {
             archived_page: None,
             archive_project: None,
             usage_settings_tokens: false,
+            agent_usage: Default::default(),
             usage_dashboard: None,
             usage_tasks: Default::default(),
             usage_project: None,
