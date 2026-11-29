@@ -1,4 +1,31 @@
 {
+	"0.27.11": {
+		"summary": "Set up your cloud machine by asking an agent",
+		"scene": "machine-setup",
+		"tint": "sand",
+		"highlights": [
+			{
+				"icon": "monitor",
+				"title": "Configure with an agent",
+				"body": "Ask for tools and repositories in a setup chat, review the proposed script and repositories, then Apply & rebuild."
+			},
+			{
+				"icon": "folder",
+				"title": "A folder for each cloud chat",
+				"body": "Syncing a cloud chat puts its files in a folder of its own, never your checkout. Open it in your editor from the computer menu."
+			},
+			{
+				"icon": "pull-request",
+				"title": "Pull requests follow their chat",
+				"body": "The chat that opens or pushes a pull request owns it, and reviews, checks and comments reach it as they happen."
+			},
+			{
+				"icon": "cloud",
+				"title": "Steadier cloud chats",
+				"body": "Plugins work in every chat, stuck turns recover, unsent messages offer Retry and computer tools reconnect quietly."
+			}
+		]
+	},
 	"0.27.10": {
 		"summary": "Cloud chats can run commands on your own computers",
 		"scene": "computer-approval",

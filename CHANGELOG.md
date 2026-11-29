@@ -26,6 +26,43 @@
 - A steered Devin turn no longer leaves the running command's chip stuck before the steer.
 - Devin retries reopening a conversation another process still holds for about five seconds before starting a fresh session; if it stays locked, the new session starts without the earlier context.
 
+## 0.27.11 - 2026-11-29
+
+### Added
+
+- Configure your cloud machine image with an agent: Settings → Machine → Configure with an agent opens a setup chat where the agent tests a setup script and proposes changes to it and to your repositories. Review the change in the chat, then Apply & rebuild or Discard; computers keep the previous image until the new one is verified.
+- Link pull requests to chats. The chat that opens a pull request or pushes to its branch owns it, you can link or unlink one from the pull request view, and reviews, checks and comments reach the chat as soon as they happen.
+- A Skills page next to Plugins to browse skills from GitHub, preview their files and install them into a project.
+- After a usage limit, a chat offers Resume now and optional Auto-resume at the reset time, with a default in Settings → General.
+- Each Zapper keeps editable rules and notes files, and Drive shows a Zapper's files as a folder tree.
+- Private secrets can be handed to an approved program or script, not only to a single web request; the approval shows exactly what runs and how it gets the value.
+- More models with your own API key in the Zuse agent.
+
+### Changed
+
+- Syncing a cloud chat puts its files in a folder of its own instead of switching your checkout. The computer menu opens that folder in a detected app or copies its path, and an interrupted sync resumes where it stopped.
+- Plugins are shared by local and cloud chats, so a plugin connected on the Plugins page works in every chat. Plugins connected before this release show once in a Reconnect list, and an agent can ask you to reconnect a plugin whose access stopped working.
+- Sidebar lists show their first threads with Show more / Show less in place of the Settled section, a "…" menu on each thread (Share, Open in new tab, Rename, Move to archive, Delete), cloud threads can be renamed, and finished threads carry a status mark.
+- Sidebar rows and tabs show a quieter loader while a chat still has background work running after its turn, and read as done once it ends.
+- Composer notices open to their full text when clicked, and a failed turn shows as one quiet line with Copy instead of a red card. A chat stopped by an expired sign-in continues by itself once you sign back in.
+- Issues read as one conversation shared by the Zapper and its threads, and an answer to a thread goes straight to that thread.
+- The transcript's agent activity names the step running now again, read, edit and write rows show the file in a pill with its icon and line counts, and thoughts show a brain icon.
+- Zapper characters keep their pixel art, and their faces show whether the Zapper is idle, working, needs you, failed, done, paused or offline.
+- Keyboard shortcuts and other settings pages share one layout, and sidebar highlights line up with project headings.
+
+### Fixed
+
+- A cloud chat shows Stop and a sidebar spinner for as long as its turn is running, not only until its first reply segment ends.
+- Cloud turns cut off when their computer renewed its credential recover instead of staying on "Starting agent turn…", and messages that cannot reach the server wait for the connection, then show "Not sent — Retry".
+- A cloud chat's computer tools reconnect quietly after a dropped connection; the strip only appears when the problem lasts, and its Reconnect button works.
+- Sending files in a cloud chat no longer stalls on a slow computer connection, and later messages no longer wait behind it.
+- Subagents in cloud chats open in the right pane, and plugin card buttons such as Manage work in cloud chats.
+- The agent-updates card draws above the conversation instead of underneath it.
+- Image size notes from the agent no longer show as user messages in a subagent's conversation.
+- Copy from the Edit menu copies selected chat text.
+- Pasted cloud setup tokens with spaces or line breaks are accepted.
+- Shortened links in the composer and sent messages no longer add a space before the punctuation after them.
+
 ## 0.27.10 - 2026-11-27
 
 ### Added
