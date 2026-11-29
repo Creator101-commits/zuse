@@ -252,7 +252,12 @@ fn tint_ink(release: &Release, theme: &Theme) -> gpui::Hsla {
 
 /// Scene names usable in `whats-new.json`; each needs an arm in [`stage`].
 #[cfg(test)]
-pub(super) const SCENES: [&str; 3] = ["update-channel", "model-picker", "computer-approval"];
+pub(super) const SCENES: [&str; 4] = [
+    "update-channel",
+    "model-picker",
+    "computer-approval",
+    "machine-setup",
+];
 
 /// Sizes scaled for the dialog (`k = 1`), a narrow dialog, or the sidebar card.
 #[derive(Clone, Copy)]
@@ -632,7 +637,13 @@ const APPROVAL_MARGIN: f32 = 10.0;
 /// scale, shrunk further when needed so the whole card, actions included,
 /// stays on a short stage such as the sidebar card's.
 fn approval_scale(k: Scale, height: f32) -> Scale {
-    Scale(k.0.min(height / (APPROVAL_CARD_HEIGHT + APPROVAL_MARGIN * 2.0)))
+    fit_scale(k, height, APPROVAL_CARD_HEIGHT)
+}
+
+/// The stage's own scale, shrunk further when needed so a card
+/// `card_height` tall keeps its margins on a stage `height` tall.
+fn fit_scale(k: Scale, height: f32, card_height: f32) -> Scale {
+    Scale(k.0.min(height / (card_height + APPROVAL_MARGIN * 2.0)))
 }
 
 /// A cloud chat asking to run a command on your own computer: the approval
@@ -781,6 +792,183 @@ fn computer_approval_scene(theme: &Theme, k: Scale) -> AnyElement {
         .into_any_element()
 }
 
+/// Height of the machine image proposal card in scene units.
+const SETUP_CARD_HEIGHT: f32 = 196.0;
+
+/// A setup chat's proposal for the machine image, laid out like the real
+/// `MachineImageProposal` card (`ui_block::machine_image`): the setup script
+/// as a diff, the repository it adds, and Discard / Apply & rebuild, under
+/// the message that asked for it.
+fn machine_setup_scene(theme: &Theme, k: Scale) -> AnyElement {
+    let label = |text: &'static str| {
+        div()
+            .flex_none()
+            .text_size(k.px(10.0))
+            .line_height(k.px(14.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(theme.text_muted)
+            .child(text)
+    };
+    let script_line = |mark: &'static str, text: &'static str, added: bool| {
+        div()
+            .flex()
+            .gap(k.px(8.0))
+            .px(k.px(4.0))
+            .rounded(k.px(3.0))
+            .when(added, |d| d.bg(theme.diff_add.opacity(0.14)))
+            .text_color(if added { theme.text } else { theme.text_muted })
+            .child(
+                div()
+                    .flex_none()
+                    .w(k.px(8.0))
+                    .when(added, |d| d.text_color(theme.diff_add))
+                    .child(mark),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(text))
+    };
+    let script = div()
+        .mt(k.px(4.0))
+        .flex()
+        .flex_col()
+        .p(k.px(6.0))
+        .rounded(k.px(8.0))
+        .bg(theme.muted_fill().opacity(0.45))
+        .font_family(theme.font_mono.clone())
+        .text_size(k.px(10.5))
+        .line_height(k.px(15.0))
+        .child(script_line(
+            " ",
+            "apt-get install -y build-essential",
+            false,
+        ))
+        .child(script_line(
+            "+",
+            "curl -sSf https://sh.rustup.rs | sh -s -- -y",
+            true,
+        ))
+        .child(script_line(
+            "+",
+            "rustup component add clippy rustfmt",
+            true,
+        ));
+    let repositories = div()
+        .mt(k.px(8.0))
+        .h(k.px(18.0))
+        .flex()
+        .items_center()
+        .gap(k.px(10.0))
+        .child(label("Repositories"))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(k.px(6.0))
+                .text_size(k.px(12.0))
+                .child(div().text_color(theme.diff_add).child("+"))
+                .child(div().text_color(theme.text).child("acme/api")),
+        );
+    let apply = popover::dither_key(
+        div()
+            .flex_none()
+            .h(k.px(28.0))
+            .px(k.px(12.0))
+            .flex()
+            .items_center()
+            .rounded(k.px(8.0))
+            .text_size(k.px(11.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(gpui::white()),
+        theme,
+        popover::DitherKey::Primary,
+        8.0 * k.0,
+    )
+    // Above the dither fill.
+    .child(div().relative().child("Apply & rebuild"));
+    let actions = div()
+        .mt(k.px(10.0))
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(k.px(6.0))
+        .child(
+            div()
+                .flex_none()
+                .h(k.px(28.0))
+                .px(k.px(10.0))
+                .flex()
+                .items_center()
+                .text_size(k.px(11.0))
+                .text_color(theme.text_muted)
+                .child("Discard"),
+        )
+        .child(apply);
+    let header = div()
+        .h(k.px(20.0))
+        .flex()
+        .items_center()
+        .gap(k.px(8.0))
+        .child(
+            icon(icons::DITHER_MONITOR)
+                .flex_none()
+                .size(k.px(15.0))
+                .text_color(theme.text),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(k.px(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_strong)
+                .child("Proposed change"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(k.px(11.0))
+                .text_color(theme.text_muted)
+                .child("· Machine image"),
+        );
+    let card = scene_panel(theme, k, 436.0, 14.0)
+        .flex_none()
+        .h(k.px(SETUP_CARD_HEIGHT))
+        .px(k.px(14.0))
+        .py(k.px(12.0))
+        .overflow_hidden()
+        .child(header)
+        .child(div().mt(k.px(8.0)).child(label("Setup script")))
+        .child(script)
+        .child(repositories)
+        .child(actions);
+    // The message that asked for it; a short stage crops it off the top.
+    let request = div()
+        .flex_none()
+        .self_end()
+        .px(k.px(12.0))
+        .py(k.px(5.0))
+        .rounded(k.px(12.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface_dialog)
+        .shadow_sm()
+        .text_size(k.px(12.0))
+        .line_height(k.px(18.0))
+        .text_color(theme.text)
+        .child("Install Rust and add acme/api to my image");
+    div()
+        .w(k.px(436.0))
+        .h_full()
+        .pb(k.px(APPROVAL_MARGIN))
+        .flex()
+        .flex_col()
+        .justify_end()
+        .gap(k.px(8.0))
+        .child(request)
+        .child(card)
+        .into_any_element()
+}
+
 /// The release's stage, or `None` when its notes name no scene: the scene
 /// rising from the bottom edge of a grain field in the release's tint. `top_radius` and `bottom_radius` are the frame's rounding, which
 /// the field's cells stay inside.
@@ -797,6 +985,10 @@ fn stage(
         "model-picker" => (model_picker_scene(theme, k), None),
         "computer-approval" => (
             computer_approval_scene(theme, approval_scale(k, height)),
+            None,
+        ),
+        "machine-setup" => (
+            machine_setup_scene(theme, fit_scale(k, height, SETUP_CARD_HEIGHT)),
             None,
         ),
         _ => return None,
@@ -1528,6 +1720,20 @@ mod tests {
         assert!(compact < COMPACT_SCALE);
         assert!(
             (APPROVAL_CARD_HEIGHT + APPROVAL_MARGIN) * compact <= CARD_THUMB_HEIGHT,
+            "card overflows the sidebar thumbnail"
+        );
+    }
+
+    #[test]
+    fn machine_setup_scene_keeps_the_whole_card_on_short_stages() {
+        assert_eq!(
+            fit_scale(Scale(1.0), STAGE_HEIGHT, SETUP_CARD_HEIGHT).0,
+            1.0
+        );
+        let compact = fit_scale(Scale(COMPACT_SCALE), CARD_THUMB_HEIGHT, SETUP_CARD_HEIGHT).0;
+        assert!(compact < COMPACT_SCALE);
+        assert!(
+            (SETUP_CARD_HEIGHT + APPROVAL_MARGIN) * compact <= CARD_THUMB_HEIGHT,
             "card overflows the sidebar thumbnail"
         );
     }
