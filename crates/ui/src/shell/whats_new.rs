@@ -252,11 +252,12 @@ fn tint_ink(release: &Release, theme: &Theme) -> gpui::Hsla {
 
 /// Scene names usable in `whats-new.json`; each needs an arm in [`stage`].
 #[cfg(test)]
-pub(super) const SCENES: [&str; 4] = [
+pub(super) const SCENES: [&str; 5] = [
     "update-channel",
     "model-picker",
     "computer-approval",
     "machine-setup",
+    "image-build",
 ];
 
 /// Sizes scaled for the dialog (`k = 1`), a narrow dialog, or the sidebar card.
@@ -969,6 +970,226 @@ fn machine_setup_scene(theme: &Theme, k: Scale) -> AnyElement {
         .into_any_element()
 }
 
+/// Heights of the image build scene's build card and draft bar in scene
+/// units, and of the whole scene (card, gap and bar).
+const BUILD_CARD_HEIGHT: f32 = 178.0;
+const BUILD_BAR_HEIGHT: f32 = 40.0;
+const IMAGE_BUILD_HEIGHT: f32 = BUILD_CARD_HEIGHT + 8.0 + BUILD_BAR_HEIGHT;
+
+/// A setup chat after Rebuild, laid out like the real panel above its
+/// composer (`machine_setup_cards`): the live build card with its steps,
+/// and the floating bar with the next draft.
+fn image_build_scene(theme: &Theme, k: Scale) -> AnyElement {
+    // The build card's mini spinner, held still: a 2×3 grid fading along
+    // its snake.
+    let spinner = |cell: f32| {
+        let dot = |alpha: f32| {
+            div()
+                .size(k.px(cell))
+                .rounded(k.px(cell / 2.0))
+                .bg(theme.text.opacity(alpha))
+        };
+        let row = |a: f32, b: f32| {
+            div()
+                .flex()
+                .gap(k.px(cell / 2.0))
+                .child(dot(a))
+                .child(dot(b))
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(k.px(cell / 2.0))
+            .child(row(1.0, 0.75))
+            .child(row(0.3, 0.55))
+            .child(row(0.18, 0.18))
+    };
+    enum Mark {
+        Done,
+        Current,
+        Upcoming,
+    }
+    let step = |mark: Mark, label: &'static str, detail: &'static str, time: &'static str| {
+        let (glyph, tone): (AnyElement, gpui::Hsla) = match mark {
+            Mark::Done => (
+                icon(icons::CHECK)
+                    .size(k.px(11.0))
+                    .text_color(theme.success)
+                    .into_any_element(),
+                theme.text_muted,
+            ),
+            Mark::Current => (spinner(1.5).into_any_element(), theme.text),
+            Mark::Upcoming => (
+                div()
+                    .size(k.px(4.0))
+                    .rounded_full()
+                    .bg(theme.text_faint)
+                    .into_any_element(),
+                theme.text_faint,
+            ),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(k.px(8.0))
+            .h(k.px(15.0))
+            .text_size(k.px(11.5))
+            .child(
+                div()
+                    .w(k.px(12.0))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(glyph),
+            )
+            .child(div().flex_none().text_color(tone).child(label))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.text_faint)
+                    .child(detail),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(k.px(10.5))
+                    .text_color(theme.text_muted)
+                    .child(time),
+            )
+    };
+    let settings = || {
+        icon(icons::SETTINGS_MINIMALISTIC)
+            .flex_none()
+            .size(k.px(13.0))
+            .text_color(theme.text_muted)
+    };
+    let header = div()
+        .h(k.px(20.0))
+        .flex()
+        .items_center()
+        .gap(k.px(8.0))
+        .child(spinner(2.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(k.px(12.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text)
+                .child("Building your machine image"),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(k.px(11.5))
+                .text_color(theme.text_muted)
+                .child("1m 48s"),
+        )
+        .child(settings());
+    let steps = div()
+        .flex()
+        .flex_col()
+        .gap(k.px(1.0))
+        .pl(k.px(2.0))
+        .child(step(Mark::Done, "Queued", "", "3s"))
+        .child(step(Mark::Done, "Starting build machine", "", "21s"))
+        .child(step(Mark::Done, "Running setup script", "", "1m 12s"))
+        .child(step(Mark::Current, "Adding repositories", "acme/api", ""))
+        .child(step(Mark::Upcoming, "Cleaning up", "", ""))
+        .child(step(Mark::Upcoming, "Saving image", "", ""))
+        .child(step(Mark::Upcoming, "Checking image", "", ""))
+        .child(step(Mark::Upcoming, "Publishing image", "", ""));
+    let card = scene_panel(theme, k, 436.0, 12.0)
+        .flex_none()
+        .h(k.px(BUILD_CARD_HEIGHT))
+        .px(k.px(12.0))
+        .py(k.px(10.0))
+        .gap(k.px(8.0))
+        .overflow_hidden()
+        .child(header)
+        .child(steps);
+    let rebuild = popover::dither_key(
+        div()
+            .flex_none()
+            .h(k.px(26.0))
+            .px(k.px(12.0))
+            .flex()
+            .items_center()
+            .rounded(k.px(7.0))
+            .text_size(k.px(11.5))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(gpui::white()),
+        theme,
+        popover::DitherKey::Primary,
+        7.0 * k.0,
+    )
+    // Above the dither fill.
+    .child(div().relative().child("Rebuild"));
+    let bar = scene_panel(theme, k, 436.0, 12.0)
+        .flex_none()
+        .h(k.px(BUILD_BAR_HEIGHT))
+        .flex_row()
+        .items_center()
+        .gap(k.px(8.0))
+        .pl(k.px(14.0))
+        .pr(k.px(7.0))
+        .shadow_lg()
+        .child(
+            icon(icons::INFO_CIRCLE)
+                .flex_none()
+                .size(k.px(13.0))
+                .text_color(theme.text_muted),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(k.px(6.0))
+                .text_size(k.px(12.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child("Machine changes ready"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.text_muted)
+                        .child("Script changed"),
+                ),
+        )
+        .child(settings())
+        .child(
+            div()
+                .flex_none()
+                .px(k.px(8.0))
+                .text_size(k.px(11.5))
+                .text_color(theme.text_muted)
+                .child("Discard"),
+        )
+        .child(rebuild);
+    div()
+        .w(k.px(436.0))
+        .h_full()
+        .pb(k.px(APPROVAL_MARGIN))
+        .flex()
+        .flex_col()
+        .justify_end()
+        .gap(k.px(8.0))
+        .child(card)
+        .child(bar)
+        .into_any_element()
+}
+
 /// The release's stage, or `None` when its notes name no scene: the scene
 /// rising from the bottom edge of a grain field in the release's tint. `top_radius` and `bottom_radius` are the frame's rounding, which
 /// the field's cells stay inside.
@@ -989,6 +1210,10 @@ fn stage(
         ),
         "machine-setup" => (
             machine_setup_scene(theme, fit_scale(k, height, SETUP_CARD_HEIGHT)),
+            None,
+        ),
+        "image-build" => (
+            image_build_scene(theme, fit_scale(k, height, IMAGE_BUILD_HEIGHT)),
             None,
         ),
         _ => return None,
@@ -1735,6 +1960,20 @@ mod tests {
         assert!(
             (SETUP_CARD_HEIGHT + APPROVAL_MARGIN) * compact <= CARD_THUMB_HEIGHT,
             "card overflows the sidebar thumbnail"
+        );
+    }
+
+    #[test]
+    fn image_build_scene_keeps_the_card_and_bar_on_short_stages() {
+        assert_eq!(
+            fit_scale(Scale(1.0), STAGE_HEIGHT, IMAGE_BUILD_HEIGHT).0,
+            1.0
+        );
+        let compact = fit_scale(Scale(COMPACT_SCALE), CARD_THUMB_HEIGHT, IMAGE_BUILD_HEIGHT).0;
+        assert!(compact < COMPACT_SCALE);
+        assert!(
+            (IMAGE_BUILD_HEIGHT + APPROVAL_MARGIN) * compact <= CARD_THUMB_HEIGHT,
+            "build card and bar overflow the sidebar thumbnail"
         );
     }
 

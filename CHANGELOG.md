@@ -26,6 +26,29 @@
 - A steered Devin turn no longer leaves the running command's chip stuck before the steer.
 - Devin retries reopening a conversation another process still holds for about five seconds before starting a fresh session; if it stays locked, the new session starts without the earlier context.
 
+## 0.27.12 - 2026-11-29
+
+### Added
+
+- See what cloud agents cost. A cost pill in the top bar shows the spend on this machine by chat or model, and the Usage page has a Cloud view with cost by chat, machine, model and Zapper, plus machine time. Zapper threads show each worker's cost.
+- Remote access over Tailscale. The Tailscale row in Settings says what to do next (get, open, sign in, approve), HTTPS turns on with the tailnet, and "Open in a browser" shows the `ts.net` address. Settings lists other Zuse computers on your tailnet with Connect.
+- A computer on your tailnet can ask to connect without a code. Nothing is allowed automatically: each request shows a card with Allow / Deny, the asker's Tailscale account and a code to compare, and a row in Settings → Devices.
+
+### Changed
+
+- Setup chats keep one draft that the agent updates as it tests. A floating bar above the composer shows "Machine changes ready" with Discard and Rebuild, and each change in the chat is a compact "Draft updated" row you can expand.
+- After Rebuild, a live build card shows each step with its time. A failed build names the step, shows the log and offers Ask agent to fix; your previous image keeps serving new chats.
+- The build status updates live without restarting the app.
+- Setup chats carry a quiet gear mark in the sidebar, and drafts, the bar and the build card open Settings → Machine.
+- Pairing links carry every direct address, so one link or QR code works on Wi-Fi at home and over Tailscale away. "Copy Zuse link" in the Computer tab opens the invitation in Zuse. Apps from before this release can't read links with extra addresses.
+- The working line in chats rotates through anime loading phrases, and running commands shimmer more visibly.
+
+### Fixed
+
+- A queued message no longer fails with "Couldn't send" when your agent, model and reasoning are unchanged. If it has to wait, a quiet "Sends after this turn" note shows instead.
+- A running command stays "Running command…" while the agent narrates around it.
+- An image build whose setup script leaves an agent folder writable by others fails with a plain sentence saying which folder, instead of breaking chats on the new image.
+
 ## 0.27.11 - 2026-11-29
 
 ### Added
