@@ -1,0 +1,29 @@
+name: Linux runner
+
+# Picks the runner label for large Linux x86_64 jobs. Boat runs them while it
+# can start sandboxes. When it refuses (plan or daily start limit), its runner
+# fails the job in its start hook before any step runs, so a one-step probe
+# tells the two apart and the same jobs move to GitHub's ubuntu-24.04.
+#
+# Set the CI_LINUX_RUNNER repository variable to force a label and skip the
+# probe.
+on:
+  workflow_call:
+    outputs:
+      label:
+        description: Runner label for large Linux x86_64 jobs
+        value: ${{ vars.CI_LINUX_RUNNER || (jobs.boat.outputs.ready == 'true' && 'boat-large') || 'ubuntu-24.04' }}
+
+jobs:
+  boat:
+    if: vars.CI_LINUX_RUNNER == ''
+    runs-on: boat-large
+    # A refused sandbox fails this job; the output stays empty and callers
+    # fall back instead of failing.
+    continue-on-error: true
+    timeout-minutes: 5
+    outputs:
+      ready: ${{ steps.ready.outputs.ready }}
+    steps:
+      - id: ready
+        run: echo "ready=true" >> "$GITHUB_OUTPUT"

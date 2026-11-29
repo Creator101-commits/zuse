@@ -33,9 +33,14 @@ env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  # Boat while it can start sandboxes, GitHub's ubuntu-24.04 when it refuses.
+  runner:
+    uses: ./.github/workflows/linux-runner.yml
+
   verify:
+    needs: runner
     if: inputs.formats_only != true
-    runs-on: boat-large
+    runs-on: ${{ needs.runner.outputs.label }}
     timeout-minutes: 130
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -91,12 +96,12 @@ jobs:
       HUGEICONS_LICENSE_KEY: ${{ secrets.HUGEICONS_LICENSE_KEY }}
 
   build-linux-x64:
-    needs: verify
+    needs: [runner, verify]
     if: needs.verify.outputs.prebuilt_run_id == ''
     uses: ./.github/workflows/native-compile.yml
     with:
       ref: ${{ inputs.tag || github.ref_name }}
-      os: boat-large
+      os: ${{ needs.runner.outputs.label }}
       platform: linux
       arch: x86_64
       target: x86_64-unknown-linux-gnu
@@ -104,7 +109,7 @@ jobs:
       HUGEICONS_LICENSE_KEY: ${{ secrets.HUGEICONS_LICENSE_KEY }}
 
   package-linux-x64:
-    needs: [verify, web, build-linux-x64]
+    needs: [runner, verify, web, build-linux-x64]
     if: >-
       ${{ !cancelled() && needs.verify.result == 'success' &&
         (needs.verify.outputs.prebuilt_run_id != '' ||
@@ -112,7 +117,7 @@ jobs:
     uses: ./.github/workflows/native-package.yml
     with:
       ref: ${{ inputs.tag || github.ref_name }}
-      os: boat-large
+      os: ${{ needs.runner.outputs.label }}
       platform: linux
       arch: x86_64
       version: ${{ needs.verify.outputs.version }}
@@ -245,7 +250,7 @@ jobs:
   # Runs only once every archive and installer exists, so a release is never
   # visible with some formats missing.
   publish:
-    needs: [verify, package-linux-x64, package-linux-arm64, package-macos-arm64, package-macos-x64, package-windows-x64, distributions]
+    needs: [runner, verify, package-linux-x64, package-linux-arm64, package-macos-arm64, package-macos-x64, package-windows-x64, distributions]
     # Build jobs are intentionally skipped when reusing prebuilt inputs.
     if: >-
       ${{ !cancelled() && needs.verify.result == 'success' &&
@@ -255,7 +260,7 @@ jobs:
         needs.package-macos-x64.result == 'success' &&
         needs.package-windows-x64.result == 'success' &&
         needs.distributions.result == 'success' }}
-    runs-on: boat-large
+    runs-on: ${{ needs.runner.outputs.label }}
     steps:
       - uses: actions/checkout@v4
         with:

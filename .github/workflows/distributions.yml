@@ -32,7 +32,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Boat while it can start sandboxes, GitHub's ubuntu-24.04 when it refuses.
+  runner:
+    uses: ./.github/workflows/linux-runner.yml
+
   archives:
+    needs: runner
     permissions:
       contents: read
       actions: read
@@ -40,7 +45,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: boat-large
+          - os: ${{ needs.runner.outputs.label }}
             platform: linux
             arch: x86_64
           - os: ubuntu-24.04-arm
@@ -149,12 +154,12 @@ jobs:
   formats:
     permissions:
       contents: read
-    needs: archives
+    needs: [runner, archives]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: boat-large
+          - os: ${{ needs.runner.outputs.label }}
             platform: linux
             arch: x86_64
           - os: ubuntu-24.04-arm
@@ -244,8 +249,8 @@ jobs:
 
   publish:
     if: inputs.staged != true
-    needs: formats
-    runs-on: boat-large
+    needs: [runner, formats]
+    runs-on: ${{ needs.runner.outputs.label }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

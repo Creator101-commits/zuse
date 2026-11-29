@@ -19,8 +19,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Boat while it can start sandboxes, GitHub's ubuntu-24.04 when it refuses.
+  runner:
+    uses: ./.github/workflows/linux-runner.yml
+
   candidates:
-    runs-on: boat-large
+    needs: runner
+    runs-on: ${{ needs.runner.outputs.label }}
     steps:
       - uses: actions/checkout@v4
       - run: python3 infra/cloud/tests/harness-release.py

@@ -17,6 +17,10 @@ on:
         required: false
 
 jobs:
+  # Boat while it can start sandboxes, GitHub's ubuntu-24.04 when it refuses.
+  runner:
+    uses: ./.github/workflows/linux-runner.yml
+
   web:
     uses: ./.github/workflows/release-web.yml
     with:
@@ -26,11 +30,12 @@ jobs:
       HUGEICONS_LICENSE_KEY: ${{ secrets.HUGEICONS_LICENSE_KEY }}
 
   build:
+    needs: runner
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: boat-large
+          - os: ${{ needs.runner.outputs.label }}
             platform: linux
             arch: x86_64
             target: x86_64-unknown-linux-gnu
