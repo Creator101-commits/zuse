@@ -49,15 +49,15 @@ struct ChatsListView: View {
   /// them (`ChatList.homeRows`).
   private var chatRows: [ChatListRow] {
     let names = Dictionary(
-      workspace.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+      workspace.listedProjects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
     let excluded = Set(
-      (workspace.sessions + workspace.archivedSessions).map(\.id).filter {
+      (workspace.listedSessions + workspace.listedArchivedSessions).map(\.id).filter {
         workspace.zappers.keepsChat($0)
       })
     let activity = workspace.zappers.chats.compactMapValues { $0.lastMessageAt }
     return ChatList.homeRows(
       computerLabel: workspace.connectedComputer ?? "Computer", projectNames: names,
-      sessions: workspace.sessions, archivedSessions: workspace.archivedSessions,
+      sessions: workspace.listedSessions, archivedSessions: workspace.listedArchivedSessions,
       excludedChatIDs: excluded, lastActivity: activity,
       includesComputerChats: !workspace.isCloudActive, cloudChats: workspace.cloudChats)
   }
@@ -72,7 +72,7 @@ struct ChatsListView: View {
       }
     }()
     let sessionsByKey = Dictionary(
-      (workspace.sessions + workspace.archivedSessions).map { (Self.key($0), $0) },
+      (workspace.listedSessions + workspace.listedArchivedSessions).map { (Self.key($0), $0) },
       uniquingKeysWith: { first, _ in first })
     let cloudByKey = Dictionary(
       workspace.cloudChats.map { (Self.key($0), $0) }, uniquingKeysWith: { first, _ in first })
@@ -307,7 +307,7 @@ struct ChatsListView: View {
   /// A computer or Zuse Cloud is open, so a new chat is one message away.
   private var hasPlaceToWork: Bool {
     workspace.isCloudActive || workspace.connectionState == "Connected"
-      || (workspace.connectionState == "Preview · offline" && !workspace.projects.isEmpty)
+      || (workspace.connectionState == "Preview · offline" && !workspace.listedProjects.isEmpty)
   }
 
   @ViewBuilder private var emptyState: some View {

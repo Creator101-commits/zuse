@@ -176,11 +176,17 @@ public struct CloudClient: Sendable {
     }
     return workspace
   }
-  public func connect(workspaceID: String, wakeIfPaused: Bool = true) async throws -> RPCClient {
+  /// `progress` hears each runtime state while the cloud computer starts, so a caller can tell
+  /// a slow wake from a stalled one.
+  public func connect(
+    workspaceID: String, wakeIfPaused: Bool = true,
+    progress: (@Sendable (String) -> Void)? = nil
+  ) async throws -> RPCClient {
     let id = workspaceID.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
     let workspace = try await waitForRuntime(
       workspaceID: workspaceID,
-      prepared: prepareConnection(workspaceID: workspaceID, wakeIfPaused: wakeIfPaused))
+      prepared: prepareConnection(workspaceID: workspaceID, wakeIfPaused: wakeIfPaused),
+      progress: progress)
     let protocolName = try CloudGateway.protocolName(workspace)
     let ticket = try await request(
       "/v1/cloud/workspaces/\(id)/gateway/ticket", method: "POST",
@@ -210,7 +216,7 @@ public struct CloudClient: Sendable {
   /// or its runtime ingress already up. Archived, deleted and failed workspaces stop here.
   func waitForRuntime(
     workspaceID: String, prepared: JSONValue, interval: Duration = .seconds(2),
-    timeout: Duration = .seconds(600)
+    timeout: Duration = .seconds(600), progress: (@Sendable (String) -> Void)? = nil
   ) async throws -> JSONValue {
     let id = workspaceID.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
     let clock = ContinuousClock()
@@ -221,6 +227,7 @@ public struct CloudClient: Sendable {
       let row =
         workspace["workspace"]["workspaceId"].string == nil ? workspace : workspace["workspace"]
       let state = row["state"].string ?? ""
+      progress?(state)
       ZuseTrace.log(
         "cloud",
         "runtime state=\(state) desired=\(row["desiredState"].string ?? "-")"

@@ -504,7 +504,9 @@ struct WorkspaceView: View {
       .onChange(of: selection) {
         if selection != nil && newChat != nil { closeNewChat() }
         if selection != nil { chatsColumn = .detail }
-        if let selection, selection.id != workspace.selectedSession?.id {
+        if let selection, selection.id != workspace.selectedSession?.id,
+          !workspace.openComputerChat(selection)
+        {
           workspace.selectSession(selection)
         }
       }

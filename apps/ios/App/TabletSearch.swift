@@ -19,14 +19,14 @@ import ZuseCore
     }
     let store = workspace.zappers
     let names = Dictionary(
-      workspace.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+      workspace.listedProjects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
     self.needle = needle
     projectNames = names
     zappers = store.zappers.filter { matches($0.config.name) || matches($0.config.purpose) }
     sessions =
       workspace.isCloudActive
       ? []
-      : workspace.sessions.filter {
+      : workspace.listedSessions.filter {
         !store.keepsChat($0.id) && (matches($0.title) || matches(names[$0.projectId] ?? ""))
       }
     clouds = workspace.cloudChats.filter {
@@ -173,12 +173,12 @@ import ZuseCore
       }
       if shows(.chats) {
         let sessions =
-          workspace.isCloudActive ? [] : workspace.sessions.filter { !store.keepsChat($0.id) }
+          workspace.listedSessions.filter { !store.keepsChat($0.id) }
         let clouds = workspace.cloudChats.filter { !$0.isArchived }
         if !sessions.isEmpty || !clouds.isEmpty {
           group("Recent chats")
           let names = Dictionary(
-            workspace.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+            workspace.listedProjects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
           ForEach(sessions.prefix(Self.recentLimit)) { session in
             sessionRow(session, project: names[session.projectId])
           }
