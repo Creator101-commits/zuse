@@ -262,3 +262,219 @@ impl Data {
         }
     }
 }
+
+/// One attributed fact. A machine identifier is part of its identity because
+/// unrelated hosts can import the same provider or copy the same chat.
+pub struct AttributedRecord {
+    pub machine_id: String,
+    pub machine_label: String,
+    pub chat_id: String,
+    pub chat_label: String,
+    pub usage: MeteredRecord,
+}
+
+pub fn scoped_summary(
+    records: &[AttributedRecord],
+    request: &SummaryRequest,
+    partial: bool,
+    now: DateTime<Utc>,
+) -> ScopedSummary {
+    let mut seen = HashSet::new();
+    let rows: Vec<_> = records
+        .iter()
+        .filter(|row| {
+            request
+                .machine_id
+                .as_ref()
+                .is_none_or(|id| *id == row.machine_id)
+                && request.chat_id.as_ref().is_none_or(|id| *id == row.chat_id)
+                && request
+                    .since
+                    .is_none_or(|since| row.usage.ended_at >= since)
+                && request
+                    .until
+                    .is_none_or(|until| row.usage.started_at < until)
+                && seen.insert((&row.machine_id, &row.chat_id, &row.usage.id))
+        })
+        .collect();
+    let summarize = |rows: &[&AttributedRecord]| {
+        let mut summary = Summary::default();
+        let mut priced = 0;
+        for row in rows {
+            summary.tokens.add(&row.usage.tokens);
+            summary.record_count += 1;
+            if let Some(cost) = row
+                .usage
+                .cost_usd
+                .filter(|cost| cost.is_finite() && *cost >= 0.)
+            {
+                *summary.cost_usd.get_or_insert(0.) += cost;
+                priced += 1;
+            }
+        }
+        summary.cost_status = match priced {
+            0 => CostStatus::Unknown,
+            count if count == rows.len() => CostStatus::Known,
+            _ => CostStatus::Partial,
+        };
+        summary
+    };
+    let group = |key: fn(&AttributedRecord) -> Option<(String, String)>| {
+        let mut buckets = BTreeMap::<_, Vec<_>>::new();
+        for &row in &rows {
+            if let Some(key) = key(row) {
+                buckets.entry(key).or_default().push(row);
+            }
+        }
+        buckets
+            .into_iter()
+            .map(|((key, label), rows)| Group {
+                key,
+                label,
+                started_at: rows.iter().map(|r| r.usage.started_at).min(),
+                ended_at: rows.iter().map(|r| r.usage.ended_at).max(),
+                source_ids: Vec::new(),
+                summary: summarize(&rows),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut by_chat = group(|r| Some((r.chat_id.clone(), r.chat_label.clone())));
+    by_chat.sort_by(|a, b| {
+        b.summary
+            .cost_usd
+            .unwrap_or(-1.)
+            .total_cmp(&a.summary.cost_usd.unwrap_or(-1.))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    let mut by_day = group(|row| {
+        let day = row.usage.ended_at.date_naive().to_string();
+        Some((day.clone(), day))
+    });
+    if let Some(since) = request.since
+        && !by_day.is_empty()
+    {
+        // Match the chart's maximum window and keep quiet days on the time axis.
+        let end = request
+            .until
+            .and_then(|until| until.checked_sub_signed(chrono::Duration::milliseconds(1)))
+            .unwrap_or(now);
+        let last = end.date_naive();
+        let first = since.date_naive().max(
+            last.checked_sub_signed(chrono::Duration::days(89))
+                .unwrap_or(last),
+        );
+        let mut days: BTreeMap<_, _> = by_day
+            .into_iter()
+            .map(|day| (day.key.clone(), day))
+            .collect();
+        let mut date = first;
+        while date <= last {
+            let day = date.to_string();
+            let start = date
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight exists")
+                .and_utc();
+            days.entry(day.clone()).or_insert_with(|| Group {
+                key: day.clone(),
+                label: day,
+                started_at: Some(start),
+                ended_at: start.checked_add_signed(chrono::Duration::days(1)),
+                source_ids: Vec::new(),
+                summary: Summary::default(),
+            });
+            let Some(next) = date.succ_opt() else {
+                break;
+            };
+            date = next;
+        }
+        by_day = days.into_values().collect();
+    }
+    ScopedSummary {
+        generated_at: now,
+        summary: summarize(&rows),
+        partial: partial || rows.iter().any(|row| row.usage.partial),
+        by_day,
+        by_model: group(|r| Some((r.usage.model.clone(), r.usage.model.clone()))),
+        by_funding: group(|r| {
+            r.usage
+                .funding
+                .map(|source| (source.label().into(), source.label().into()))
+        }),
+        by_machine: group(|r| Some((r.machine_id.clone(), r.machine_label.clone()))),
+        by_chat,
+        chat_machines: rows
+            .iter()
+            .map(|r| (r.chat_id.clone(), r.machine_id.clone()))
+            .collect(),
+        compute: None,
+    }
+}
+
+/// Combine disjoint chat reports, as resolved by the Zapper's home.
+pub fn merge_scoped(
+    reports: Vec<ScopedSummary>,
+    partial: bool,
+    now: DateTime<Utc>,
+) -> ScopedSummary {
+    fn merge_groups(groups: impl Iterator<Item = Group>) -> Vec<Group> {
+        let mut merged = BTreeMap::<String, Group>::new();
+        for group in groups {
+            match merged.entry(group.key.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(group);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let target = entry.get_mut();
+                    target.summary.add(&group.summary);
+                    target.started_at = target.started_at.min(group.started_at);
+                    target.ended_at = target.ended_at.max(group.ended_at);
+                }
+            }
+        }
+        merged.into_values().collect()
+    }
+
+    let mut combined = scoped_summary(&[], &SummaryRequest::default(), partial, now);
+    for report in &reports {
+        combined.summary.add(&report.summary);
+        combined.partial |= report.partial;
+        combined.generated_at = combined.generated_at.min(report.generated_at);
+    }
+    combined.by_day = merge_groups(
+        reports
+            .iter()
+            .flat_map(|report| report.by_day.iter().cloned()),
+    );
+    combined.by_model = merge_groups(
+        reports
+            .iter()
+            .flat_map(|report| report.by_model.iter().cloned()),
+    );
+    combined.by_funding = merge_groups(
+        reports
+            .iter()
+            .flat_map(|report| report.by_funding.iter().cloned()),
+    );
+    combined.by_machine = merge_groups(
+        reports
+            .iter()
+            .flat_map(|report| report.by_machine.iter().cloned()),
+    );
+    // Chat IDs may repeat across machines. Preserve each disjoint row.
+    combined.chat_machines = reports
+        .iter()
+        .flat_map(|report| report.chat_machines.clone())
+        .collect();
+    combined.by_chat = reports
+        .into_iter()
+        .flat_map(|report| report.by_chat)
+        .collect();
+    combined.by_chat.sort_by(|a, b| {
+        b.summary
+            .cost_usd
+            .unwrap_or(-1.)
+            .total_cmp(&a.summary.cost_usd.unwrap_or(-1.))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    combined
+}

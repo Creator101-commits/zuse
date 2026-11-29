@@ -10,7 +10,10 @@ use std::{
 };
 use zuse_cloud_projection::{Cursor, FORMAT, Head, TranscriptKey, Upload, digest};
 use zuse_engine::{EngineCore, doc_host::ChatDocHandle};
-use zuse_protocol::cloud::CloudRuntimeBootstrap;
+use zuse_protocol::{
+    cloud::CloudRuntimeBootstrap,
+    usage::{CHECKPOINT_RECORD_LIMIT, CheckpointUsage, MeteredRecord},
+};
 
 pub struct Publisher {
     database: PathBuf,
@@ -24,7 +27,7 @@ impl Publisher {
             key: TranscriptKey::parse(encoded_key)?,
             observed: Mutex::new(HashMap::new()),
         };
-        publisher.connect()?.execute_batch("CREATE TABLE IF NOT EXISTS zuse_cloud_projection_outbox (session_id TEXT PRIMARY KEY,epoch TEXT NOT NULL,version INTEGER NOT NULL,fingerprint TEXT NOT NULL,uploads TEXT,next_index INTEGER NOT NULL DEFAULT 0)")?;
+        publisher.connect()?.execute_batch("CREATE TABLE IF NOT EXISTS zuse_cloud_projection_outbox (session_id TEXT PRIMARY KEY,epoch TEXT NOT NULL,version INTEGER NOT NULL,fingerprint TEXT NOT NULL,uploads TEXT,next_index INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS zuse_cloud_projection_usage (workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, record_id TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(workspace_id,session_id,record_id));")?;
         Ok(publisher)
     }
     fn connect(&self) -> Result<Connection> {
@@ -37,12 +40,32 @@ impl Publisher {
         db.pragma_update(None, "synchronous", "FULL")?;
         Ok(db)
     }
-    pub fn capture(
+    pub async fn capture(
         &self,
         core: &EngineCore,
         boot: &CloudRuntimeBootstrap,
         handles: &[Arc<ChatDocHandle>],
-    ) -> Result<()> {
+        force_usage: bool,
+    ) -> Result<bool> {
+        if handles.is_empty() {
+            return Ok(false);
+        }
+
+        let mut usage = core
+            .usage
+            .attributed(&core.workspace, core.doc_host.device_id(), force_usage)
+            .await
+            .map(|records| {
+                let mut by_chat = HashMap::<_, Vec<_>>::new();
+                for record in records {
+                    by_chat
+                        .entry(record.chat_id)
+                        .or_default()
+                        .push(record.usage);
+                }
+                by_chat
+            })
+            .ok();
         let mut chats = crate::lifecycle::family(core, boot)?
             .into_iter()
             .map(|id| {
@@ -53,6 +76,7 @@ impl Publisher {
             .collect::<Result<Vec<_>>>()?;
         chats.sort_by(|a, b| a.id.cmp(&b.id));
         let family = serde_json::to_vec(&chats)?;
+        let mut usage_pending = false;
         for handle in handles {
             let doc = handle.doc_arc();
             let session = doc
@@ -65,22 +89,39 @@ impl Publisher {
             let before = doc.doc().oplog_vv();
             let mut signature = before.encode();
             signature.extend_from_slice(&family);
-            if self.observed.lock().unwrap().get(id) == Some(&signature) {
-                continue;
-            }
-            let entries = doc.read_entries()?;
             let mut db = self.connect()?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let prior:Option<(String,i64,String,Option<String>)>=tx.query_row("SELECT epoch,version,fingerprint,uploads FROM zuse_cloud_projection_outbox WHERE session_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
             if prior.as_ref().is_some_and(|p| p.3.is_some()) {
+                usage_pending = true;
                 continue;
             }
+            let (agent_usage, sent) = if let Some(by_chat) = usage.as_mut() {
+                let records = by_chat.remove(id).unwrap_or_default();
+                let (snapshot, sent, more) = usage_batch(
+                    &tx,
+                    &boot.workspace_id,
+                    id,
+                    records,
+                    chat.last_message_at.is_some(),
+                )?;
+                usage_pending |= more;
+                (Some(snapshot), sent)
+            } else {
+                (None, Vec::new())
+            };
+            signature.extend_from_slice(&serde_json::to_vec(&agent_usage)?);
+            if self.observed.lock().unwrap().get(id) == Some(&signature) {
+                continue;
+            }
+            let entries = doc.read_entries()?;
             let epoch = prior
                 .as_ref()
                 .map(|p| p.0.clone())
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let mut head = Head {
                 slack_results: doc.slack_turn_results(),
+                agent_usage,
                 schema_version: 1,
                 payload_format: FORMAT.into(),
                 workspace_id: boot.workspace_id.clone(),
@@ -128,6 +169,14 @@ impl Publisher {
             );
             let uploads = zuse_cloud_projection::encode(head.clone(), &self.key)?;
             tx.execute("INSERT INTO zuse_cloud_projection_outbox(session_id,epoch,version,fingerprint,uploads,next_index) VALUES(?1,?2,?3,?4,?5,0) ON CONFLICT(session_id) DO UPDATE SET version=excluded.version,fingerprint=excluded.fingerprint,uploads=excluded.uploads,next_index=0",params![id,head.cursor.epoch,head.cursor.version,fingerprint,serde_json::to_string(&uploads)?])?;
+            // Metering records are durably queued in the same transaction as the
+            // transcript head. A lost request leaves the original batch in the outbox.
+            if !sent.is_empty() {
+                let mut save = tx.prepare_cached("INSERT INTO zuse_cloud_projection_usage(workspace_id,session_id,record_id,fingerprint) VALUES(?1,?2,?3,?4) ON CONFLICT(workspace_id,session_id,record_id) DO UPDATE SET fingerprint=excluded.fingerprint")?;
+                for (record, fingerprint) in sent {
+                    save.execute(params![boot.workspace_id, id, record, fingerprint])?;
+                }
+            }
             tx.commit()?;
             // Tool uploads require a previously published transcript reference.
             // Journal their authorizing head first, then its chunks, so publish
@@ -135,7 +184,7 @@ impl Publisher {
             capture_tools()?;
             self.observed.lock().unwrap().insert(id.into(), signature);
         }
-        Ok(())
+        Ok(usage_pending)
     }
     pub async fn publish(&self, authority: &Authority, boot: &CloudRuntimeBootstrap) -> Result<()> {
         loop {
@@ -178,8 +227,15 @@ impl Publisher {
         handles: &[Arc<ChatDocHandle>],
     ) -> Result<()> {
         self.publish(authority, boot).await?;
-        self.capture(core, boot, handles)?;
-        self.publish(authority, boot).await?;
+        let mut force_usage = true;
+        loop {
+            let more = self.capture(core, boot, handles, force_usage).await?;
+            self.publish(authority, boot).await?;
+            if !more {
+                break;
+            }
+            force_usage = false;
+        }
         while boot.extra.get("rustToolOutputVersion") == Some(&serde_json::json!(1))
             && crate::tool_output::guest::pending(&self.database)?
         {
@@ -253,24 +309,68 @@ impl Publisher {
                     .filter(|id| rescan || pending.contains(*id))
                     .map(|id| core.doc_host.open_local(id).map_err(Into::into))
                     .collect::<Result<Vec<_>>>()?;
-                self.capture(&core, &boot, &handles)?;
-                self.publish(&authority, &boot).await
+                let usage_pending = self.capture(&core, &boot, &handles, false).await?;
+                self.publish(&authority, &boot).await?;
+                Ok::<_, anyhow::Error>(usage_pending)
             };
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 result = result => {
                     next_checkpoint = tokio::time::Instant::now() + Duration::from_secs(2);
-                    retry_at = if result.is_err() {
-                        needs_rescan = true;
-                        tracing::warn!("Encrypted transcript publication deferred; durable outbox retained");
-                        Some(tokio::time::Instant::now() + Duration::from_secs(2))
-                    } else {
-                        needs_rescan = false;
-                        pending.clear();
-                        (boot.extra.get("rustToolOutputVersion")==Some(&serde_json::json!(1)) && crate::tool_output::guest::pending(&self.database).unwrap_or(true)).then(||tokio::time::Instant::now()+Duration::from_secs(2))
+                    retry_at = match result {
+                        Err(_) => {
+                            needs_rescan = true;
+                            tracing::warn!("Encrypted transcript publication deferred; durable outbox retained");
+                            Some(tokio::time::Instant::now() + Duration::from_secs(2))
+                        }
+                        Ok(usage_pending) => {
+                            needs_rescan = usage_pending;
+                            pending.clear();
+                            (usage_pending || (boot.extra.get("rustToolOutputVersion")==Some(&serde_json::json!(1)) && crate::tool_output::guest::pending(&self.database).unwrap_or(true))).then(||tokio::time::Instant::now()+Duration::from_secs(2))
+                        }
                     };
                 }
             }
         }
     }
+}
+
+fn usage_batch(
+    tx: &rusqlite::Transaction<'_>,
+    workspace: &str,
+    session: &str,
+    mut records: Vec<MeteredRecord>,
+    has_messages: bool,
+) -> Result<(CheckpointUsage, Vec<(String, String)>, bool)> {
+    let mut query = tx.prepare_cached("SELECT record_id,fingerprint FROM zuse_cloud_projection_usage WHERE workspace_id=?1 AND session_id=?2")?;
+    let published = query
+        .query_map([workspace, session], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<HashMap<_, _>, _>>()?;
+    let missing = records.is_empty() && has_messages && published.is_empty();
+    records.sort_by(|a, b| a.ended_at.cmp(&b.ended_at).then_with(|| a.id.cmp(&b.id)));
+    let mut upload = Vec::new();
+    let mut sent = Vec::new();
+    let mut more = false;
+    for record in records {
+        let fingerprint = digest(&serde_json::to_vec(&record)?);
+        if published.get(&record.id) == Some(&fingerprint) {
+            continue;
+        }
+        if upload.len() == CHECKPOINT_RECORD_LIMIT {
+            more = true;
+            break;
+        }
+        sent.push((record.id.clone(), fingerprint));
+        upload.push(record);
+    }
+    Ok((
+        CheckpointUsage {
+            records: upload,
+            partial: more || missing,
+        },
+        sent,
+        more,
+    ))
 }

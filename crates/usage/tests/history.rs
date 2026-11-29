@@ -364,3 +364,102 @@ fn persisted_history_survives_export_removal_and_profile_changes_do_not_share_it
         .unwrap();
     assert!(separate.records.is_empty());
 }
+
+#[test]
+fn scoped_usage_keeps_provider_identity_and_prices_each_attributed_record_once() {
+    use zuse_usage::{
+        FundingSource, MeteredRecord, SummaryRequest,
+        aggregate::{AttributedRecord, merge_scoped, scoped_summary},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let journal = temp.path().join("journals/chat-one.jsonl");
+    lines(
+        &journal,
+        &[
+            json!({"event":{"type":"sessionStarted","sessionId":"first-provider-session","harness":"codex"}}),
+            json!({"at":"2026-11-10T00:00:00Z","event":{"type":"requestUsage","details":{"fundingSource":"subscription"}}}),
+            json!({"at":"2026-11-10T00:01:00Z","event":{"type":"done"}}),
+            json!({"event":{"type":"sessionStarted","sessionId":"second-provider-session","harness":"claude-code"}}),
+        ],
+    );
+    let codex = temp.path().join("2026/11/rollout-other-filename.jsonl");
+    lines(
+        &codex,
+        &[
+            json!({"type":"session_meta","payload":{"id":"first-provider-session"}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-5.4"}}),
+            json!({"type":"event_msg","timestamp":"2026-11-10T00:00:20Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":30,"output_tokens":20,"reasoning_output_tokens":0}}}}),
+        ],
+    );
+    let mut data = Importer::default().scan(&[
+        Source::new("zuse", "Zuse", Format::Native, vec![journal]),
+        Source::new("codex", "Codex", Format::Codex, vec![codex]),
+    ]);
+    assert_eq!(data.session_links.len(), 2);
+    assert_eq!(data.funding_windows[0].funding, FundingSource::Subscription);
+    assert_eq!(
+        data.records[0].harness_session_id.as_deref(),
+        Some("first-provider-session")
+    );
+    assert_eq!(data.records[0].tokens.cache_read_tokens, 30);
+    zuse_usage::pricing::Catalogue::bundled().apply(&mut data);
+    let record = data.records.pop().unwrap();
+    let metering = MeteredRecord {
+        id: record.id,
+        model: record.model,
+        started_at: record.started_at,
+        ended_at: record.ended_at,
+        tokens: record.tokens,
+        cost_usd: record.cost_usd,
+        funding: Some(FundingSource::Subscription),
+        partial: false,
+    };
+    assert!(metering.cost_usd.unwrap() > 0.);
+    let row = |machine: &str, chat: &str, usage: MeteredRecord| AttributedRecord {
+        machine_id: machine.into(),
+        machine_label: machine.into(),
+        chat_id: chat.into(),
+        chat_label: chat.into(),
+        usage,
+    };
+    let mut unpriced = metering.clone();
+    unpriced.cost_usd = None;
+    unpriced.funding = None;
+    let records = vec![
+        row("cloud-a", "chat-one", metering.clone()),
+        row("cloud-a", "chat-one", metering.clone()),
+        row("cloud-b", "chat-two", unpriced),
+    ];
+    let now = time("2026-11-11T00:00:00Z");
+    let all = scoped_summary(&records, &SummaryRequest::default(), false, now);
+    assert_eq!(all.summary.tokens.total(), 240);
+    assert_eq!(all.summary.cost_status, CostStatus::Partial);
+    assert_eq!(all.by_chat[0].key, "chat-one");
+    assert_eq!(all.by_funding.len(), 1);
+    assert_eq!(all.by_machine.len(), 2);
+    let chat = scoped_summary(
+        &records,
+        &SummaryRequest {
+            machine_id: Some("cloud-a".into()),
+            chat_id: Some("chat-one".into()),
+            ..Default::default()
+        },
+        false,
+        now,
+    );
+    let outside = scoped_summary(
+        &records,
+        &SummaryRequest {
+            until: Some(metering.started_at),
+            ..Default::default()
+        },
+        false,
+        now,
+    );
+    assert_eq!(outside.summary.record_count, 0);
+    let zapper = merge_scoped(vec![chat, outside], true, now);
+    assert_eq!(zapper.summary.cost_usd, metering.cost_usd);
+    assert_eq!(zapper.by_chat.len(), 1);
+    assert!(zapper.partial);
+}

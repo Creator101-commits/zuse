@@ -1,3 +1,4 @@
+import { UsageButton } from "@/features/settings/usage/ScopedUsage";
 import { targetForChat, workspace, type Target } from "@/features/workspace/store";
 import { panelFor, pageKey, showPage, closePage } from "./panel";
 import { workerStatus } from "./threads-model";
@@ -74,6 +75,11 @@ export function ZapperPage() {
                       : "Thread"}
                   </span>
                 </button>
+                <UsageButton
+                  scope={{ zapperId: z().id, targetDeviceId: z().config.homeDeviceId }}
+                  breakdown="zapper"
+                  activity={z().activityRevision}
+                />
                 <Button
                   size="sm"
                   onClick={() => { if (view.rightPanel) { setView(draft => { draft.rightPanel = null; }); setInspectorOpen(true); } else setInspectorOpen(!inspectorOpen()); }}

@@ -520,6 +520,7 @@ pub fn router(state: AppState, origins: Vec<HeaderValue>) -> Router {
         )
         .route("/v1/cloud/billing/summary", get(billing_summary))
         .route("/v1/cloud/billing/usage", get(billing_usage))
+        .route("/v1/cloud/agent-usage", get(agent_usage))
         .route(
             "/v1/cloud/billing/cap",
             post(billing_cap).layer(DefaultBodyLimit::max(4096)),
@@ -1780,6 +1781,14 @@ async fn preparation_logs(
 ) -> Result<Json<Value>, ApiError> {
     let access = state.access(&headers, AccessKind::Content).await?;
     Ok(Json(runtime(&state)?.preparation_logs(&access, &id).await?))
+}
+async fn agent_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<zuse_protocol::usage::SummaryRequest>,
+) -> Result<Json<zuse_protocol::usage::ScopedSummary>, ApiError> {
+    let access = state.access(&headers, AccessKind::Content).await?;
+    Ok(Json(runtime(&state)?.agent_usage(&access, &query).await?))
 }
 async fn task_history(
     State(state): State<AppState>,

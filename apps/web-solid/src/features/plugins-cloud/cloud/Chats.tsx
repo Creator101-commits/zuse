@@ -1,3 +1,5 @@
+import { openCloud } from "../index";
+import { UsageButton } from "@/features/settings/usage/ScopedUsage";
 import { ModelSelect } from "@/ui/ModelSelect";
 import { Menu } from "@/ui/primitives";
 import { openCloudWorkspace } from "@/features/connection/cloud";
@@ -246,6 +248,7 @@ function Workspaces() {
                 action={
                   <>
                     <Badge tone={badge().tone}>{badge().label}</Badge>
+                    <UsageButton lazy scope={{ cloud: true, machineId: row.workspaceId }} breakdown="machine" billing={() => openCloud("usage")} />
                     <Show when={!archiveVisible(row) && !["failed", "blocked", "deleting"].includes(row.state)}>
                       <Action onClick={() => { const account = owner(); if (account) openCloudWorkspace({ workspaceId: row.workspaceId, accountId: account.accountId, organizationId: account.organizationId }); }}>Open workspace</Action>
                     </Show>

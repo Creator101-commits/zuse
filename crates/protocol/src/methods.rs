@@ -402,6 +402,9 @@ pub fn retryable_read(method: &str, params: &serde_json::Value) -> bool {
         | CLOUD_BILLING_ENTITLEMENTS
         | CLOUD_BILLING_SUMMARY
         | CLOUD_BILLING_USAGE
+        | CLOUD_AGENT_USAGE
+        | USAGE_SUMMARY
+        | ZAPPER_USAGE_SUMMARY
         | CLOUD_WORKSPACES
         | CLOUD_HISTORY
         | CLOUD_WORKSPACE
@@ -578,6 +581,9 @@ pub const GIT_WORKSPACE_ACTION: &str = "GitWorkspaceAction";
 
 /// Account-scoped cloud administration; handled by the host authority.
 pub const CLOUD_BILLING_SUMMARY: &str = "CloudBillingSummary";
+pub const USAGE_SUMMARY: &str = "UsageSummary";
+pub const ZAPPER_USAGE_SUMMARY: &str = "ZapperUsageSummary";
+pub const CLOUD_AGENT_USAGE: &str = "CloudAgentUsage";
 pub const CLOUD_BILLING_USAGE: &str = "CloudBillingUsage";
 pub const CLOUD_PREPAID_BALANCE: &str = "CloudPrepaidBalance";
 pub const CLOUD_PREPAID_CHECKOUT: &str = "CloudPrepaidCheckout";

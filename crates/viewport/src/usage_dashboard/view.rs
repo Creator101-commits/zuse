@@ -43,6 +43,32 @@ fn card() -> Div {
         .bg(style::card_bg())
         .min_w_0()
 }
+/// A 6px dithered meter (2px cells) filled to `fraction` in `on`, over a dotted track.
+fn dither_meter(fraction: f32, on: Hsla) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .w_full()
+        .h(px(6.))
+        .child(crate::dither::meter(
+            fraction.clamp(0., 1.),
+            on,
+            rgb(MUTED).opacity(0.3).into(),
+        ))
+}
+/// The ranked share colour, or muted ink past the palette.
+fn share_color(index: usize) -> Hsla {
+    crate::dither::SHARE_COLORS
+        .get(index)
+        .map_or_else(|| rgb(MUTED).into(), |color| rgb(*color).into())
+}
+fn cloud_money(value: Option<f64>) -> String {
+    match value {
+        Some(value) if value > 0. && value < 0.01 => "<$0.01".into(),
+        Some(value) => money(Some(value)),
+        None => "—".into(),
+    }
+}
 fn delta(value: Option<f64>, previous: Option<f64>) -> Option<String> {
     let (v, p) = (value?, previous?);
     if p == 0. {
@@ -143,6 +169,362 @@ impl UsageDashboard {
         self.button(id, text.to_owned(), selected, action, cx)
             .child(text.to_owned())
     }
+    fn cloud_usage_body(&mut self, wide: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let mut body = column().w_full().gap(px(16.)).p(px(24.));
+        let Some(report) = self.cloud_report.clone() else {
+            let message = self.report_error.clone();
+            return body.child(match message {
+                Some(error) => label(error, 12.).text_color(rgb(MUTED)).into_any_element(),
+                None => self.skeleton(wide),
+            });
+        };
+        // Breadcrumb for drill-downs into a machine, chat or Zapper.
+        let crumbs: Vec<String> = [
+            self.cloud_zapper.as_ref().and_then(|id| {
+                self.properties
+                    .zappers
+                    .iter()
+                    .find(|zapper| &zapper.id == id)
+                    .map(|zapper| zapper.label.clone())
+            }),
+            self.cloud_machine.as_ref().map(|id| {
+                self.cloud_names
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| id.clone())
+            }),
+            self.cloud_chat.as_ref().map(|id| {
+                self.cloud_names
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| "Chat".into())
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !crumbs.is_empty() {
+            let mut trail = row().gap(px(2.)).child(
+                self.text_button(
+                    "usage-cloud-back",
+                    "All cloud machines",
+                    false,
+                    Action::CloudMachine(None),
+                    cx,
+                )
+                .text_size(px(12.)),
+            );
+            let count = crumbs.len();
+            for (index, crumb) in crumbs.into_iter().enumerate() {
+                trail = trail
+                    .child(label("/", 12.).text_color(rgb(MUTED)).px(px(2.)))
+                    .child(
+                        label(crumb, 12.)
+                            .px(px(6.))
+                            .max_w(px(320.))
+                            .truncate()
+                            .text_color(rgb(if index + 1 == count { TEXT } else { MUTED })),
+                    );
+            }
+            body = body.child(trail);
+        }
+
+        let summary = report.summary.clone();
+        let chart = Overview {
+            bucket: "day".into(),
+            generated_at: report.generated_at,
+            summary: summary.clone(),
+            session_count: report.by_chat.len(),
+            previous_summary: None,
+            previous_session_count: None,
+            groups: report.by_day.clone(),
+            by_source: report.by_model.clone(),
+            by_model: report.by_model.clone(),
+            by_project: Vec::new(),
+            previous_by_source: Vec::new(),
+            previous_by_model: Vec::new(),
+            previous_by_project: Vec::new(),
+            sources: Vec::new(),
+        };
+        body = body.child(self.usage_chart(&chart, wide, window, cx));
+
+        // Headline figures.
+        let funding = report
+            .by_funding
+            .iter()
+            .map(|group| format!("{} {}", group.label, money(group.summary.cost_usd)))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let figures = [
+            (
+                "Model cost",
+                cloud_money(summary.cost_usd),
+                if report.partial || summary.cost_status == CostStatus::Partial {
+                    "Partial estimate".to_owned()
+                } else if funding.is_empty() {
+                    "At published model rates".to_owned()
+                } else {
+                    funding
+                },
+            ),
+            (
+                "Tokens",
+                tokens(summary.tokens.total()),
+                format!(
+                    "{} in · {} out",
+                    tokens(summary.tokens.input_tokens),
+                    tokens(summary.tokens.output_tokens)
+                ),
+            ),
+            (
+                "Chats",
+                report.by_chat.len().to_string(),
+                format!(
+                    "{} {}",
+                    report.by_machine.len(),
+                    if report.by_machine.len() == 1 {
+                        "machine"
+                    } else {
+                        "machines"
+                    }
+                ),
+            ),
+            (
+                "Machine time",
+                report
+                    .compute
+                    .as_ref()
+                    .map(|compute| format!("{} min", compute.minutes))
+                    .unwrap_or_else(|| "—".into()),
+                report
+                    .compute
+                    .as_ref()
+                    .map(|compute| {
+                        let day = |value| {
+                            chrono::DateTime::from_timestamp_millis(value)
+                                .map(|time| time.format("%b %-d").to_string())
+                                .unwrap_or_default()
+                        };
+                        format!(
+                            "{} – {}",
+                            day(compute.period_start),
+                            day(compute.period_end)
+                        )
+                    })
+                    .unwrap_or_else(|| "This billing period".into()),
+            ),
+        ];
+        let mut cards = div().grid().grid_cols(if wide { 4 } else { 2 }).gap(px(4.));
+        for (name, value, hint) in figures {
+            cards = cards.child(
+                card()
+                    .min_h(px(88.))
+                    .p(px(16.))
+                    .child(
+                        label(name, 11.)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(MUTED)),
+                    )
+                    .child(
+                        label(value, 20.)
+                            .line_height(px(28.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_features(table::tabular())
+                            .mt(px(6.))
+                            .truncate(),
+                    )
+                    .child(
+                        label(hint, 10.)
+                            .text_color(rgb(MUTED))
+                            .mt(px(6.))
+                            .truncate(),
+                    ),
+            );
+        }
+        body = body.child(frame().child(cards));
+
+        // Breakdown: a quiet word switch over a table with dithered share meters.
+        let names = ["Chats", "Machines", "Models", "Zappers"];
+        let mut switch = row().gap(px(2.));
+        for (index, name) in names.into_iter().enumerate() {
+            if index == 3 && (self.cloud_zapper.is_some() || self.properties.zappers.is_empty()) {
+                continue;
+            }
+            let selected = index == self.cloud_breakdown;
+            if index > 0 {
+                switch = switch.child(div().w(px(1.)).h(px(9.)).bg(rgb(BORDER)));
+            }
+            switch = switch.child(
+                self.text_button(
+                    format!("usage-cloud-tab-{index}"),
+                    name,
+                    false,
+                    Action::CloudBreakdown(index),
+                    cx,
+                )
+                .text_size(px(11.))
+                .text_color(rgb(if selected { TEXT } else { MUTED })),
+            );
+        }
+        let mut groups = match self.cloud_breakdown {
+            1 => report.by_machine.clone(),
+            2 => report.by_model.clone(),
+            3 => self
+                .properties
+                .zappers
+                .iter()
+                .filter_map(|zapper| {
+                    let mut summary = zuse_protocol::usage::Summary::default();
+                    for group in &report.by_chat {
+                        if zapper.conversations.contains(&group.key) {
+                            summary.add(&group.summary);
+                        }
+                    }
+                    (summary.record_count > 0).then(|| Group {
+                        key: zapper.id.clone(),
+                        label: zapper.label.clone(),
+                        summary,
+                        started_at: None,
+                        ended_at: None,
+                        source_ids: Vec::new(),
+                    })
+                })
+                .collect(),
+            _ => report.by_chat.clone(),
+        };
+        groups.sort_by(|a, b| {
+            b.summary
+                .cost_usd
+                .unwrap_or(0.)
+                .total_cmp(&a.summary.cost_usd.unwrap_or(0.))
+                .then(b.summary.tokens.total().cmp(&a.summary.tokens.total()))
+        });
+        let total_cost = groups
+            .iter()
+            .map(|group| group.summary.cost_usd.unwrap_or(0.))
+            .sum::<f64>();
+        let total_tokens = groups
+            .iter()
+            .map(|group| group.summary.tokens.total() as f64)
+            .sum::<f64>()
+            .max(1.);
+        let cell = |text: String, width: f32| {
+            label(text, 12.)
+                .w(px(width))
+                .flex_none()
+                .text_align(TextAlign::Right)
+                .font_features(table::tabular())
+        };
+        let mut table = column().w_full().child(
+            row()
+                .h(px(32.))
+                .px(px(14.))
+                .gap(px(12.))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .text_color(rgb(MUTED))
+                .child(
+                    label(
+                        ["Chat", "Machine", "Model", "Zapper"][self.cloud_breakdown.min(3)],
+                        12.,
+                    )
+                    .flex_1()
+                    .font_weight(FontWeight::MEDIUM),
+                )
+                .child(cell("Share".into(), 148.).font_weight(FontWeight::MEDIUM))
+                .child(cell("Tokens".into(), 72.).font_weight(FontWeight::MEDIUM))
+                .child(cell("Spend".into(), 72.).font_weight(FontWeight::MEDIUM)),
+        );
+        if groups.is_empty() {
+            table = table.child(
+                row()
+                    .h(px(64.))
+                    .justify_center()
+                    .child(label("No cloud usage in this period", 12.).text_color(rgb(MUTED))),
+            );
+        }
+        let count = groups.len();
+        for (index, group) in groups.iter().enumerate() {
+            let share = if total_cost > 0. {
+                group.summary.cost_usd.unwrap_or(0.) / total_cost
+            } else {
+                group.summary.tokens.total() as f64 / total_tokens
+            };
+            let leading = index < 3;
+            let action = match self.cloud_breakdown {
+                1 => Some(Action::CloudMachine(Some(group.key.clone()))),
+                3 => Some(Action::CloudZapper(group.key.clone())),
+                0 if self.cloud_chat.is_none() => report
+                    .chat_machines
+                    .get(&group.key)
+                    .map(|machine| Action::CloudChat(machine.clone(), group.key.clone())),
+                _ => None,
+            };
+            let line = row()
+                .id(SharedString::from(format!("usage-cloud-row-{index}")))
+                .h(px(36.))
+                .px(px(14.))
+                .gap(px(12.))
+                .when(index + 1 < count, |row| {
+                    row.border_b_1().border_color(rgb(BORDER))
+                })
+                .hover(|row| row.bg(rgb(TEXT).opacity(0.03)))
+                .child(
+                    div()
+                        .size(px(6.))
+                        .flex_none()
+                        .rounded(px(2.))
+                        .bg(share_color(index)),
+                )
+                .child(
+                    label(group.label.clone(), 12.)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(if leading { TEXT } else { MUTED })),
+                )
+                .child(
+                    row()
+                        .w(px(148.))
+                        .flex_none()
+                        .gap(px(12.))
+                        .justify_end()
+                        .child(dither_meter(share as f32, share_color(index)).w(px(88.)))
+                        .child(cell(format::share(share * 100.), 48.).text_color(rgb(MUTED))),
+                )
+                .child(cell(tokens(group.summary.tokens.total()), 72.).text_color(rgb(MUTED)))
+                .child(cell(cloud_money(group.summary.cost_usd), 72.));
+            table = table.child(match action {
+                Some(action) => line
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.action(action.clone(), window, cx)
+                    }))
+                    .into_any_element(),
+                None => line.into_any_element(),
+            });
+        }
+        body.child(
+            frame()
+                .child(
+                    row()
+                        .h(px(44.))
+                        .px(px(12.))
+                        .justify_between()
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(
+                                    label(tr(cx, msg::usage::usage_dashboard_breakdown), 14.)
+                                        .font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(label(count.to_string(), 12.).text_color(rgb(MUTED))),
+                        )
+                        .child(switch),
+                )
+                .child(card().overflow_hidden().child(table)),
+        )
+    }
     pub(super) fn view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let wide = window.viewport_size().width >= px(1024.);
         let report = self.report.clone();
@@ -155,6 +537,24 @@ impl UsageDashboard {
                 "All projects",
                 !self.project_scope,
                 Action::Scope(false),
+                cx,
+            ));
+        let sources = row()
+            .p(px(2.))
+            .rounded(px(6.))
+            .bg(style::frame_bg().opacity(0.55))
+            .child(self.text_button(
+                "usage-local-source",
+                "Local",
+                !self.cloud,
+                Action::Cloud(false),
+                cx,
+            ))
+            .child(self.text_button(
+                "usage-cloud-source",
+                "Cloud",
+                self.cloud,
+                Action::Cloud(true),
                 cx,
             ));
         let available = self.properties.project.is_some();
@@ -199,7 +599,9 @@ impl UsageDashboard {
             .pt(px(20.))
             .child(
                 label(
-                    if self.project_scope {
+                    if self.cloud {
+                        "All cloud machines".to_owned()
+                    } else if self.project_scope {
                         (self
                             .properties
                             .project
@@ -218,7 +620,8 @@ impl UsageDashboard {
                 row()
                     .flex_none()
                     .gap(px(8.))
-                    .child(scope)
+                    .child(sources)
+                    .when(!self.cloud, |row| row.child(scope))
                     .child(periods)
                     .child(refresh),
             );
@@ -254,6 +657,10 @@ impl UsageDashboard {
                 )
             })
             .child(controls);
+        if self.cloud {
+            let body = self.cloud_usage_body(wide, window, cx);
+            return root.child(self.scroll_view(body, cx)).into_any_element();
+        }
         if self.report_error.is_some() && report.is_some() {
             root = root.child(
                 label(
@@ -427,7 +834,15 @@ impl UsageDashboard {
         } else {
             tokens(report.summary.tokens.total())
         };
-        let hint = if self.cost {
+        let hint = if self.cloud && self.cost {
+            "Estimated from cloud agent usage at published model rates. Actual billing may vary."
+                .into()
+        } else if self.cloud {
+            format!(
+                "{} usage records across cloud machines in this period.",
+                report.summary.record_count
+            )
+        } else if self.cost {
             "Estimated from local usage at published provider rates. Actual billing may vary."
                 .into()
         } else {
@@ -445,7 +860,9 @@ impl UsageDashboard {
                     .child(div().size(px(6.)).rounded(px(2.)).bg(rgb(0x89ca21)))
                     .child(
                         label(
-                            if self.cost {
+                            if self.cost && self.cloud {
+                                "ESTIMATED MODEL COST"
+                            } else if self.cost {
                                 "ESTIMATED API COST"
                             } else {
                                 "PROCESSED TOKENS"
@@ -499,7 +916,7 @@ impl UsageDashboard {
             })
             .gap_x(px(24.))
             .gap_y(px(16.));
-        for source in &source_rows {
+        for (rank, source) in source_rows.iter().enumerate() {
             let n = if self.cost {
                 source.summary.cost_usd.unwrap_or(0.)
             } else {
@@ -530,7 +947,9 @@ impl UsageDashboard {
                                 .flex_none(),
                             ),
                     )
-                    .child(
+                    .child(if self.cloud {
+                        dither_meter((n / denom) as f32, share_color(rank))
+                    } else {
                         div()
                             .h(px(4.))
                             .w_full()
@@ -543,8 +962,8 @@ impl UsageDashboard {
                                     .w(relative((n / denom).clamp(0., 1.) as f32))
                                     .rounded_full()
                                     .bg(rgb(TEXT).opacity(0.7)),
-                            ),
-                    ),
+                            )
+                    }),
             );
         }
         let right = column()
@@ -556,10 +975,11 @@ impl UsageDashboard {
                     .mb(px(12.))
                     .text_color(rgb(MUTED))
                     .child(label(
-                        if self.cost {
-                            "COST BY SOURCE"
-                        } else {
-                            "TOKENS BY SOURCE"
+                        match (self.cloud, self.cost) {
+                            (true, true) => "COST BY MODEL",
+                            (true, false) => "TOKENS BY MODEL",
+                            (false, true) => "COST BY SOURCE",
+                            (false, false) => "TOKENS BY SOURCE",
                         },
                         10.,
                     ))
@@ -567,10 +987,11 @@ impl UsageDashboard {
                         format!(
                             "{} active {}",
                             source_rows.len(),
-                            if source_rows.len() == 1 {
-                                "source"
-                            } else {
-                                "sources"
+                            match (self.cloud, source_rows.len() == 1) {
+                                (true, true) => "model",
+                                (true, false) => "models",
+                                (false, true) => "source",
+                                (false, false) => "sources",
                             }
                         ),
                         10.,

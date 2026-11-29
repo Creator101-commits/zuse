@@ -743,6 +743,7 @@ pub(super) fn registered_head(
     let rows = Vec::new();
     Ok(zuse_model::cloud::Head {
         slack_results: Default::default(),
+        agent_usage: None,
         schema_version: 1,
         payload_format: "zuse-cloud-admission-v1".into(),
         workspace_id: workspace.workspace_id.clone(),
@@ -814,6 +815,7 @@ pub(super) fn admission_head(
     }];
     Ok(zuse_model::cloud::Head {
         slack_results: Default::default(),
+        agent_usage: None,
         schema_version: 1,
         payload_format: "zuse-cloud-admission-v1".into(),
         workspace_id: workspace.workspace_id.clone(),

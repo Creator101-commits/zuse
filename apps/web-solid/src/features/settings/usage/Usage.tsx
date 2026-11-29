@@ -1,3 +1,4 @@
+import { CloudUsage } from "./ScopedUsage";
 // Usage dashboard: locally recorded tokens and estimated cost, plan limits, breakdowns and sessions
 // (crates/viewport/src/usage_dashboard/view.rs).
 import { state } from "@/core/store";
@@ -44,6 +45,8 @@ export function Usage() {
     if (!id) setScope(false);
     else void refresh(false);
   }, { defer: true });
+  const [cloudUsage, setCloudUsage] = createSignal(false);
+  const [cloudRefresh, setCloudRefresh] = createSignal(0);
   const project = () => currentProject();
   const report = () => usage.report;
 
@@ -67,8 +70,13 @@ export function Usage() {
         </button>
       </header>
       <div class="us-controls">
-        <span class="us-controls-scope">{usage.projectScope ? (project()?.label ?? "This project") : t("usage-usage_dashboard_all_projects", "All projects")}</span>
+        <span class="us-controls-scope">{cloudUsage() ? "All cloud machines" : usage.projectScope ? (project()?.label ?? "This project") : t("usage-usage_dashboard_all_projects", "All projects")}</span>
         <div class="us-controls-right">
+          <Seg label="Usage source">
+            <SegButton pressed={!cloudUsage()} onClick={() => setCloudUsage(false)}>Local</SegButton>
+            <SegButton pressed={cloudUsage()} onClick={() => setCloudUsage(true)}>Cloud</SegButton>
+          </Seg>
+          <Show when={!cloudUsage()}>
           <Seg label="Scope">
             <SegButton pressed={!usage.projectScope} onClick={() => setScope(false)}>
               All projects
@@ -77,6 +85,7 @@ export function Usage() {
               Current
             </SegButton>
           </Seg>
+          </Show>
           <Seg label="Period">
             <For each={[7, 30, 90] as Period[]}>
               {(days) => (
@@ -91,16 +100,17 @@ export function Usage() {
             class="us-btn us-icon-btn"
             aria-label="Refresh usage"
             title="Refresh usage"
-            data-busy={usage.reportLoading ? "true" : undefined}
-            disabled={usage.reportLoading}
-            onClick={() => void refresh(true)}
+            data-busy={!cloudUsage() && usage.reportLoading ? "true" : undefined}
+            disabled={!cloudUsage() && usage.reportLoading}
+            onClick={() => cloudUsage() ? setCloudRefresh(value => value + 1) : void refresh(true)}
           >
-            <Show when={usage.reportLoading} fallback={<Icon name="refresh" size={14} />}>
+            <Show when={!cloudUsage() && usage.reportLoading} fallback={<Icon name="refresh" size={14} />}>
               <GlyphSpinner cell={1.75} decorative />
             </Show>
           </button>
         </div>
       </div>
+      <Show when={cloudUsage()} fallback={<>
       <Show when={usage.reportError && report()}>
         <div class="us-notice" role="status">
           Showing saved usage. Refresh failed: {usage.reportError}
@@ -131,6 +141,9 @@ export function Usage() {
             </div>
           </div>
         )}
+      </Show>
+      </>}>
+        <CloudUsage days={usage.period} range={usage.range} refresh={cloudRefresh()} />
       </Show>
     </div>
   );

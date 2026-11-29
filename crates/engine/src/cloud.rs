@@ -414,6 +414,7 @@ pub fn handles(method: &str) -> bool {
             | zuse_protocol::methods::CLOUD_TASK_ASSET
             | zuse_protocol::methods::CLOUD_BILLING_SUMMARY
             | zuse_protocol::methods::CLOUD_BILLING_USAGE
+            | zuse_protocol::methods::CLOUD_AGENT_USAGE
             | zuse_protocol::methods::CLOUD_BILLING_CAP
             | zuse_protocol::methods::CLOUD_PREPAID_BALANCE
             | zuse_protocol::methods::CLOUD_PREPAID_CHECKOUT
@@ -1365,6 +1366,28 @@ impl CloudApi {
                     )
                     .await?;
                 json!({"accountId":account,"organizationId":org,"data":value})
+            }
+            zuse_protocol::methods::CLOUD_AGENT_USAGE => {
+                let request: zuse_protocol::usage::SummaryRequest = serde_json::from_value(params)?;
+                let query: Vec<_> = [
+                    ("machineId", request.machine_id),
+                    ("chatId", request.chat_id),
+                    ("since", request.since.map(|time| time.to_rfc3339())),
+                    ("until", request.until.map(|time| time.to_rfc3339())),
+                ]
+                .into_iter()
+                .filter_map(|(key, value)| Some((key.into(), value?)))
+                .collect();
+                let value = self
+                    .request_scoped(
+                        &token,
+                        &["v1", "cloud", "agent-usage"],
+                        None,
+                        organization.as_deref(),
+                        &query,
+                    )
+                    .await?;
+                json!({"accountId":account,"organizationId":organization,"data":value})
             }
             zuse_protocol::methods::CLOUD_BILLING_SUMMARY
             | zuse_protocol::methods::CLOUD_BILLING_USAGE

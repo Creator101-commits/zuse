@@ -5,26 +5,34 @@ import { Redirect, Stack } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
 import {
 	ActivityIndicator,
+	Pressable,
 	RefreshControl,
 	ScrollView,
 	Text,
 	View,
 } from "react-native";
+import { CloudUsageReport } from "~/components/agent-usage";
 import { connectionErrorMessage } from "~/lib/connection-error-message";
 import { optionsForConnection } from "~/lib/connection-params";
 import { mobileReleaseFeatures } from "~/lib/release-features";
 import { loadUsageLimits, loadUsageOverview } from "~/rpc/actions";
+import { authAccountAtom, authHydratedAtom } from "~/store/auth";
 import { connectionsAtom } from "~/store/connections";
 
 const tokens = (value: number): string =>
 	new Intl.NumberFormat(undefined, { notation: "compact" }).format(value);
 
 export default function UsageScreen() {
-	return mobileReleaseFeatures.usage ? <UsageContent /> : <Redirect href="/" />;
+	const account = useAtomValue(authAccountAtom);
+	const hydrated = useAtomValue(authHydratedAtom);
+	if (!hydrated && !mobileReleaseFeatures.usage) return <ActivityIndicator accessibilityLabel="Loading account" />;
+	return account || mobileReleaseFeatures.usage ? <UsageContent /> : <Redirect href="/" />;
 }
 
 function UsageContent() {
 	const connections = useAtomValue(connectionsAtom);
+	const [cloud, setCloud] = useState<boolean>(!mobileReleaseFeatures.usage);
+	const [cloudRefresh, setCloudRefresh] = useState(0);
 	const [overview, setOverview] = useState<UsageOverview | null>(null);
 	const [limits, setLimits] = useState<readonly ProviderUsageLimits[]>([]);
 	const [loading, setLoading] = useState(true);
@@ -32,7 +40,7 @@ function UsageContent() {
 
 	const refresh = useCallback(
 		async (forceRefresh = false) => {
-			const record = connections[0];
+			const record = connections.find(row => row.cloudWorkspaceId === undefined);
 			if (record === undefined) {
 				setLoading(false);
 				setError("Connect a computer to view usage.");
@@ -59,8 +67,8 @@ function UsageContent() {
 	);
 
 	useEffect(() => {
-		void refresh();
-	}, [refresh]);
+		if (!cloud && mobileReleaseFeatures.usage) void refresh();
+	}, [cloud, refresh]);
 
 	return (
 		<>
@@ -70,12 +78,20 @@ function UsageContent() {
 				contentInsetAdjustmentBehavior="automatic"
 				refreshControl={
 					<RefreshControl
-						refreshing={loading}
-						onRefresh={() => void refresh(true)}
+						refreshing={!cloud && loading}
+						onRefresh={() => cloud ? setCloudRefresh(value => value + 1) : void refresh(true)}
 					/>
 				}
 				contentContainerClassName="gap-5 px-5 pb-12 pt-4"
 			>
+				{mobileReleaseFeatures.usage && <View className="flex-row gap-4">
+					{(["Local", "All cloud machines"] as const).map((label, index) => (
+						<Pressable key={label} accessibilityRole="button" accessibilityState={{ selected: cloud === (index === 1) }} onPress={() => setCloud(index === 1)}>
+							<Text className={cloud === (index === 1) ? "text-foreground" : "text-muted-foreground"}>{label}</Text>
+						</Pressable>
+					))}
+				</View>}
+				{cloud ? <CloudUsageReport refresh={cloudRefresh} /> : <>
 				{loading && overview === null ? <ActivityIndicator /> : null}
 				{error === null ? null : (
 					<Text selectable className="text-danger">
@@ -140,6 +156,7 @@ function UsageContent() {
 						))}
 					</View>
 				))}
+				</>}
 			</ScrollView>
 		</>
 	);
