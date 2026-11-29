@@ -15,9 +15,11 @@ the result on a verifier (a fork of the paused image):
                              bounded log tail) | lost
   sanitize RUNTIME_SHA TREE  stop every leftover process, remove credentials,
                              shell history, task data and the build journal,
+                             strip group/other write from agent profiles,
                              restart the idle supervisor, then re-check the
                              runtime and the managed tree
-  check RUNTIME_SHA TREE     read-only: the same rules, on the verifier
+  check RUNTIME_SHA TREE     read-only: the same rules, agent profiles
+                             included, on the verifier
 
 There is no privilege boundary on Prized (agents already run as the user who
 owns the runtime), so the pins catch a setup script that breaks the managed
@@ -53,12 +55,20 @@ HISTORY = (
     '.local/share/fish/fish_history',
 )
 TASK_DIRECTORIES = ('workspace',)
+# Agent profiles under home. Codex refuses to start on a profile it doesn't
+# own, that another user can write or that is reached through a link; the
+# others share the rule.
+AGENT_PROFILES = ('.codex', '.claude', '.agents', '.grok', '.cursor', '.gemini', '.config/grok')
+# The script runs with this umask whatever the sandbox would give it.
+SETUP_UMASK = '022'
 TOKEN_LINES = ('_authToken', '_auth=', '_auth =', '_password', 'always-auth')
 PATH = HOME + '/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 
 
 class Rejected(Exception):
-    pass
+    def __init__(self, code, detail=None):
+        super().__init__(code)
+        self.detail = detail
 
 
 def require(condition, code):
@@ -259,6 +269,71 @@ def task_data(layout):
     return found
 
 
+def profile_paths(layout):
+    """Home, the folders above each profile, then each profile, as (label, path, profile)."""
+    home = layout.home
+    yield '~', home, False
+    for name in AGENT_PROFILES:
+        parts = name.split('/')
+        for depth in range(1, len(parts)):
+            yield '~/' + '/'.join(parts[:depth]), home.joinpath(*parts[:depth]), False
+        yield '~/' + name, home / name, True
+
+
+def normalize_profiles(layout):
+    """Strip group/other write from home, the folders above each agent profile
+    and each profile throughout. Links are never followed. Without root, what
+    another user owns is left for the check to report."""
+    uid = os.getuid()
+
+    def fix(path, info):
+        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            return
+        if info.st_uid == uid and info.st_mode & 0o022:
+            os.chmod(path, stat.S_IMODE(info.st_mode) & ~0o022)
+
+    for _, path, profile in profile_paths(layout):
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        fix(path, info)
+        if not profile or not stat.S_ISDIR(info.st_mode):
+            continue
+        for directory, folders, files in os.walk(path, followlinks=False):
+            for name in folders + files:
+                entry = os.path.join(directory, name)
+                try:
+                    fix(entry, os.lstat(entry))
+                except FileNotFoundError:
+                    continue
+
+
+def profile_problem(layout):
+    """The first agent profile an agent would refuse, as a sentence, or None."""
+    uid = os.getuid()
+    for label, path, profile in profile_paths(layout):
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            return f'Setup script left {label} as a link. Agents refuse a profile reached through a link.'
+        if not stat.S_ISDIR(info.st_mode):
+            return f'Setup script left {label} as a file. Agents need it to be a folder.'
+        if info.st_uid != uid:
+            return f'Setup script left {label} owned by another user. Agents need it owned by {USER}.'
+        if info.st_mode & 0o022:
+            return f'Setup script left {label} writable by others. Agents refuse a profile other users can change.'
+    return None
+
+
+def require_safe_profiles(layout):
+    problem = profile_problem(layout)
+    if problem:
+        raise Rejected('user_image_agent_profile_unsafe', problem)
+
+
 def idle(ping):
     return isinstance(ping, dict) and ping.get('version') == 1 and ping.get('bound') is False \
         and ping.get('childAlive') is False
@@ -294,8 +369,10 @@ def setup_run(layout, seconds):
     (journal / 'runner.pid').write_text(str(os.getpid()))
     environment = ['HOME=' + str(layout.home), 'USER=' + USER, 'LOGNAME=' + USER, 'SHELL=/bin/bash',
                    'PATH=' + PATH, 'LANG=C.UTF-8', 'CI=1']
+    # Agents refuse profiles made under a group-writable umask.
     command = ['/usr/bin/timeout', '--kill-after=30', str(seconds), '/usr/bin/env', '-i', *environment,
-               '/bin/bash', '--noprofile', '--norc', '-e', str(journal / 'setup.sh')]
+               '/bin/bash', '--noprofile', '--norc', '-c',
+               f'umask {SETUP_UMASK} && exec /bin/bash --noprofile --norc -e "$0"', str(journal / 'setup.sh')]
     with open(journal / 'setup.log', 'wb') as log:
         code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                               cwd=str(layout.home)).returncode
@@ -375,11 +452,13 @@ def sanitize(layout, host, runtime_sha, tree):
     empty(home / DATA)
     for name in STATE:
         empty(layout.root / name)
+    normalize_profiles(layout)
     remove(layout.journal)
     verify_pins(layout, runtime_sha, tree)
     require(idle(host.supervise(layout)), 'user_image_runtime_started')
     require(not leftovers(layout), 'user_image_sanitize_incomplete')
     require(not task_data(layout), 'user_image_task_data_present')
+    require_safe_profiles(layout)
     host.sync()
     return {'version': VERSION, 'sanitized': True, 'pinsVerified': True, 'runtimeStopped': True,
             'credentialsRemoved': True, 'historyRemoved': True, 'taskDataAbsent': True,
@@ -390,6 +469,7 @@ def check(layout, host, runtime_sha, tree):
     verify_pins(layout, runtime_sha, tree)
     require(not leftovers(layout), 'user_image_not_clean')
     require(not task_data(layout), 'user_image_task_data_present')
+    require_safe_profiles(layout)
     # A fork keeps the image's idle supervisor; it must answer, unbound.
     require(idle(host.ping(layout)), 'user_image_runtime_started')
     return {'version': VERSION, 'clean': True, 'pinsVerified': True, 'supervisorIdle': True}
@@ -415,7 +495,10 @@ def main(argv, layout=None, host=None):
         else:
             raise Rejected('user_image_command_invalid')
     except Rejected as error:
-        print(json.dumps({'version': VERSION, 'error': str(error)}, separators=(',', ':')))
+        refusal = {'version': VERSION, 'error': str(error)}
+        if error.detail:
+            refusal['detail'] = error.detail
+        print(json.dumps(refusal, separators=(',', ':')))
         return 3
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
         print(json.dumps({'version': VERSION, 'error': 'user_image_guest_failed'}, separators=(',', ':')))

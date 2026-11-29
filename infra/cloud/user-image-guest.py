@@ -14,8 +14,9 @@ made from the captured snapshot:
   sanitize PINS_JSON   stop leftover user processes, require the runtime unit
                        never started, remove credentials, shell history, leaky
                        caches and the build journal, empty task directories,
-                       then re-verify pins
-  check PINS_JSON      read-only: the same cleanliness rules, on the verifier
+                       make agent profiles private to `zuse`, then re-verify pins
+  check PINS_JSON      read-only: the same cleanliness and agent profile rules,
+                       on the verifier
   repos-status         baked repositories under /opt/zuse/repos, upload staging
                        and repositories given up on, after setup
   repos-stage KEY SHA256 BYTES CHUNKS
@@ -67,6 +68,12 @@ HISTORY = (
     '.mysql_history', '.sqlite_history', '.lesshst', '.viminfo', '.wget-hsts', '.npm/_logs',
     '.local/share/fish/fish_history',
 )
+# Agent profiles under the task user's home (instructions, skills, settings,
+# sessions). Codex refuses to start on a profile it doesn't own, that another
+# user can write or that is reached through a link; the others share the rule.
+AGENT_PROFILES = ('.codex', '.claude', '.agents', '.grok', '.cursor', '.gemini', '.config/grok')
+# The script runs with this umask whatever sudo or PAM would give `zuse`.
+SETUP_UMASK = '022'
 TASK_DIRECTORIES = ('/home/zuse/workspace', '/var/lib/zuse/workspace', '/var/lib/zuse/recovery')
 TOKEN_LINES = ('_authToken', '_auth=', '_auth =', '_password', 'always-auth')
 REPOS = '/opt/zuse/repos'
@@ -88,7 +95,9 @@ REPO_CONFIG_MARKERS = ('url', 'remote', 'credential', 'extraheader', 'http', '@'
 
 
 class Rejected(Exception):
-    pass
+    def __init__(self, code, detail=None):
+        super().__init__(code)
+        self.detail = detail
 
 
 def require(condition, code):
@@ -99,9 +108,13 @@ def require(condition, code):
 class Layout:
     """Filesystem view; tests point it at a temporary root."""
 
-    def __init__(self, root='/', uid=None):
+    def __init__(self, root='/', uid=None, gid=None):
         self.root = Path(root)
-        self.uid = uid if uid is not None else pwd.getpwnam(USER).pw_uid
+        if uid is None:
+            user = pwd.getpwnam(USER)
+            uid, gid = user.pw_uid, user.pw_gid
+        self.uid = uid
+        self.gid = gid if gid is not None else os.getgid()
 
     def at(self, path):
         return self.root / path.lstrip('/')
@@ -251,6 +264,73 @@ def leftovers(layout):
     return found
 
 
+def profile_paths(layout):
+    """Home, the folders above each profile, then each profile, as (label, path, profile)."""
+    home = layout.home
+    yield '~', home, False
+    for name in AGENT_PROFILES:
+        parts = name.split('/')
+        for depth in range(1, len(parts)):
+            yield '~/' + '/'.join(parts[:depth]), home.joinpath(*parts[:depth]), False
+        yield '~/' + name, home / name, True
+
+
+def normalize_profiles(layout):
+    """Give agent profiles back to the task user and strip group/other write.
+
+    Home and the folders above a profile are fixed themselves; a profile is
+    fixed throughout. Links are never followed, so nothing outside is touched.
+    """
+    def fix(path, info):
+        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            return
+        if info.st_uid != layout.uid:
+            os.lchown(path, layout.uid, layout.gid)
+        if info.st_mode & 0o022:
+            os.chmod(path, stat.S_IMODE(info.st_mode) & ~0o022)
+
+    for _, path, profile in profile_paths(layout):
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        fix(path, info)
+        if not profile or not stat.S_ISDIR(info.st_mode):
+            continue
+        for directory, folders, files in os.walk(path, followlinks=False):
+            for name in folders + files:
+                entry = os.path.join(directory, name)
+                try:
+                    fix(entry, os.lstat(entry))
+                except FileNotFoundError:
+                    continue
+
+
+def profile_problem(layout):
+    """The first agent profile an agent would refuse, as a sentence, or None."""
+    no_symlink(layout.home.parent, layout.root)
+    for label, path, profile in profile_paths(layout):
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            return f'Setup script left {label} as a link. Agents refuse a profile reached through a link.'
+        if not stat.S_ISDIR(info.st_mode):
+            return f'Setup script left {label} as a file. Agents need it to be a folder.'
+        if info.st_uid != layout.uid:
+            return f'Setup script left {label} owned by another user. Agents need it owned by {USER}.'
+        if info.st_mode & 0o022:
+            return f'Setup script left {label} writable by others. Agents refuse a profile other users can change.'
+    return None
+
+
+def require_safe_profiles(layout):
+    problem = profile_problem(layout)
+    if problem:
+        raise Rejected('user_image_agent_profile_unsafe', problem)
+
+
 def task_data(layout):
     found = []
     for name in TASK_DIRECTORIES:
@@ -291,9 +371,11 @@ def setup_run(layout, seconds):
     environment = ['HOME=' + HOME, 'USER=' + USER, 'LOGNAME=' + USER, 'SHELL=/bin/bash',
                    'PATH=/home/zuse/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
                    'LANG=C.UTF-8', 'DEBIAN_FRONTEND=noninteractive', 'CI=1']
+    # sudo and PAM may hand `zuse` a group-writable umask; agents refuse
+    # profiles made under it, so the script always runs under 022.
     command = ['/usr/bin/timeout', '--kill-after=30', str(seconds), '/usr/bin/sudo', '-n', '-u', USER, '-H',
-               '/usr/bin/env', '-i', *environment, '/bin/bash', '--noprofile', '--norc', '-e',
-               str(journal / 'setup.sh')]
+               '/usr/bin/env', '-i', *environment, '/bin/bash', '--noprofile', '--norc', '-c',
+               f'umask {SETUP_UMASK} && exec /bin/bash --noprofile --norc -e "$0"', str(journal / 'setup.sh')]
     with open(journal / 'setup.log', 'wb') as log:
         code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                               cwd=HOME).returncode
@@ -379,10 +461,12 @@ def sanitize(layout, host, pins):
         if directory.is_dir() and not directory.is_symlink():
             for entry in directory.iterdir():
                 remove(entry)
+    normalize_profiles(layout)
     remove(layout.journal)
     verify_pins(layout, pins)
     require(not leftovers(layout), 'user_image_sanitize_incomplete')
     require(not task_data(layout), 'user_image_task_data_present')
+    require_safe_profiles(layout)
     host.sync()
     return {'version': VERSION, 'sanitized': True, 'pinsVerified': True, 'runtimeStopped': True,
             'credentialsRemoved': True, 'historyRemoved': True, 'taskDataAbsent': True,
@@ -646,7 +730,8 @@ def check(layout, pins):
     found = leftovers(layout)
     require(not found, 'user_image_not_clean')
     require(not task_data(layout), 'user_image_task_data_present')
-    return {'version': VERSION, 'clean': True, 'pinsVerified': True}
+    require_safe_profiles(layout)
+    return {'version': VERSION, 'clean': True, 'pinsVerified': True, 'profilesSafe': True}
 
 
 def main(argv, layout=None, host=None):
@@ -678,7 +763,10 @@ def main(argv, layout=None, host=None):
         else:
             raise Rejected('user_image_command_invalid')
     except Rejected as error:
-        print(json.dumps({'version': VERSION, 'error': str(error)}, separators=(',', ':')))
+        refusal = {'version': VERSION, 'error': str(error)}
+        if error.detail:
+            refusal['detail'] = error.detail
+        print(json.dumps(refusal, separators=(',', ':')))
         return 3
     except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError, tarfile.TarError):
         print(json.dumps({'version': VERSION, 'error': 'user_image_guest_failed'}, separators=(',', ':')))

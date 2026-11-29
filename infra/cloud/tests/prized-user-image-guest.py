@@ -137,6 +137,45 @@ class PrizedUserImageGuestTest(unittest.TestCase):
         code, status = self.run_main('setup-status')
         self.assertEqual((status['state'], status['exitCode'], status['log']), ('exited', 0, 'added 2 packages\n'))
 
+    def test_setup_runs_under_umask_022(self):
+        self.build()
+        original, calls = guest.subprocess.run, []
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+
+            class Result:
+                returncode = 0
+            return Result()
+        guest.subprocess.run = fake_run
+        try:
+            self.assertEqual(guest.setup_run(self.layout, 120), 0)
+        finally:
+            guest.subprocess.run = original
+        shell = calls[0][calls[0].index('-c') + 1]
+        self.assertTrue(shell.startswith('umask 022 && exec /bin/bash'), shell)
+        self.assertEqual(calls[0][-1], str(self.layout.journal / 'setup.sh'))
+
+    def test_sanitize_strips_group_write_from_agent_profiles_and_check_refuses_it(self):
+        tree = self.build()
+        home = self.layout.home
+        (home / '.codex/skills').mkdir(parents=True)
+        (home / '.codex/AGENTS.md').write_text('Keep commits small.')
+        for path in (home / '.codex', home / '.codex/skills'):
+            path.chmod(0o775)
+        (home / '.codex/AGENTS.md').chmod(0o664)
+        code, result = self.run_main('sanitize', self.runtime, tree)
+        self.assertEqual(code, 0, result)
+        self.assertEqual((home / '.codex').stat().st_mode & 0o777, 0o755)
+        self.assertEqual((home / '.codex/skills').stat().st_mode & 0o777, 0o755)
+        self.assertEqual((home / '.codex/AGENTS.md').stat().st_mode & 0o777, 0o644)
+        self.assertEqual(self.run_main('check', self.runtime, tree)[0], 0)
+        (home / '.codex').chmod(0o775)
+        code, result = self.run_main('check', self.runtime, tree)
+        self.assertEqual((code, result['error']), (3, 'user_image_agent_profile_unsafe'))
+        self.assertEqual(result['detail'], 'Setup script left ~/.codex writable by others. '
+                                           'Agents refuse a profile other users can change.')
+
     def test_state_folders_and_python_caches_are_outside_the_tree(self):
         before = guest.tree_sha256(self.layout)
         (self.layout.root / 'status' / 'rust-runtime.log').write_text('x')

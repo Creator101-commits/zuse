@@ -43,6 +43,8 @@ class FakeHost:
 
 class UserImageGuestTest(unittest.TestCase):
     def setUp(self):
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
         self.temp = tempfile.TemporaryDirectory(prefix='zuse-user-image-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -129,6 +131,10 @@ class UserImageGuestTest(unittest.TestCase):
         self.assertIn('/usr/bin/timeout', calls[0][0])
         self.assertIn('-u', calls[0])
         self.assertEqual(calls[0][calls[0].index('-u') + 1], 'zuse')
+        # The script runs under umask 022 whatever sudo or PAM would give `zuse`.
+        shell = calls[0][calls[0].index('-c') + 1]
+        self.assertTrue(shell.startswith('umask 022 && exec /bin/bash'), shell)
+        self.assertEqual(calls[0][-1], str(self.layout.journal / 'setup.sh'))
         self.assertEqual(json.loads((self.layout.journal / 'exit.json').read_text())['exitCode'], 0)
         self.assertEqual(guest.log_tail(self.layout), 'hello from setup\n')
 
@@ -165,7 +171,7 @@ class UserImageGuestTest(unittest.TestCase):
         self.assertFalse(self.layout.journal.exists())
         self.assertEqual(list(self.layout.at('/home/zuse/workspace').iterdir()), [])
         self.assertEqual(list(self.layout.at('/tmp').iterdir()), [])
-        self.assertEqual(self.run_command('check', json.dumps(self.pins)), (0, {'version': 1, 'clean': True, 'pinsVerified': True}))
+        self.assertEqual(self.run_command('check', json.dumps(self.pins)), (0, {'version': 1, 'clean': True, 'pinsVerified': True, 'profilesSafe': True}))
 
     def test_sanitize_fails_closed(self):
         # Setup still running: nothing is captured.
@@ -182,6 +188,45 @@ class UserImageGuestTest(unittest.TestCase):
         supervisor = self.layout.at(guest.PINNED['supervisorSha256'][0])
         supervisor.write_text('patched')
         self.assertEqual(self.run_command('sanitize', json.dumps(self.pins))[1]['error'], 'user_image_pinned_file_changed')
+
+    def test_sanitize_makes_agent_profiles_private_and_check_refuses_unsafe_ones(self):
+        self.finish_setup()
+        home = self.layout.home
+        # What a setup script run under umask 002 leaves behind.
+        (home / '.codex/skills/review').mkdir(parents=True)
+        (home / '.codex/AGENTS.md').write_text('Keep commits small.')
+        (home / '.config/grok').mkdir(parents=True)
+        (home / '.claude').mkdir()
+        outside = self.root / 'outside'
+        outside.mkdir()
+        outside.chmod(0o777)
+        (home / '.agents').mkdir()
+        (home / '.agents/shared').symlink_to(outside)
+        for path in (home, home / '.codex', home / '.codex/skills', home / '.codex/skills/review',
+                     home / '.config', home / '.config/grok', home / '.claude', home / '.agents'):
+            path.chmod(0o775)
+        (home / '.codex/AGENTS.md').chmod(0o664)
+        code, result = self.run_command('sanitize', json.dumps(self.pins))
+        self.assertEqual(code, 0, result)
+        for path in (home, home / '.codex', home / '.codex/skills', home / '.codex/skills/review',
+                     home / '.config', home / '.config/grok', home / '.claude', home / '.agents'):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755, path)
+        self.assertEqual((home / '.codex/AGENTS.md').stat().st_mode & 0o777, 0o644)
+        # A link out of home is never followed.
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o777)
+        self.assertEqual(self.run_command('check', json.dumps(self.pins))[1]['profilesSafe'], True)
+        # The verifier refuses a group-writable profile with the new code.
+        (home / '.codex').chmod(0o775)
+        code, result = self.run_command('check', json.dumps(self.pins))
+        self.assertEqual((code, result['error']), (3, 'user_image_agent_profile_unsafe'))
+        self.assertEqual(result['detail'], 'Setup script left ~/.codex writable by others. '
+                                           'Agents refuse a profile other users can change.')
+        (home / '.codex').chmod(0o755)
+        # And a profile reached through a link, which sanitize can't fix.
+        (home / '.codex').rename(self.root / 'codex-elsewhere')
+        (home / '.codex').symlink_to(self.root / 'codex-elsewhere')
+        self.assertEqual(self.run_command('check', json.dumps(self.pins))[1]['detail'],
+                         'Setup script left ~/.codex as a link. Agents refuse a profile reached through a link.')
 
     def snapshot(self, branch='main'):
         """A depth-1 bare repository tar, made the way the server makes it."""

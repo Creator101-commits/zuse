@@ -320,6 +320,13 @@ async fn boat_failures_are_reported_and_cleanup_deletes_everything_it_made() {
             },
             ("verify", "user_image_fresh_boot_rejected"),
         ),
+        (
+            Guest {
+                check_refusal: Some(super::tests::group_writable_codex()),
+                ..Default::default()
+            },
+            ("verify", AGENT_PROFILE_UNSAFE),
+        ),
     ] {
         let (host, backend) = fake(guest);
         let plan = boat_plan("x");

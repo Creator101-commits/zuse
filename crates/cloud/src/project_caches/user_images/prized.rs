@@ -367,6 +367,11 @@ impl UserImageBackend for PrizedUserImages {
                     resources["sanitized"] = json!(true);
                     return advance("capture", resources);
                 }
+                if let Some(failed) = super::agent_profile_refusal(&result, resources.clone())
+                    .or_else(|| super::agent_profile_refusal(&check, resources.clone()))
+                {
+                    return Ok(failed);
+                }
                 Self::failed(
                     match result["error"].as_str() {
                         Some(
@@ -447,6 +452,9 @@ impl UserImageBackend for PrizedUserImages {
                 // The copy a computer gets: base runtime and managed files
                 // intact, nothing leaked, the idle supervisor answering.
                 let check = self.helper(&machine.id, &["check", runtime, &tree]).await?;
+                if let Some(failed) = super::agent_profile_refusal(&check, resources.clone()) {
+                    return Ok(failed);
+                }
                 if check["clean"] != true || check["supervisorIdle"] != true {
                     return Self::failed("user_image_verification_failed", None, resources);
                 }

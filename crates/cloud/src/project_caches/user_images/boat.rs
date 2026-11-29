@@ -402,6 +402,11 @@ impl UserImageBackend for BoatUserImages {
                     resources["sanitized"] = json!(true);
                     return advance("capture", resources);
                 }
+                if let Some(failed) = super::agent_profile_refusal(&result, resources.clone())
+                    .or_else(|| super::agent_profile_refusal(&check, resources.clone()))
+                {
+                    return Ok(failed);
+                }
                 Self::failed(
                     match result["error"].as_str() {
                         Some(
@@ -515,6 +520,9 @@ impl UserImageBackend for BoatUserImages {
                 let pins = Self::pins(build)?;
                 // Clean before the resident starts: nothing leaked into the image.
                 let check = self.helper(&id, &["check", &pins]).await?;
+                if let Some(failed) = super::agent_profile_refusal(&check, resources.clone()) {
+                    return Ok(failed);
+                }
                 if check["clean"] != true {
                     return Self::failed("user_image_verification_failed", None, resources);
                 }

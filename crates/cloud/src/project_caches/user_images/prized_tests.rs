@@ -28,6 +28,7 @@ struct Guest {
     setup_exit: i64,
     sanitize_error: Option<&'static str>,
     check_clean: bool,
+    profile_unsafe: bool,
 }
 
 struct State {
@@ -76,6 +77,7 @@ impl Host {
                 setup_exit: 0,
                 sanitize_error: None,
                 check_clean: true,
+                profile_unsafe: false,
             },
         })))
     }
@@ -211,7 +213,9 @@ impl SandboxHost for Host {
             }
             "check" => {
                 assert_eq!(args[2], TREE.repeat(64));
-                if state.guest.check_clean {
+                if state.guest.profile_unsafe {
+                    reply(super::tests::group_writable_codex())
+                } else if state.guest.check_clean {
                     reply(
                         json!({"version":1,"clean":true,"pinsVerified":true,"supervisorIdle":true}),
                     )
@@ -464,6 +468,15 @@ async fn prized_rejects_images_that_changed_managed_files_or_leaked_state() {
     assert_eq!(
         (phase.as_str(), failure),
         ("verify", Some("user_image_verification_failed"))
+    );
+
+    let host = Host::new();
+    host.0.lock().unwrap().guest.profile_unsafe = true;
+    let backend = PrizedUserImages::new(Arc::new(host.clone()));
+    let (phase, _, failure) = drive(&backend, &plan("x"), "allocate".into(), None).await;
+    assert_eq!(
+        (phase.as_str(), failure),
+        ("verify", Some(AGENT_PROFILE_UNSAFE))
     );
 }
 

@@ -218,6 +218,8 @@ pub(super) struct Guest {
     pub setup_polls_before_exit: usize,
     pub sanitize_error: Option<&'static str>,
     pub check_clean: bool,
+    /// The verifier's refusal of an agent profile, as the guest prints it.
+    pub check_refusal: Option<Value>,
     pub fresh_boot_ok: bool,
     pub snapshot_polls_before_ready: usize,
 }
@@ -229,6 +231,7 @@ impl Default for Guest {
             setup_polls_before_exit: 1,
             sanitize_error: None,
             check_clean: true,
+            check_refusal: None,
             fresh_boot_ok: true,
             snapshot_polls_before_ready: 1,
         }
@@ -403,7 +406,9 @@ pub(super) fn guest_exec(
             }
         },
         "check" => {
-            if guest.check_clean {
+            if let Some(refusal) = guest.check_refusal {
+                refusal
+            } else if guest.check_clean {
                 json!({"version":1,"clean":true,"pinsVerified":true})
             } else {
                 json!({"version":1,"error":"user_image_not_clean"})
@@ -806,6 +811,14 @@ async fn boxd_rejects_images_that_changed_the_runtime_or_leaked_state() {
             },
             ("verify", "user_image_fresh_boot_rejected"),
         ),
+        (
+            Guest {
+                sanitize_error: Some(AGENT_PROFILE_UNSAFE),
+                check_clean: false,
+                ..Default::default()
+            },
+            ("sanitize", AGENT_PROFILE_UNSAFE),
+        ),
     ] {
         let host = FakeHost::new();
         host.0.lock().unwrap().guest = guest;
@@ -813,6 +826,57 @@ async fn boxd_rejects_images_that_changed_the_runtime_or_leaked_state() {
         let (phase, _, failure) = drive(&backend, &plan("x"), "allocate".into()).await;
         assert_eq!((phase.as_str(), failure), (expected.0, Some(expected.1)));
     }
+}
+
+pub(super) fn group_writable_codex() -> Value {
+    json!({
+        "version": 1,
+        "error": "user_image_agent_profile_unsafe",
+        "detail": "Setup script left ~/.codex writable by others. Agents refuse a profile other users can change.",
+    })
+}
+
+#[test]
+fn the_shipped_guest_helpers_run_setup_under_umask_022_and_normalize_profiles() {
+    for helper in [GUEST_HELPER, PRIZED_GUEST_HELPER] {
+        assert!(helper.contains("SETUP_UMASK = '022'"));
+        assert!(
+            helper
+                .contains("f'umask {SETUP_UMASK} && exec /bin/bash --noprofile --norc -e \"$0\"'")
+        );
+        assert!(helper.contains("    normalize_profiles(layout)\n    remove(layout.journal)\n"));
+        assert!(helper.contains("'.codex', '.claude', '.agents', '.grok'"));
+    }
+}
+
+#[tokio::test]
+async fn boxd_verifier_refuses_a_group_writable_codex_profile_and_names_it() {
+    let host = FakeHost::new();
+    host.0.lock().unwrap().guest.check_refusal = Some(group_writable_codex());
+    let backend = BoxdUserImages::new(Arc::new(host.clone()));
+    let plan = plan("mkdir -p ~/.codex/skills");
+    let (phase, resources, failure) = drive(&backend, &plan, "allocate".into()).await;
+    assert_eq!(
+        (phase.as_str(), failure),
+        ("verify", Some(AGENT_PROFILE_UNSAFE))
+    );
+    // The owner sees which profile and why, as the build log.
+    let build = Build {
+        image_id: plan.image_id.clone(),
+        owner_id: plan.owner(),
+        plan: plan.clone(),
+        phase: "verify".into(),
+        resources,
+        artifact_id: None,
+    };
+    let Ok(Step::Failed { code, log, .. }) = backend.step(&build, StepMode::Begin).await else {
+        panic!("the verifier refuses the image");
+    };
+    assert_eq!(code, AGENT_PROFILE_UNSAFE);
+    assert!(
+        log.unwrap()
+            .starts_with("Setup script left ~/.codex writable by others.")
+    );
 }
 
 #[tokio::test]
