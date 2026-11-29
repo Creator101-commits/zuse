@@ -63,6 +63,7 @@ pub mod notify;
 pub mod onboarding;
 pub mod orb;
 pub mod overscroll;
+pub mod pair_alert;
 pub mod pickers;
 mod plugin_logos;
 pub mod popover;
@@ -290,6 +291,8 @@ pub fn run_app(config: UiConfig) {
         })
         .detach();
         state::AppState::bootstrap(state.clone(), config.boot(), cx);
+        // Devices asking to connect are announced on every screen.
+        pair_alert::start(state.clone(), cx);
 
         // Graceful teardown: an in-process engine drains live runs and flushes
         // doc snapshots before the process exits (remote engines outlive us).
@@ -421,12 +424,17 @@ fn open_notification_target(target: String, state: &gpui::Entity<state::AppState
                 window.activate_window();
                 if target == notify::AGENT_UPDATES_TARGET {
                     shell.open_settings(shell::SettingsSection::Harnesses, cx);
+                } else if target == notify::PAIR_REQUESTS_TARGET {
+                    // The alert shows over every screen; Devices lists them too.
+                    shell.open_settings(shell::SettingsSection::Devices, cx);
                 } else {
                     shell.open_chat(target, cx);
                 }
             });
         }
-        None if target != notify::AGENT_UPDATES_TARGET => {
+        None if target != notify::AGENT_UPDATES_TARGET
+            && target != notify::PAIR_REQUESTS_TARGET =>
+        {
             state.update(cx, |state, cx| state.select_chat(Some(target), cx))
         }
         None => {}

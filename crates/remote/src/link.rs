@@ -150,6 +150,24 @@ fn tuned(route: &Route, heartbeat: &mut Heartbeat) {
 }
 
 impl Link {
+    /// Start connecting to every address in a pairing link.
+    pub fn open_target(
+        target: &crate::PairedTarget,
+        saved: Option<SavedRoutes>,
+        network: &str,
+        now: u64,
+    ) -> (Self, Effects) {
+        let mut routes = target.routes().into_iter();
+        let invited = routes.next().expect("a target has an origin");
+        Self::open_with(
+            invited,
+            routes.collect(),
+            target.invitation().clone(),
+            saved,
+            network,
+            now,
+        )
+    }
     /// Start connecting. `invited` is the address in the pairing link.
     pub fn open(
         invited: Route,
@@ -158,7 +176,20 @@ impl Link {
         network: &str,
         now: u64,
     ) -> (Self, Effects) {
+        Self::open_with(invited, vec![], invitation, saved, network, now)
+    }
+    fn open_with(
+        invited: Route,
+        also: Vec<Route>,
+        invitation: Invitation,
+        saved: Option<SavedRoutes>,
+        network: &str,
+        now: u64,
+    ) -> (Self, Effects) {
         let mut table = RouteTable::new(invited);
+        for route in also {
+            table.invite(route);
+        }
         if let Some(saved) = saved {
             table.restore(saved);
         }

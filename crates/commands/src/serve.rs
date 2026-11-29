@@ -164,7 +164,7 @@ async fn serve(
             .start(
                 zuse_engine::direct_access::Start {
                     port: args.lan_port,
-                    tailscale_serve: args.tailscale_serve,
+                    tailscale_serve: Some(args.tailscale_serve),
                     // `--lan` offers every private network this host is on.
                     lan: Some(true),
                     tailnet: Some(true),

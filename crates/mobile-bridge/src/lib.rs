@@ -18,10 +18,10 @@ use std::{
     time::Instant,
 };
 use zuse_remote::{
-    ClientHandshake, PairedTarget, Route, SecureChannel,
+    ClientHandshake, PairedTarget, SecureChannel,
     heartbeat::{Action, Heartbeat},
     link::{Effects, Link, LinkEnd},
-    routes::{SavedRoutes, classify_origin},
+    routes::SavedRoutes,
 };
 
 struct Session {
@@ -320,11 +320,7 @@ fn open_link(link: &str, store: Option<&str>) -> Result<Value, ()> {
     let invitation = target.invitation().clone();
     let store = store
         .map(|directory| Path::new(directory).join(format!("{}.json", invitation.id.as_str())));
-    let invited = Route {
-        kind: classify_origin(target.origin()),
-        origin: target.origin().to_owned(),
-    };
-    let (link, effects) = Link::open(invited, invitation, read_saved(&store), &network_id(), 0);
+    let (link, effects) = Link::open_target(&target, read_saved(&store), &network_id(), 0);
     let entry = LinkEntry {
         link,
         started: Instant::now(),

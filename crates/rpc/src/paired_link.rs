@@ -132,6 +132,9 @@ impl PairedHost {
             origin: target.origin().to_owned(),
         };
         let mut table = RouteTable::new(invited);
+        for route in target.routes().into_iter().skip(1) {
+            table.invite(route);
+        }
         let invitation = target.invitation().clone();
         let store = directory.map(|d| d.join(format!("{}.json", invitation.id.as_str())));
         if let Some(saved) = store

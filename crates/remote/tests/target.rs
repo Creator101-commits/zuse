@@ -73,3 +73,38 @@ fn native_private_export_import_is_bounded_and_reusable() {
     assert!(PairedTarget::read_link_file(&path).is_err());
     assert!(PairedTarget::read_link_file(root.path()).is_err());
 }
+#[test]
+fn links_carry_other_addresses_of_the_same_host() {
+    let target =
+        PairedTarget::for_route("http://192.168.1.4:27657", Invitation::generate().unwrap())
+            .unwrap()
+            .with_alternates([
+                "http://100.100.1.1:27657",
+                "https://box.tail1.ts.net",
+                "http://192.168.1.4:27657",
+                "https://public.example/path",
+                "http://8.8.8.8:1",
+            ]);
+    assert_eq!(
+        target.alternates(),
+        ["http://100.100.1.1:27657", "https://box.tail1.ts.net"]
+    );
+    let link = target.export_link().unwrap();
+    let restored = PairedTarget::parse_link(&link).unwrap();
+    assert_eq!(restored.origin(), "http://192.168.1.4:27657");
+    assert_eq!(restored.alternates(), target.alternates());
+    assert_eq!(restored.routes().len(), 3);
+    // Links without other addresses look exactly as before.
+    let plain =
+        PairedTarget::for_route("http://192.168.1.4:27657", Invitation::generate().unwrap())
+            .unwrap();
+    assert!(!plain.export_link().unwrap().contains("&via="));
+    // A damaged list costs only the extra addresses.
+    let damaged = format!("{}&via=!!!", plain.export_link().unwrap());
+    assert!(
+        PairedTarget::parse_link(&damaged)
+            .unwrap()
+            .alternates()
+            .is_empty()
+    );
+}

@@ -8,7 +8,7 @@
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use zuse_remote::{
-    Invitation, PairedTarget, Route,
+    Invitation, PairedTarget,
     link::{Effects, Link, LinkEnd},
     routes::{SavedRoutes, classify_origin},
 };
@@ -126,18 +126,8 @@ impl WebLink {
     ) -> Result<WebLink, JsError> {
         let target =
             PairedTarget::parse_link(link).map_err(|_| JsError::new("Invalid pairing link"))?;
-        let invited = Route {
-            kind: classify_origin(target.origin()),
-            origin: target.origin().to_owned(),
-        };
         let saved = saved.and_then(|text| serde_json::from_str::<SavedRoutes>(&text).ok());
-        let (link, initial) = Link::open(
-            invited,
-            target.invitation().clone(),
-            saved,
-            network,
-            now(now_ms),
-        );
+        let (link, initial) = Link::open_target(&target, saved, network, now(now_ms));
         Ok(WebLink {
             link,
             initial: Some(initial),

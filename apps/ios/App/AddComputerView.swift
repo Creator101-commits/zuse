@@ -47,6 +47,17 @@ struct AddComputerView: View {
   @State private var failed = 0
   @State private var showWhere = false
   @State private var showAnywhere = false
+  /// Whether the link being submitted came from Connect by name, so its result shows there.
+  @State private var fromTailnet = false
+  @State private var tailnetName = ""
+  @State private var tailnetPhase: TailnetPhase = .idle
+  @State private var tailnetTask: Task<Void, Never>?
+
+  private enum TailnetPhase: Equatable {
+    case idle, checking
+    case waiting(computer: String, code: String)
+    case failed(String)
+  }
 
   var body: some View {
     ScrollView {
@@ -55,6 +66,7 @@ struct AddComputerView: View {
           CameraCard(generation: scanGeneration, paused: busy) { submit($0) }
         #endif
         pasteSection
+        tailnetSection
         NavigationLink {
           SSHConnectView(workspace: workspace, finished: finished)
         } label: {
@@ -86,7 +98,10 @@ struct AddComputerView: View {
           Divider().padding(.vertical, 4)
           HelpDisclosure(title: "Reach it from anywhere", expanded: $showAnywhere) {
             Text(
-              "Install Tailscale (or use your own Headscale server) on both devices, and turn on Direct connections in Zuse on the computer. The link then works wherever you are."
+              "Install Tailscale (or use your own Headscale server) on both devices, and turn on Tailscale under Remote access in Zuse on the computer. The link then works wherever you are."
+            )
+            Text(
+              "With Tailscale on, you can also skip the link: type the computer’s Tailscale name above and allow this \(deviceNoun) when the computer asks. Check that the code matches first."
             )
             Text("Or link the computer to your Zuse account and reach it after signing in here:")
             CopyableCommand(command: ShareComputer.linkCommand)
@@ -101,6 +116,7 @@ struct AddComputerView: View {
     .onDisappear {
       request = UUID()
       busy = false
+      cancelTailnet()
     }
   }
 
@@ -128,12 +144,8 @@ struct AddComputerView: View {
         RoundedRectangle(cornerRadius: 12, style: .continuous)
           .strokeBorder(error == nil ? Color.primary.opacity(0.1) : Color.red, lineWidth: 0.5)
       }
-      if let error {
-        Text((try? AttributedString(markdown: error)) ?? AttributedString(error))
-          .font(.footnote).foregroundStyle(.red).textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      if busy {
+      if let error, !fromTailnet { errorText(error) }
+      if busy && !fromTailnet {
         HStack(spacing: 8) {
           ProgressView().controlSize(.small)
           Text("Connecting…").font(.footnote).foregroundStyle(.secondary)
@@ -145,13 +157,139 @@ struct AddComputerView: View {
     }
   }
 
-  private func submit(_ value: String) {
+  private func errorText(_ error: String) -> some View {
+    Text((try? AttributedString(markdown: error)) ?? AttributedString(error))
+      .font(.footnote).foregroundStyle(.red).textSelection(.enabled)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+
+  private var deviceNoun: String {
+    #if os(iOS)
+      UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "phone"
+    #else
+      "Mac"
+    #endif
+  }
+
+  private var tailnetBusy: Bool {
+    switch tailnetPhase {
+    case .checking, .waiting: true
+    case .idle, .failed: false
+    }
+  }
+
+  private var tailnetError: String? {
+    if case .failed(let message) = tailnetPhase { return message }
+    return fromTailnet ? error : nil
+  }
+
+  private var tailnetSection: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text("Or connect over Tailscale").font(.subheadline.weight(.semibold))
+      if case .waiting(let computer, let code) = tailnetPhase {
+        VStack(spacing: 10) {
+          Text("Allow this \(deviceNoun) on \(computer)").font(.subheadline.weight(.medium))
+            .multilineTextAlignment(.center)
+          Text(code).font(.system(size: 34, weight: .semibold, design: .monospaced))
+            .textSelection(.enabled)
+            .accessibilityLabel("Confirmation code \(code)")
+          Text("Check that Zuse on the computer shows the same code.")
+            .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+          HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Waiting for the computer…").font(.footnote).foregroundStyle(.secondary)
+          }
+          Button("Cancel") { cancelTailnet() }.buttonStyle(.bordered)
+            .buttonBorderShape(.capsule).controlSize(.small)
+        }
+        .frame(maxWidth: .infinity).padding(16)
+        .background(AppTheme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+          RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
+        }
+      } else {
+        HStack(spacing: 8) {
+          TextField("Computer name, like my-mac", text: $tailnetName)
+            .verbatimInput().autocorrectionDisabled().lineLimit(1)
+            .submitLabel(.go).onSubmit { connectByName() }
+            .disabled(tailnetBusy || busy)
+            .accessibilityLabel("Computer name or Tailscale address")
+          if tailnetPhase == .checking || (busy && fromTailnet) {
+            ProgressView().controlSize(.small).padding(.horizontal, 8)
+          } else {
+            Button("Connect") { connectByName() }.buttonStyle(.borderedProminent)
+              .tint(AppTheme.accent).buttonBorderShape(.capsule).controlSize(.small)
+              .disabled(
+                tailnetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+          }
+        }
+        .padding(.leading, 12).padding(.trailing, 6).frame(minHeight: 46)
+        .background(AppTheme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+          RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(
+              tailnetError == nil ? Color.primary.opacity(0.1) : Color.red, lineWidth: 0.5)
+        }
+        if let tailnetError { errorText(tailnetError) }
+        if busy && fromTailnet {
+          Text("Connecting…").font(.footnote).foregroundStyle(.secondary)
+        }
+      }
+    }
+  }
+
+  /// Asks the named computer to let this device connect, waits for it to be allowed, then pairs
+  /// with the link it hands back exactly like a scanned one.
+  private func connectByName() {
+    let input = tailnetName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !input.isEmpty, !busy, !tailnetBusy else { return }
+    tailnetTask?.cancel()
+    if fromTailnet { error = nil }
+    tailnetPhase = .checking
+    let name = NativePlatform.deviceName
+    #if os(iOS)
+      let platform = "ios"
+    #else
+      let platform = "macos"
+    #endif
+    tailnetTask = Task {
+      do {
+        let base = try TailnetConnect.baseURL(input)
+        let host = try await TailnetConnect.hostInfo(base)
+        let pending = try await TailnetConnect.request(base, name: name, platform: platform)
+        try Task.checkCancellation()
+        let computer = host.name.flatMap { $0.isEmpty ? nil : $0 } ?? base.host ?? input
+        if pending.link == nil {
+          tailnetPhase = .waiting(computer: computer, code: pending.code)
+        }
+        let link = try await TailnetConnect.waitForLink(base, request: pending)
+        try Task.checkCancellation()
+        tailnetPhase = .idle
+        submit(link, fromTailnet: true)
+      } catch {
+        guard !Task.isCancelled, !(error is CancellationError) else { return }
+        tailnetPhase = .failed(error.localizedDescription)
+        failed += 1
+      }
+    }
+  }
+
+  private func cancelTailnet() {
+    tailnetTask?.cancel()
+    tailnetTask = nil
+    tailnetPhase = .idle
+  }
+
+  private func submit(_ value: String, fromTailnet: Bool = false) {
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !busy, !trimmed.isEmpty else { return }
     let current = UUID()
     request = current
     busy = true
     error = nil
+    self.fromTailnet = fromTailnet
+    if !fromTailnet, case .failed = tailnetPhase { tailnetPhase = .idle }
     Task {
       defer { if request == current { busy = false } }
       do {

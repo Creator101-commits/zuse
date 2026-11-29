@@ -30,8 +30,13 @@ use zuse_remote::{
     routes::{is_private_host, is_tailnet_host},
 };
 use zuse_serve::{BrowserServer, PairedSessions, TlsConfig};
+mod requests;
+pub use requests::Waiting;
 
 pub const DEFAULT_PORT: u16 = 27657;
+/// Tailscale HTTPS uses the standard port when nothing else on this machine
+/// claimed it, so the address is just `https://name.tailnet.ts.net`.
+const SERVE_STANDARD_PORT: u16 = 443;
 const SERVE_HTTPS_PORT: u16 = 27658;
 const LAN_HTTPS_PORT: u16 = 27659;
 const FILE: &str = "direct-access.json";
@@ -48,8 +53,9 @@ const CLOUD_METADATA_TIMEOUT: Duration = Duration::from_millis(300);
 pub struct Start {
     #[serde(default)]
     pub port: Option<u16>,
+    /// Publish over Tailscale HTTPS. Absent follows the tailnet choice.
     #[serde(default)]
-    pub tailscale_serve: bool,
+    pub tailscale_serve: Option<bool>,
     /// Offer the local network. Absent keeps the saved choice (on by default).
     #[serde(default)]
     pub lan: Option<bool>,
@@ -64,7 +70,17 @@ pub struct Status {
     pub enabled: bool,
     pub port: Option<u16>,
     pub tailscale_available: bool,
+    /// Where Tailscale stands on this computer, so settings can say what to do next.
+    pub tailscale_state: TailscaleState,
+    /// The sign-in page Tailscale is waiting on, when it has one.
+    pub tailscale_login_url: Option<String>,
+    /// This computer's MagicDNS name on the tailnet.
+    pub tailscale_name: Option<String>,
+    /// The operating system of this host, for setup steps that differ by platform.
+    pub host_os: &'static str,
     pub tailscale_serve: bool,
+    /// Why Tailscale HTTPS is not available, when it was asked for.
+    pub tailscale_serve_problem: Option<String>,
     /// Which networks are offered when running.
     pub lan: bool,
     pub tailnet: bool,
@@ -85,6 +101,9 @@ struct Saved {
     lan: bool,
     #[serde(default = "offered")]
     tailnet: bool,
+    /// The Tailscale HTTPS port Zuse claimed, so it can reclaim and release it.
+    #[serde(default)]
+    serve_port: Option<u16>,
 }
 /// Settings saved before networks could be chosen offered both.
 fn offered() -> bool {
@@ -283,31 +302,100 @@ fn local_interfaces() -> Vec<(String, IpAddr)> {
         .collect()
 }
 
-fn tailscale_binary() -> PathBuf {
-    let bundled = Path::new("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
-    if cfg!(target_os = "macos") && bundled.is_file() {
-        bundled.into()
+/// The Tailscale command line, wherever its installer put it. Apps started
+/// from a desktop launcher often get a short PATH, so the usual install
+/// locations are checked too.
+fn tailscale_binary() -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "tailscale.exe"
     } else {
-        "tailscale".into()
-    }
+        "tailscale"
+    };
+    let bundled = cfg!(target_os = "macos")
+        .then(|| PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"));
+    let on_path = std::env::var_os("PATH")
+        .map(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(name))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let usual: &[&str] = if cfg!(windows) {
+        &[r"C:\Program Files\Tailscale\tailscale.exe"]
+    } else {
+        &[
+            "/usr/local/bin/tailscale",
+            "/opt/homebrew/bin/tailscale",
+            "/usr/bin/tailscale",
+            "/usr/sbin/tailscale",
+            "/snap/bin/tailscale",
+        ]
+    };
+    bundled
+        .into_iter()
+        .chain(on_path)
+        .chain(usual.iter().map(PathBuf::from))
+        .find(|path| path.is_file())
 }
-async fn tailscale(arguments: &[&str]) -> Option<Vec<u8>> {
-    let run = tokio::process::Command::new(tailscale_binary())
+enum Ran {
+    /// No Tailscale command on this computer.
+    Missing,
+    /// The command exists but did not answer: usually its service is not running.
+    Failed,
+    Output(Vec<u8>),
+}
+async fn run_tailscale(arguments: &[&str]) -> Ran {
+    let Some(binary) = tailscale_binary() else {
+        return Ran::Missing;
+    };
+    let run = tokio::process::Command::new(binary)
         .args(arguments)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(TAILSCALE_TIMEOUT, run)
-        .await
-        .ok()?
-        .ok()?;
-    output.status.success().then_some(output.stdout)
+    match tokio::time::timeout(TAILSCALE_TIMEOUT, run).await {
+        Ok(Ok(output)) if output.status.success() || !output.stdout.is_empty() => {
+            Ran::Output(output.stdout)
+        }
+        _ => Ran::Failed,
+    }
+}
+async fn tailscale(arguments: &[&str]) -> Option<Vec<u8>> {
+    match run_tailscale(arguments).await {
+        Ran::Output(stdout) => Some(stdout),
+        _ => None,
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TailscaleState {
+    /// Not installed, as far as this computer can tell.
+    #[default]
+    Missing,
+    /// Installed, but its service is not running or the user turned it off.
+    Stopped,
+    /// Running, but nobody is signed in.
+    SignedOut,
+    /// Signed in, waiting for an admin to approve this computer.
+    NeedsApproval,
+    Running,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TailscaleSelf {
     dns_name: Option<String>,
     addresses: Vec<IpAddr>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Tailscale {
+    state: TailscaleState,
+    login_url: Option<String>,
+    me: Option<TailscaleSelf>,
+}
+impl Tailscale {
+    fn running(&self) -> Option<&TailscaleSelf> {
+        self.me.as_ref()
+    }
 }
 fn parse_tailscale_status(json: &[u8]) -> Option<TailscaleSelf> {
     let status: serde_json::Value = serde_json::from_slice(json).ok()?;
@@ -328,19 +416,76 @@ fn parse_tailscale_status(json: &[u8]) -> Option<TailscaleSelf> {
             .collect(),
     })
 }
-async fn read_tailscale() -> Option<TailscaleSelf> {
-    parse_tailscale_status(&tailscale(&["status", "--json"]).await?)
+fn read_tailscale_state(json: &[u8]) -> Tailscale {
+    let Ok(status) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return Tailscale {
+            state: TailscaleState::Stopped,
+            ..Default::default()
+        };
+    };
+    if let Some(me) = parse_tailscale_status(json) {
+        return Tailscale {
+            state: TailscaleState::Running,
+            login_url: None,
+            me: Some(me),
+        };
+    }
+    let login_url = status["AuthURL"]
+        .as_str()
+        .filter(|url| url.starts_with("https://"))
+        .map(str::to_owned);
+    let state = match status["BackendState"].as_str() {
+        Some("NeedsLogin") => TailscaleState::SignedOut,
+        Some("NeedsMachineAuth") => TailscaleState::NeedsApproval,
+        _ => TailscaleState::Stopped,
+    };
+    Tailscale {
+        state,
+        login_url,
+        me: None,
+    }
 }
-async fn enable_tailscale_serve(port: u16) -> bool {
-    let https = format!("--https={SERVE_HTTPS_PORT}");
+async fn read_tailscale() -> Tailscale {
+    match run_tailscale(&["status", "--json"]).await {
+        Ran::Missing => Tailscale::default(),
+        Ran::Failed => Tailscale {
+            state: TailscaleState::Stopped,
+            ..Default::default()
+        },
+        Ran::Output(stdout) => read_tailscale_state(&stdout),
+    }
+}
+/// The standard HTTPS port unless another service already uses it there.
+/// A mapping Zuse made earlier is Zuse's to replace.
+async fn choose_serve_port(previous: Option<u16>) -> u16 {
+    let status = tailscale(&["serve", "status", "--json"])
+        .await
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .unwrap_or_default();
+    let taken = status["TCP"].get(SERVE_STANDARD_PORT.to_string()).is_some();
+    if !taken || previous == Some(SERVE_STANDARD_PORT) {
+        SERVE_STANDARD_PORT
+    } else {
+        SERVE_HTTPS_PORT
+    }
+}
+async fn enable_tailscale_serve(https_port: u16, port: u16) -> bool {
+    let https = format!("--https={https_port}");
     let target = format!("http://127.0.0.1:{port}");
     tailscale(&["serve", "--bg", &https, &target])
         .await
         .is_some()
 }
-async fn disable_tailscale_serve() {
-    let https = format!("--https={SERVE_HTTPS_PORT}");
+async fn disable_tailscale_serve(https_port: u16) {
+    let https = format!("--https={https_port}");
     let _ = tailscale(&["serve", &https, "off"]).await;
+}
+fn serve_origin(name: &str, https_port: u16) -> String {
+    if https_port == SERVE_STANDARD_PORT {
+        format!("https://{name}")
+    } else {
+        format!("https://{name}:{https_port}")
+    }
 }
 fn on_cloud_vm() -> bool {
     use std::net::TcpStream;
@@ -367,9 +512,10 @@ struct BrowserApp {
 struct State {
     running: Option<Running>,
     saved: Option<Saved>,
-    tailscale: Option<TailscaleSelf>,
+    tailscale: Tailscale,
     routes: Vec<Route>,
     error: Option<String>,
+    serve_problem: Option<String>,
 }
 impl State {
     fn status(&self) -> Status {
@@ -382,11 +528,16 @@ impl State {
                 .as_ref()
                 .map(|running| running.port)
                 .or_else(|| self.saved.as_ref().map(|saved| saved.port)),
-            tailscale_available: self.tailscale.is_some(),
+            tailscale_available: self.tailscale.running().is_some(),
+            tailscale_state: self.tailscale.state,
+            tailscale_login_url: self.tailscale.login_url.clone(),
+            tailscale_name: self.tailscale.running().and_then(|me| me.dns_name.clone()),
+            host_os: std::env::consts::OS,
             tailscale_serve: self
                 .saved
                 .as_ref()
                 .is_some_and(|saved| saved.tailscale_serve),
+            tailscale_serve_problem: self.serve_problem.clone(),
             lan: self.saved.as_ref().is_none_or(|saved| saved.lan),
             tailnet: self.saved.as_ref().is_none_or(|saved| saved.tailnet),
             routes: self.routes.clone(),
@@ -438,6 +589,10 @@ struct Shared {
     /// Web files chosen by the host process; otherwise the installed ones.
     app_assets: std::sync::Mutex<Option<PathBuf>>,
     state: Mutex<State>,
+    /// Devices on the tailnet asking to connect.
+    requests: std::sync::Mutex<Vec<requests::Request>>,
+    /// Requests this host sent to other computers.
+    outgoing: std::sync::Mutex<std::collections::HashMap<String, requests::Outgoing>>,
 }
 #[derive(Clone)]
 pub struct DirectAccess(Arc<Shared>);
@@ -479,6 +634,8 @@ impl Owner {
             cloud_vm: Default::default(),
             app_assets: Default::default(),
             state: Mutex::new(state),
+            requests: Default::default(),
+            outgoing: Default::default(),
         })))
     }
     pub fn control(&self) -> DirectAccess {
@@ -502,10 +659,25 @@ impl DirectAccess {
         if self.0.closed.is_cancelled() {
             return Status::default();
         }
-        // The settings screen offers Tailscale before anything is running.
-        if self.0.state.lock().await.running.is_none() {
+        // Settings walk the user through installing and signing in to
+        // Tailscale, so look again until it is up rather than waiting for the
+        // next periodic refresh.
+        let check = {
+            let state = self.0.state.lock().await;
+            state.running.is_none() || state.tailscale.state != TailscaleState::Running
+        };
+        if check {
             let found = read_tailscale().await;
-            self.0.state.lock().await.tailscale = found;
+            let mut state = self.0.state.lock().await;
+            let came_up = state.running.is_some()
+                && found.state == TailscaleState::Running
+                && state.tailscale.state != TailscaleState::Running;
+            state.tailscale = found;
+            drop(state);
+            if came_up {
+                // Advertise the new tailnet address to paired devices now.
+                self.refresh_routes().await;
+            }
         }
         self.0.state.lock().await.status()
     }
@@ -572,6 +744,24 @@ impl DirectAccess {
         }
         Ok(app)
     }
+    /// Direct addresses to carry in an invitation beside its main one.
+    pub async fn pairing_routes(&self) -> Vec<String> {
+        let state = self.0.state.lock().await;
+        if state.running.is_none() {
+            return vec![];
+        }
+        let mut routes: Vec<&Route> = state
+            .routes
+            .iter()
+            .filter(|route| matches!(route.kind, RouteKind::Lan | RouteKind::Tailnet))
+            .collect();
+        // Plain tailnet addresses first: they need no certificate setup.
+        routes.sort_by_key(|route| (route.kind, route.origin.starts_with("https:")));
+        routes
+            .into_iter()
+            .map(|route| route.origin.clone())
+            .collect()
+    }
     /// The address to put in an invitation when nothing public is available.
     pub async fn invitation_origin(&self) -> Option<String> {
         let state = self.0.state.lock().await;
@@ -600,8 +790,14 @@ impl DirectAccess {
         };
         let port = listener.local_addr()?.port();
         let stop = self.0.closed.child_token();
-        let server = self.paired_server(service.clone(), &stop)?;
-        if persist {
+        let server = self
+            .paired_server(service.clone(), &stop)?
+            .with_pair_requests(Arc::new(requests::Gate(self.clone())));
+        let mut saved = saved;
+        if saved.tailscale_serve {
+            saved.serve_port = Some(choose_serve_port(saved.serve_port).await);
+        }
+        if persist || saved.tailscale_serve {
             write_saved(&self.0.profile, &saved)?;
         }
         let app = self
@@ -618,16 +814,22 @@ impl DirectAccess {
             Arc::new(move |ip| admitted.admits(ip)),
             signal.cancelled_owned(),
         ));
-        let serve_failed = saved.tailscale_serve
-            && !enable_tailscale_serve(app.tailscale_target.unwrap_or(port)).await;
+        let serve_failed = match saved.serve_port.filter(|_| saved.tailscale_serve) {
+            Some(https_port) => {
+                !enable_tailscale_serve(https_port, app.tailscale_target.unwrap_or(port)).await
+            }
+            None => false,
+        };
         state.running = Some(Running {
             port,
             stop,
             task,
             app,
         });
-        state.error = serve_failed.then(|| {
-            "Tailscale HTTPS could not be turned on. Check that Tailscale is running and HTTPS is enabled for your tailnet.".to_owned()
+        state.error = None;
+        // Paired apps work without it, so this is a hint rather than an error.
+        state.serve_problem = serve_failed.then(|| {
+            "Turn on HTTPS certificates in your Tailscale admin console to open Zuse in a phone browser.".to_owned()
         });
         state.saved = Some(saved);
         drop(state);
@@ -657,8 +859,14 @@ impl DirectAccess {
             version: 1,
             device_id: self.0.device.clone(),
             port: options.port.unwrap_or(DEFAULT_PORT),
-            // Tailscale HTTPS is a tailnet route.
-            tailscale_serve: options.tailscale_serve && tailnet,
+            // Tailscale HTTPS is a tailnet route, on whenever the tailnet is.
+            tailscale_serve: tailnet
+                && options.tailscale_serve.unwrap_or(
+                    previous
+                        .as_ref()
+                        .is_none_or(|saved| saved.tailscale_serve || !saved.tailnet),
+                ),
+            serve_port: previous.as_ref().and_then(|saved| saved.serve_port),
             enabled: true,
             lan,
             tailnet,
@@ -671,7 +879,9 @@ impl DirectAccess {
             let serve = state
                 .saved
                 .as_ref()
-                .is_some_and(|saved| saved.tailscale_serve);
+                .filter(|saved| saved.tailscale_serve)
+                .and_then(|saved| saved.serve_port.or(Some(SERVE_HTTPS_PORT)));
+            state.serve_problem = None;
             (state.running.take(), serve)
         };
         let Some(running) = running else { return };
@@ -685,8 +895,8 @@ impl DirectAccess {
                 let _ = task.await;
             }
         }
-        if serve {
-            disable_tailscale_serve().await;
+        if let Some(https_port) = serve {
+            disable_tailscale_serve(https_port).await;
         }
     }
     pub async fn stop(&self) -> Status {
@@ -777,7 +987,7 @@ impl DirectAccess {
         let tailscale = if serving {
             read_tailscale().await
         } else {
-            None
+            Tailscale::default()
         };
         let cloud = serving
             && *self
@@ -794,7 +1004,7 @@ impl DirectAccess {
             match &state.running {
                 Some(running) => {
                     let addresses = tailscale
-                        .as_ref()
+                        .running()
                         .map(|me| me.addresses.clone())
                         .unwrap_or_default();
                     let mut routes =
@@ -805,14 +1015,15 @@ impl DirectAccess {
                     let serve = state
                         .saved
                         .as_ref()
-                        .is_some_and(|saved| saved.tailscale_serve);
-                    if serve
-                        && state.error.is_none()
-                        && let Some(name) = tailscale.as_ref().and_then(|me| me.dns_name.as_ref())
+                        .filter(|saved| saved.tailscale_serve)
+                        .and_then(|saved| saved.serve_port);
+                    if let Some(https_port) = serve
+                        && state.serve_problem.is_none()
+                        && let Some(name) = tailscale.running().and_then(|me| me.dns_name.as_ref())
                     {
                         routes.push(Route {
                             kind: RouteKind::Tailnet,
-                            origin: format!("https://{name}:{SERVE_HTTPS_PORT}"),
+                            origin: serve_origin(name, https_port),
                         });
                     }
                     routes
@@ -859,6 +1070,7 @@ mod tests {
             enabled: true,
             lan,
             tailnet,
+            serve_port: None,
         };
         let wifi: IpAddr = "192.168.1.20".parse().unwrap();
         let tailnet: IpAddr = "100.101.2.3".parse().unwrap();
@@ -1037,5 +1249,38 @@ mod tests {
         assert_eq!(me.addresses.len(), 2);
         assert!(parse_tailscale_status(br#"{"BackendState":"Stopped"}"#).is_none());
         assert!(parse_tailscale_status(b"not json").is_none());
+    }
+    #[test]
+    fn reads_what_tailscale_is_waiting_for() {
+        let running = read_tailscale_state(
+            br#"{"BackendState":"Running","Self":{"DNSName":"box.tail1.ts.net.","TailscaleIPs":["100.100.1.1"]}}"#,
+        );
+        assert_eq!(running.state, TailscaleState::Running);
+        assert!(running.running().is_some());
+        let signed_out = read_tailscale_state(
+            br#"{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/abc"}"#,
+        );
+        assert_eq!(signed_out.state, TailscaleState::SignedOut);
+        assert_eq!(
+            signed_out.login_url.as_deref(),
+            Some("https://login.tailscale.com/a/abc")
+        );
+        assert_eq!(
+            read_tailscale_state(br#"{"BackendState":"NeedsLogin","AuthURL":"javascript:x"}"#)
+                .login_url,
+            None
+        );
+        assert_eq!(
+            read_tailscale_state(br#"{"BackendState":"NeedsMachineAuth"}"#).state,
+            TailscaleState::NeedsApproval
+        );
+        assert_eq!(
+            read_tailscale_state(br#"{"BackendState":"Stopped"}"#).state,
+            TailscaleState::Stopped
+        );
+        assert_eq!(
+            read_tailscale_state(b"not json").state,
+            TailscaleState::Stopped
+        );
     }
 }

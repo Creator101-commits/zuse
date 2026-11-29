@@ -2811,6 +2811,43 @@ impl Shell {
         )
         .detach();
 
+        // An invitation opened from outside: confirm, then connect.
+        cx.subscribe(
+            &state,
+            |_: &mut Shell, _, link: &crate::links::PairDeepLink, cx| {
+                let target = link.0.clone();
+                let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied())
+                else {
+                    return;
+                };
+                let host = url::Url::parse(target.origin())
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| target.origin().to_owned());
+                let shell = cx.entity().downgrade();
+                let _ = window.update(cx, move |_, window, cx| {
+                    let answer = window.prompt(
+                        gpui::PromptLevel::Info,
+                        &format!("Connect to the computer at {host}?"),
+                        Some("Only connect to computers you own or trust. The link works once."),
+                        &["Connect", "Cancel"],
+                        cx,
+                    );
+                    cx.spawn(async move |cx| {
+                        if matches!(answer.await, Ok(0)) {
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.open_remote_workspace(
+                                    crate::state::RemoteTarget::Paired(target),
+                                    cx,
+                                )
+                            });
+                        }
+                    })
+                    .detach();
+                });
+            },
+        )
+        .detach();
         let observation = cx.observe(&state, |this: &mut Shell, state, cx| {
             this.on_state_changed(&state, cx);
             cx.notify();
@@ -17328,7 +17365,8 @@ impl Render for Shell {
         } else {
             root
         };
-        // Toasts float over every phase and route.
+        // Devices asking to connect, then toasts, float over every phase and route.
+        let root = root.children(crate::pair_alert::render(&self.state, cx));
         let root = root.children(crate::toast::render_toaster(window, cx));
 
         // A manually-driven tween is mid-flight: keep frames coming (the same

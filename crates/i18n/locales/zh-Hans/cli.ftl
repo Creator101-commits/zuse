@@ -66,6 +66,7 @@ cli-pair_label = 在“已连接设备”中显示的名称
 
 cli-pair_app = 显示用于 Zuse 应用而非浏览器的二维码
 cli-pair_json = 以 JSON 输出链接，供脚本和 Zuse 应用使用
+cli-pair_tailscale = 先开启 Tailscale 和 Tailscale HTTPS，让链接在 tailnet 中的任何地方都能使用
 
 cli-login = 登录你的 Zuse 账号
 

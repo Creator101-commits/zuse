@@ -376,6 +376,8 @@ pub fn retryable_read(method: &str, params: &serde_json::Value) -> bool {
         | GET_BRANCH_GRAPH
         | RELAY_ACCESS_STATUS
         | DIRECT_ACCESS_STATUS
+        | LIST_PAIR_REQUESTS
+        | DISCOVER_TAILNET_HOSTS
         | BROWSER_ACCESS_STATUS
         | LIST_PAIRINGS
         | LIST_ACCOUNT_ROUTES
@@ -562,6 +564,14 @@ pub const STOP_BROWSER_ACCESS: &str = "StopBrowserAccess";
 pub const DIRECT_ACCESS_STATUS: &str = "DirectAccessStatus";
 pub const START_DIRECT_ACCESS: &str = "StartDirectAccess";
 pub const STOP_DIRECT_ACCESS: &str = "StopDirectAccess";
+/// Devices on the tailnet waiting for this host to allow them.
+pub const LIST_PAIR_REQUESTS: &str = "ListPairRequests";
+pub const ANSWER_PAIR_REQUEST: &str = "AnswerPairRequest";
+/// Zuse computers on this host's tailnet, and asking one to connect.
+pub const DISCOVER_TAILNET_HOSTS: &str = "DiscoverTailnetHosts";
+pub const ASK_TAILNET_HOST: &str = "AskTailnetHost";
+pub const TAILNET_ASK_STATUS: &str = "TailnetAskStatus";
+pub const CANCEL_TAILNET_ASK: &str = "CancelTailnetAsk";
 pub const RELAY_ACCESS_STATUS: &str = "RelayAccessStatus";
 /// Resume the saved profile-local relay configuration; never automatically retry.
 pub const RESUME_RELAY_ACCESS: &str = "ResumeRelayAccess";

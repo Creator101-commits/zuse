@@ -30,6 +30,8 @@ const DISABLE_ENV: &str = "ZUSE_DISABLE_NOTIFICATIONS";
 /// conversation. Session ids are generated UUIDs, so this cannot collide
 /// with a real chat.
 pub(crate) const AGENT_UPDATES_TARGET: &str = "__zuse_agent_updates__";
+/// Reserved target for a device asking to connect, routed to Settings → Devices.
+pub(crate) const PAIR_REQUESTS_TARGET: &str = "__zuse_pair_requests__";
 
 /// Post a desktop banner, optionally linked to `chat_id`'s session. Call from the main thread
 /// (the macOS native path talks to AppKit); slow paths (spawning a CLI) hop to
