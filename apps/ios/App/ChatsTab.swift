@@ -13,6 +13,10 @@ enum ChatsView: Hashable {
     case .archived: return "Archived"
     }
   }
+  var isProject: Bool {
+    if case .project = self { return true }
+    return false
+  }
 }
 
 /// The Chats tab: every ordinary chat on the open computer and in Zuse Cloud, most recent first.
@@ -35,6 +39,10 @@ struct ChatsListView: View {
   @State private var ask = ""
   @State private var cloudConfirmation: CloudActionSelection?
   @State private var signingIn = false
+  /// Project sections folded under their header, remembered across launches (`ChatListFolds`).
+  @AppStorage("chats.folded-sections") private var foldedSections = ""
+  /// Sections opened past their first chats with "Show N more", until "Show less".
+  @State private var expandedSections: Set<String> = []
   @FocusState private var askFocused: Bool
   private struct CloudActionSelection {
     let chat: CloudChat
@@ -77,6 +85,9 @@ struct ChatsListView: View {
     let cloudByKey = Dictionary(
       workspace.cloudChats.map { (Self.key($0), $0) }, uniquingKeysWith: { first, _ in first })
     let projects = ChatList.projectNames(all.filter { !$0.archived })
+    // Narrowing to one project shows it even when it is folded in the full list.
+    let folds = view.isProject ? [] : ChatListFolds.decode(foldedSections)
+    let kept = selection.map(Self.key)
     List(selection: $selection) {
       if showsConnectionBanner {
         ConnectionBanner(workspace: workspace, pairAgain: connect).chatsRow(minHeight: 0)
@@ -92,21 +103,31 @@ struct ChatsListView: View {
         ChatsNotice(text: problem, icon: "cloud.bolt")
       }
       ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
-        ChatsSectionHeader(title: section.title, cloud: section.isCloud, first: index == 0)
-        ForEach(section.rows) { row in
+        let folded = folds.contains(section.id)
+        let page = section.page(
+          folded: folded, expanded: expandedSections.contains(section.id), keeping: kept)
+        ChatsSectionHeader(
+          id: section.id, title: section.title, cloud: section.isCloud, folded: folded,
+          first: index == 0, compose: compose(section)
+        ) {
+          withAnimation(.snappy(duration: 0.25)) {
+            foldedSections = ChatListFolds.toggling(section.id, in: foldedSections)
+          }
+        }
+        ForEach(page.rows) { row in
           if row.archived {
             ArchivedChatRow(
-              title: row.title, cloud: row.isCloud, meta: row.meta(),
+              title: row.title, cloud: row.isCloud, trailing: row.trailing(),
               busy: restoring(row, chat: cloudByKey[row.id])
             ) { open in
               restore(row, open: open)
             }
-            .chatsRow()
+            .chatsRow(minHeight: ChatsMetrics.rowHeight(tablet))
           } else if row.isCloud, let chat = cloudByKey[row.id] {
             cloudRow(chat, row: row)
           } else if let session = sessionsByKey[row.id] {
             SessionListRow(
-              workspace: workspace, session: session, meta: row.meta(),
+              workspace: workspace, session: session, row: row,
               selected: highlightsSelection && selection?.id == session.id
             )
             .swipeActions {
@@ -117,11 +138,22 @@ struct ChatsListView: View {
             }
           }
         }
+        if let title = page.toggleTitle {
+          ChatsShowMoreRow(id: section.id, title: title, expanded: page.canShowLess) {
+            withAnimation(.snappy(duration: 0.25)) {
+              if page.canShowLess {
+                expandedSections.remove(section.id)
+              } else {
+                expandedSections.insert(section.id)
+              }
+            }
+          }
+        }
       }
       if sections.isEmpty { emptyState.chatsRow(minHeight: 0).padding(.top, 64) }
     }
     .listStyle(.plain)
-    .environment(\.defaultMinListRowHeight, 32)
+    .environment(\.defaultMinListRowHeight, 28)
     .contentMargins(.top, 2, for: .scrollContent)
     .scrollContentBackground(.hidden)
     .background(AppTheme.surface)
@@ -369,12 +401,33 @@ struct ChatsListView: View {
     }
   }
 
+  // MARK: New chat in a project
+
+  /// The header's compose button: a new chat in that project. Computer projects open the new
+  /// chat page with the project picked; cloud repositories open cloud launch. Archived lists,
+  /// chats without a project and projects the open computer doesn't list get no button.
+  private func compose(_ section: ChatListSection) -> (() -> Void)? {
+    guard view != .archived else { return nil }
+    if section.isCloud {
+      return workspace.account.signedIn ? newCloudChat : nil
+    }
+    guard !workspace.isCloudActive,
+      let projectKey = section.rows.first?.projectKey,
+      let project = workspace.projects.first(where: { $0.id == projectKey })
+    else { return nil }
+    return {
+      workspace.selectedProject = project
+      newChat("")
+    }
+  }
+
   // MARK: Cloud
 
-  /// A cloud chat is an ordinary chat; only the dithered cloud says where it runs.
+  /// A cloud chat is an ordinary chat; its section header says it runs in Zuse Cloud.
   private func cloudRow(_ chat: CloudChat, row: ChatListRow) -> some View {
     let busy = workspace.cloudRequestsBusy.contains(chat.workspaceId)
     let pending = workspace.pendingCloudActions[chat.workspaceId]
+    let status = pending.map { $0.title + " pending" }
     return Button {
       if let pending {
         requestCloudAction(chat, action: pending)
@@ -382,19 +435,21 @@ struct ChatsListView: View {
         workspace.openCloud(chat)
       }
     } label: {
-      ChatRowLabel(
-        title: row.title, meta: row.meta(status: pending.map { $0.title + " pending" })
+      CompactChatRow(
+        title: row.title, trailing: row.trailing(status: status),
+        emphasized: row.activeStatus(status) != nil
       ) {
-        if busy {
-          ProgressView().controlSize(.mini)
-        } else {
-          DitherCloudIcon()
-        }
+        if busy { ProgressView().controlSize(.mini) }
       }
     }
     .buttonStyle(.plain)
     .disabled(busy)
-    .chatsRow()
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel(
+      ([row.title, "Zuse Cloud"] + [row.branch, row.trailing(status: status)].compactMap { $0 })
+        .filter { !$0.isEmpty }.joined(separator: ", ")
+    )
+    .chatsRow(minHeight: ChatsMetrics.rowHeight(tablet))
     .contextMenu { cloudActions(chat) }
     .swipeActions { cloudActions(chat) }
   }
@@ -450,25 +505,132 @@ struct ChatsListView: View {
 
 // MARK: - Rows
 
-/// A project's name over its chats; Zuse Cloud repositories carry the dithered cloud.
+/// Sizes shared by the Chats list's compact rows.
+enum ChatsMetrics {
+  static func rowHeight(_ tablet: Bool) -> CGFloat { tablet ? 44 : 40 }
+}
+
+/// A project's header over its chats: its folder (or, for a Zuse Cloud repository, the dithered
+/// cloud), its name and a chevron. Tapping folds the section; the trailing button starts a new
+/// chat in the project.
 private struct ChatsSectionHeader: View {
+  let id: String
   let title: String
   let cloud: Bool
+  let folded: Bool
   /// The first section sits right under the filter chips; later ones leave a gap above.
   let first: Bool
+  let compose: (() -> Void)?
+  let toggle: () -> Void
   @Environment(\.tabletLists) private var tablet
   var body: some View {
-    HStack(spacing: 6) {
-      Text(title).font(.system(size: tablet ? 15 : 14, weight: .medium))
-        .foregroundStyle(.secondary).lineLimit(1)
-      if cloud { DitherCloudIcon(size: 14) }
-      Spacer(minLength: 0)
+    HStack(spacing: 0) {
+      Button(action: toggle) {
+        HStack(spacing: 8) {
+          Group {
+            if cloud {
+              DitherCloudIcon(size: 16).accessibilityHidden(true)
+            } else {
+              Image(systemName: "folder").font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.secondary)
+            }
+          }
+          .frame(width: 18)
+          Text(title).font(.system(size: tablet ? 16 : 15, weight: .semibold))
+            .foregroundStyle(.primary.opacity(0.88)).lineLimit(1)
+          Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.tertiary)
+            .rotationEffect(.degrees(folded ? -90 : 0))
+          Spacer(minLength: 8)
+        }
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(cloud ? title + ", Zuse Cloud" : title)
+      .accessibilityValue(folded ? "Collapsed" : "Expanded")
+      .accessibilityHint(folded ? "Shows this project's chats" : "Hides this project's chats")
+      .accessibilityAddTraits(.isHeader)
+      .accessibilityIdentifier("chats-section-" + id)
+      if let compose {
+        Button(action: compose) {
+          Image(systemName: "square.and.pencil").font(.system(size: 15, weight: .regular))
+            .foregroundStyle(.secondary)
+            .frame(width: 40, height: 36, alignment: .trailing)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("New chat in \(title)")
+        .accessibilityIdentifier("chats-section-new-" + id)
+      }
     }
-    .padding(.top, first ? 2 : 14)
-    .chatsRow(minHeight: 30)
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel(cloud ? title + ", Zuse Cloud" : title)
-    .accessibilityAddTraits(.isHeader)
+    // The same height with or without the compose button, so sections line up.
+    .frame(minHeight: 36)
+    .padding(.top, first ? 0 : 14)
+    .chatsRow(minHeight: 0)
+  }
+}
+
+/// "Show N more" under a section's first chats, or "Show less" once it is open.
+private struct ChatsShowMoreRow: View {
+  let id: String
+  let title: String
+  let expanded: Bool
+  let action: () -> Void
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 5) {
+        Text(title).font(.system(size: 13, weight: .medium))
+        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+          .font(.system(size: 9, weight: .bold))
+        Spacer(minLength: 0)
+      }
+      .foregroundStyle(.secondary)
+      .frame(maxHeight: .infinity)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityIdentifier("chats-show-more-" + id)
+    .chatsRow(minHeight: 34)
+  }
+}
+
+/// One chat as a single compact line: its title, then a short trailing label (how long ago it
+/// was active, or a state worth knowing like "Paused").
+struct CompactChatRow<Accessory: View>: View {
+  let title: String
+  var trailing: String = ""
+  /// The trailing label is a state rather than an age, so it reads a little stronger.
+  var emphasized = false
+  var dimmed = false
+  @ViewBuilder var accessory: Accessory
+  @Environment(\.tabletLists) private var tablet
+  var body: some View {
+    HStack(spacing: 8) {
+      Text(title).font(.system(size: tablet ? 16 : 15.5))
+        .foregroundStyle(
+          dimmed ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary.opacity(0.92))
+        )
+        .lineLimit(1)
+        .frame(maxWidth: tablet ? TabletMeasure.line : nil, alignment: .leading)
+      Spacer(minLength: 8)
+      accessory
+      if !trailing.isEmpty {
+        Text(trailing).font(.system(size: 12.5)).monospacedDigit().lineLimit(1)
+          .foregroundStyle(emphasized ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
+          .layoutPriority(1)
+      }
+    }
+    .frame(maxHeight: .infinity)
+    .contentShape(Rectangle())
+  }
+}
+
+extension CompactChatRow where Accessory == EmptyView {
+  init(title: String, trailing: String = "", emphasized: Bool = false, dimmed: Bool = false) {
+    self.init(
+      title: title, trailing: trailing, emphasized: emphasized, dimmed: dimmed,
+      accessory: { EmptyView() })
   }
 }
 
@@ -513,9 +675,10 @@ extension ChatRowLabel where Trailing == EmptyView {
 private struct SessionListRow: View {
   let workspace: WorkspaceModel
   let session: SessionRow
-  /// The second line (`ChatListRow.meta`); the section header names the project.
-  let meta: String
+  /// The chat's place in the list, for its age; the section header names the project.
+  let row: ChatListRow
   var selected = false
+  @Environment(\.tabletLists) private var tablet
   private var context: String {
     (workspace.operationScope ?? "") + workspace.connectionState
       + workspace.account.generation.uuidString
@@ -525,9 +688,9 @@ private struct SessionListRow: View {
     // A hidden link keeps split-view selection while omitting the disclosure chevron.
     ZStack {
       NavigationLink(value: session) { EmptyView() }.opacity(0)
-      ChatRowLabel(title: session.title.isEmpty ? "New chat" : session.title, meta: meta) {
-        ProviderMark(providerID: session.providerId, size: 16).foregroundStyle(.secondary)
-      } trailing: {
+      CompactChatRow(
+        title: session.title.isEmpty ? "New chat" : session.title, trailing: row.trailing()
+      ) {
         if let number = info["number"].int {
           HStack(spacing: 4) {
             GitStatusGlyph(info: info).scaleEffect(0.8)
@@ -537,7 +700,7 @@ private struct SessionListRow: View {
         }
       }
     }
-    .chatsRow(selected: selected)
+    .chatsRow(minHeight: ChatsMetrics.rowHeight(tablet), selected: selected)
     .task(id: context) {
       workspace.requestGitState(session)
       while !Task.isCancelled && workspace.connectionState == "Connected" {
@@ -566,6 +729,9 @@ struct ArchivedChatRow: View {
   var project: String? = nil
   /// Replaces the project-and-place line, for lists whose sections already name the project.
   var meta: String? = nil
+  /// Draws the chat as one compact line ending in this label (`CompactChatRow`), for lists whose
+  /// sections already name the project.
+  var trailing: String? = nil
   let busy: Bool
   let restore: (Bool) -> Void
   var body: some View {
@@ -573,18 +739,24 @@ struct ArchivedChatRow: View {
       Button("Restore and open", systemImage: "arrow.up.bin") { restore(true) }
       Button("Restore", systemImage: "arrow.uturn.backward") { restore(false) }
     } label: {
-      ChatRowLabel(
-        title: title,
-        meta: meta
-          ?? [project, cloud ? "Cloud" : nil, "Archived"].compactMap { $0 }.joined(
-            separator: " · "), dimmed: true
-      ) {
-        if busy {
-          ProgressView().controlSize(.mini)
-        } else if cloud {
-          DitherCloudIcon()
-        } else {
-          Image(systemName: "archivebox").font(.system(size: 14)).foregroundStyle(.secondary)
+      if let trailing {
+        CompactChatRow(title: title, trailing: busy ? "" : trailing, dimmed: true) {
+          if busy { ProgressView().controlSize(.mini) }
+        }
+      } else {
+        ChatRowLabel(
+          title: title,
+          meta: meta
+            ?? [project, cloud ? "Cloud" : nil, "Archived"].compactMap { $0 }.joined(
+              separator: " · "), dimmed: true
+        ) {
+          if busy {
+            ProgressView().controlSize(.mini)
+          } else if cloud {
+            DitherCloudIcon()
+          } else {
+            Image(systemName: "archivebox").font(.system(size: 14)).foregroundStyle(.secondary)
+          }
         }
       }
     }

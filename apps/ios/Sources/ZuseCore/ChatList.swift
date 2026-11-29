@@ -40,7 +40,7 @@ public struct ChatListRow: Hashable, Identifiable, Sendable {
   public let archived: Bool
   /// When the chat last had a message, when the host says.
   public let lastActivity: Date?
-  /// The branch a cloud chat works on.
+  /// The branch a cloud chat works on, when a person named it (`ChatList.namedBranch`).
   public let branch: String?
   /// A readable state for chats that have one, like a cloud workspace's "Paused".
   public let status: String?
@@ -151,7 +151,8 @@ public enum ChatList {
       id: cloudPlace + "|" + chat.id, chatID: chat.chatId, placeKey: cloudPlace,
       placeLabel: "Zuse Cloud", projectKey: chat.projectId, projectName: chat.repositoryName,
       title: chat.title.isEmpty ? "Untitled chat" : chat.title, archived: chat.isArchived,
-      lastActivity: chat.lastActivity, branch: chat.branch,
+      // Placeholder branch names Zuse Cloud made up never show; only ones a person chose.
+      lastActivity: chat.lastActivity, branch: namedBranch(chat.branch),
       // An archived chat says so on its own; one coming back says "Restoring".
       status: chat.isArchived && !chat.isTransitioning ? nil : chat.statusLabel)
   }

@@ -48,6 +48,15 @@
           SessionRow(
             id: "preview-5", projectId: "preview-website", title: "Refresh the pricing page",
             providerId: "sample-anthropic", model: "sample-sonnet", worktreeId: nil))
+        // Enough older chats that the first project shows "Show N more".
+        sessions += [
+          "Move settings into one sheet", "Trim the onboarding copy",
+          "Profile the transcript scroll performance on older devices",
+        ].enumerated().map { index, title in
+          SessionRow(
+            id: "preview-\(index + 6)", projectId: "preview-project", title: title,
+            providerId: "Preview", model: "sample-balanced", worktreeId: nil)
+        }
         archivedSessions = [
           SessionRow(
             id: "preview-archived", projectId: "preview-project", title: "Try the old sidebar",
@@ -63,7 +72,8 @@
         // Minutes since each sample chat's last message, for the list's order and ages.
         let ago = [
           "preview-0": 4, "preview-1": 130, "preview-2": 1_500, "preview-3": 4_400,
-          "preview-4": 20_000, "preview-5": 55, "preview-archived": 30_000,
+          "preview-4": 20_000, "preview-5": 55, "preview-6": 30_000, "preview-7": 45_000,
+          "preview-8": 70_000, "preview-archived": 30_000,
         ]
         zappers.loadPreviewActivity(ago.mapValues { Date(timeIntervalSinceNow: -60 * Double($0)) })
       }
@@ -235,7 +245,7 @@
           "lastActivityAt": .number(Double(now - minutesAgo * 60_000)),
         ])
       }
-      let rows = [
+      var rows = [
         workspace(
           "1", project: "proj_web", title: "Ship the pricing page", branch: "pricing-refresh",
           state: "ready", minutesAgo: 12),
@@ -248,7 +258,20 @@
         workspace(
           "4", project: "proj_api", title: "Add rate limits to the public API",
           branch: "rate-limits", state: "provisioning", minutesAgo: 2),
+        // A branch Zuse Cloud named on its own, which the list never shows.
+        workspace(
+          "5", project: "proj_web", title: "Fix the flaky checkout test",
+          branch: "cloud-5c4156c6d7c1", state: "ready", minutesAgo: 40),
       ]
+      // Older chats on acme/web, so its section shows "Show N more".
+      rows += [
+        "Translate the landing page", "Compress the hero images", "Audit the cookie banner",
+        "Add dark mode to the docs", "Clean up unused routes",
+      ].enumerated().map { index, title in
+        workspace(
+          "web-\(index)", project: "proj_web", title: title, branch: nil, state: "ready",
+          minutesAgo: 1_440 * (index + 3))
+      }
       let projects = try? JSONValue.array([
         .object(["projectId": .string("proj_web"), "displayName": .string("acme/web")]),
         .object(["projectId": .string("proj_api"), "displayName": .string("acme/api")]),

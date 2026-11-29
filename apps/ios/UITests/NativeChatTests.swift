@@ -151,6 +151,43 @@ final class NativeChatTests: XCTestCase {
     XCTAssertFalse(app.buttons["tab-prs"].exists, "The chat covers the tab bar")
   }
 
+  /// Each project shows its first six chats, then "Show N more" opens the rest in place, and
+  /// tapping the project's header folds it away.
+  @MainActor func testChatSectionsShowMoreAndFold() throws {
+    let app = XCUIApplication()
+    app.launchArguments = ["--native-preview", "--home-preview", "--tab=chats"]
+    app.launch()
+    func attach(_ name: String) {
+      let shot = XCTAttachment(screenshot: app.screenshot())
+      shot.name = name
+      shot.lifetime = .keepAlways
+      add(shot)
+    }
+    let first = app.staticTexts["Polish the mobile navigation"]
+    XCTAssertTrue(first.waitForExistence(timeout: 15))
+    let older = app.staticTexts["Trim the onboarding copy"]
+    XCTAssertFalse(older.exists, "Only the first six chats show")
+    let more = app.buttons["chats-show-more-computer|preview-project"]
+    XCTAssertEqual(more.label, "Show 2 more")
+    more.tap()
+    XCTAssertTrue(older.waitForExistence(timeout: 5))
+    XCTAssertEqual(more.label, "Show less")
+    attach("Chats section expanded")
+    more.tap()
+    XCTAssertTrue(older.waitForNonExistence(timeout: 5))
+    let header = app.buttons["chats-section-computer|preview-project"]
+    header.tap()
+    XCTAssertTrue(first.waitForNonExistence(timeout: 5))
+    XCTAssertEqual(header.value as? String, "Collapsed")
+    XCTAssertTrue(app.staticTexts["Refresh the pricing page"].exists, "Other projects stay open")
+    attach("Chats section folded")
+    header.tap()
+    XCTAssertTrue(first.waitForExistence(timeout: 5))
+    // A project's compose button opens the new chat page (in that project once connected).
+    app.buttons["chats-section-new-computer|preview-website"].tap()
+    XCTAssertTrue(app.buttons["new-chat-create"].waitForExistence(timeout: 5))
+  }
+
   @MainActor func testTabsFilterChatsAndReachComputers() throws {
     let app = XCUIApplication()
     app.launchArguments = ["--native-preview", "--home-preview", "--tab=chats"]
