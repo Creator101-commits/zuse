@@ -394,7 +394,7 @@ impl Shell {
             .items_center()
             .gap(px(4.))
             .child(line(
-                "This chat configures your machine image. The agent tests a setup script here and proposes the change; you apply it and the image rebuilds.",
+                "This chat configures your machine image. The agent tests each change here and keeps a draft; press Rebuild when you're done.",
             ))
             .child(prompts)
             .into_any_element()

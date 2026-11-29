@@ -332,51 +332,89 @@ pub fn unsaved_bar(
     save: impl IntoElement,
 ) -> impl IntoElement {
     const WIDTH: f32 = 360.;
-    const HEIGHT: f32 = 44.;
     let x = (f32::from(viewport.width) - WIDTH) / 2.;
-    let y = f32::from(viewport.height) - HEIGHT - 24.;
+    let y = f32::from(viewport.height) - CHANGES_BAR_HEIGHT - 24.;
     deferred(
         anchored()
             .position_mode(AnchoredPositionMode::Window)
             .position(point(px(x.max(8.)), px(y.max(8.))))
             .child(
-                div()
-                    .id("unsaved-changes-bar")
-                    .role(Role::Status)
-                    .aria_label("Unsaved changes")
-                    .occlude()
-                    .w(px(WIDTH))
-                    .h(px(HEIGHT))
-                    .pl(px(14.))
-                    .pr(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(hairline())
-                    .bg(palette::settings().map(|c| c.frame).unwrap_or_else(|| {
-                        palette::tone(hsla(0., 0., 0.13, 1.), hsla(0., 0., 1., 1.))
-                    }))
-                    .shadow_lg()
-                    .child(
-                        icon("info-circle")
-                            .size(px(14.))
-                            .text_color(palette::rgb(MUTED)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::rgb(TEXT))
-                            .child("Unsaved changes"),
-                    )
-                    .child(reset)
-                    .child(save),
+                changes_bar("unsaved-changes-bar", "Unsaved changes", None, reset, save)
+                    .w(px(WIDTH)),
             ),
     )
     .with_priority(2)
+}
+
+/// Height of [`changes_bar`].
+pub const CHANGES_BAR_HEIGHT: f32 = 44.;
+
+/// The changes bar itself: an info glyph, `title` (and a muted `detail`),
+/// then the caller's quiet and primary buttons. [`unsaved_bar`] floats it
+/// over a settings page; other surfaces place it themselves.
+pub fn changes_bar(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    detail: Option<(SharedString, bool)>,
+    quiet: impl IntoElement,
+    primary: impl IntoElement,
+) -> Stateful<Div> {
+    let title = title.into();
+    div()
+        .id(id)
+        .role(Role::Status)
+        .aria_label(title.clone())
+        .occlude()
+        .h(px(CHANGES_BAR_HEIGHT))
+        .pl(px(14.))
+        .pr(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(hairline())
+        .bg(palette::settings()
+            .map(|c| c.frame)
+            .unwrap_or_else(|| palette::tone(hsla(0., 0., 0.13, 1.), hsla(0., 0., 1., 1.))))
+        .shadow_lg()
+        .child(
+            icon("info-circle")
+                .size(px(14.))
+                .text_color(palette::rgb(MUTED)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::rgb(TEXT))
+                        .child(title),
+                )
+                // `(text, true)` is an error and reads destructive.
+                .when_some(detail, |row, (detail, error)| {
+                    row.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if error {
+                                s::destructive_text()
+                            } else {
+                                palette::rgb(MUTED).into()
+                            })
+                            .child(detail),
+                    )
+                }),
+        )
+        .child(quiet)
+        .child(primary)
 }
 
 /// A quiet, destructive-tinted text button ("Reset").

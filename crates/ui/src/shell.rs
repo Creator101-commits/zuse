@@ -2279,6 +2279,8 @@ pub struct Shell {
     state: Entity<AppState>,
     cloud_conversation: Option<Entity<cloud_conversation::CloudConversation>>,
     cloud_conversation_events: Option<Subscription>,
+    /// Rerenders a chat's machine image draft bar as its proposals load.
+    machine_setup_watch: Option<Subscription>,
     /// The cloud conversation's transcript events (spawn chips).
     cloud_transcript_events: Option<Subscription>,
     desktop_panel: desktop_panel::DesktopPanel,
@@ -2749,8 +2751,14 @@ pub struct Shell {
     _transcript_invalidation: Subscription,
 }
 
+/// The tooltip of a setup chat's sidebar mark.
+pub(crate) const SETUP_CHAT_TIP: &str = "Setup chat — can change the machine image";
+
 impl Shell {
     pub fn new(state: Entity<AppState>, boot: EngineBootConfig, cx: &mut Context<Self>) -> Self {
+        // Setup chats' image cards read through this app's engine and
+        // account, never a cloud chat's own (its computer sleeps on Rebuild).
+        crate::machine_setup_cards::MachineSetupCards::shared(state.clone(), cx);
         let desktop_import = cx.new(|cx| crate::desktop_import::Onboarding::new(state.clone(), cx));
         cx.subscribe(
             &desktop_import,
@@ -3049,6 +3057,7 @@ impl Shell {
             state: state.clone(),
             cloud_conversation: None,
             cloud_conversation_events: None,
+            machine_setup_watch: None,
             cloud_transcript_events: None,
             desktop_panel: Default::default(),
             cloud_tabs: Default::default(),
@@ -9772,6 +9781,12 @@ impl Shell {
         let cloud_locked = cloud && (pending_cloud || state.cloud_organization_id().is_some());
         // The cloud mark is green only while the computer is up. Prefer
         // an open conversation's live state, then the state in the account list.
+        // A setup chat can change the account's machine image: a quiet mark.
+        let setup_chat = sidebar
+            && id
+                .strip_prefix(CLOUD_ROW_PREFIX)
+                .and_then(|workspace| state.cloud_sidebar_workspace(workspace))
+                .is_some_and(zuse_protocol::machine_setup::is_setup_workspace);
         let cloud_online = id
             .strip_prefix(CLOUD_ROW_PREFIX)
             .is_some_and(|workspace| self.cloud_row_online(workspace, cx));
@@ -10694,6 +10709,27 @@ impl Shell {
             } else {
                 (cloud_mark, None)
             };
+            let setup_mark = setup_chat.then(|| {
+                let size = if two_line {
+                    SIDEBAR_CARD_MARK_SIZE
+                } else {
+                    SIDEBAR_CLOUD_MARK_SIZE
+                };
+                div()
+                    .id(SharedString::from(format!("{row_id}-setup")))
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("chat-setup-mark-{id}")
+                    })
+                    .size(px(size))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .aria_label(SETUP_CHAT_TIP)
+                    .tip_above(SETUP_CHAT_TIP)
+                    .child(icon(icons::DITHER_GEAR).size(px(size)).text_color(faint))
+            });
             let title_line = div()
                 .w_full()
                 .min_w_0()
@@ -10709,6 +10745,7 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap(px(3.0))
+                        .children(setup_mark)
                         .children(title_cloud)
                         .child(trailing),
                 );
@@ -14427,6 +14464,7 @@ impl Shell {
                     )
                     .children(self.render_voice_composer_orb(composer_width, cx))
                     .child(status)
+                    .children(self.render_machine_setup_bar(composer_width, cx))
                     .when(has_spaces || no_project || has_appshots, |el| {
                         let composer_opacity = self.composer_dock.borrow().opacity();
                         el.child(
@@ -14463,6 +14501,40 @@ impl Shell {
             })
             .child(Self::mention_drop_overlay(theme))
             .into_any_element()
+    }
+
+    /// A chat's machine image build card and draft bar, above the composer.
+    fn render_machine_setup_bar(
+        &mut self,
+        composer_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let proposals = self.transcript.read(cx).machine_setup_proposals();
+        if proposals.is_empty() {
+            return None;
+        }
+        if self.machine_setup_watch.is_none() {
+            let cards =
+                crate::machine_setup_cards::MachineSetupCards::shared(self.state.clone(), cx);
+            self.machine_setup_watch = Some(cx.observe(&cards, |_, _, cx| cx.notify()));
+        }
+        let composer = self.composer.downgrade();
+        let fix: crate::machine_setup_cards::FixSender =
+            std::rc::Rc::new(move |text, _window, cx| {
+                if let Some(composer) = composer.upgrade() {
+                    composer.update(cx, |composer, cx| composer.send_reply(text, cx));
+                }
+            });
+        let bar = crate::machine_setup_cards::setup_panel(&proposals, fix, cx.entity_id(), cx)?;
+        Some(
+            div()
+                .w(px(composer_width))
+                .mx_auto()
+                .px(px(crate::composer::COMPOSER_OUTER_PAD + 8.))
+                .pb(px(8.))
+                .child(bar)
+                .into_any_element(),
+        )
     }
 
     /// The "Jump to latest" pill: a small `rounded-md` card chip centred over
@@ -16742,6 +16814,12 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenBilling, _, cx| {
                 this.open_settings(SettingsSection::Billing, cx)
             }))
+            // A setup chat's draft row, bar or build card.
+            .on_action(cx.listener(
+                |this, _: &zuse_viewport::ui_block::OpenMachineSettings, _, cx| {
+                    this.open_settings(SettingsSection::CloudMachine, cx)
+                },
+            ))
             .on_action(cx.listener(|this, command: &DesktopCommand, window, cx| {
                 this.desktop_command(command.0, window, cx);
             }))
@@ -23129,6 +23207,38 @@ mod settings_modal_regressions {
             SettingsSection::Usage.reopenable(CloudAccess::Checking),
             SettingsSection::Usage
         );
+    }
+
+    /// A setup chat's draft row, bar or build card opens Settings → Cloud
+    /// computer → Machine in the app's own settings view.
+    #[gpui::test]
+    fn open_machine_settings_navigates_to_the_machine_page(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        init_settings_test(settings::UiSettings::default(), dir.path(), cx);
+        let window = cx.add_window(|_, cx| test_shell(dir.path(), cx));
+        window
+            .update(cx, |shell, _, cx| {
+                shell.state.update(cx, |state, cx| {
+                    state.apply_cloud_account(
+                        serde_json::json!({"user":{"id":"owner"},"orgId":null}),
+                    );
+                    state.set_cloud_subscription_for_test(true);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(zuse_viewport::ui_block::OpenMachineSettings), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.route, Route::Settings(SettingsSection::CloudMachine));
+            })
+            .unwrap();
     }
 
     #[gpui::test]

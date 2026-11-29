@@ -30,9 +30,20 @@ use zuse_ui_block::{Component, FieldValue, StepStatus, Tone};
 pub use connect::{CardState, PluginAction, PluginDirectory, status_line};
 pub use demos::demo_specs;
 pub use machine_image::{
-    DiffLine, MachineSetupAction, MachineSetupDirectory, ProposalCard, line_diff,
+    BuildStep, DiffLine, MachineSetupAction, MachineSetupDirectory, ProposalCard, StepMark,
+    build_steps, draft_summary, duration_copy, failed_step, fix_message, latest_draft, line_diff,
+    log_tail, spec_proposals,
 };
 pub use palette::UiBlockPalette;
+
+gpui::actions!(
+    machine_setup,
+    [
+        /// Open Settings → Cloud computer → Machine, where the image and its
+        /// builds live. The app shell answers it.
+        OpenMachineSettings
+    ]
+);
 
 use layout::{
     FLOW_ROW, GRID_GAP, GRID_MIN_COMPACT, GRID_MIN_WIDE, NarrowLine, TABLE_NARROW, column_weights,
@@ -46,7 +57,7 @@ pub enum UiBlockEvent {
     Send { text: String },
     /// A plugin card's button: connect, manage, browse or sign in.
     Plugin(PluginAction),
-    /// A machine image proposal card's Apply & rebuild or Discard.
+    /// A setup chat's Rebuild or Discard of its draft.
     MachineSetup(MachineSetupAction),
 }
 
@@ -100,6 +111,8 @@ pub struct UiBlockView {
     machine_setup: Rc<MachineSetupDirectory>,
     /// Proposal cards showing their whole script, by path.
     machine_setup_full: std::collections::HashSet<String>,
+    /// Draft rows the reader expanded, by path.
+    machine_setup_open: std::collections::HashSet<String>,
 }
 
 impl EventEmitter<UiBlockEvent> for UiBlockView {}
@@ -158,6 +171,7 @@ impl UiBlockView {
             plugin_actions: true,
             machine_setup: Rc::new(MachineSetupDirectory::default()),
             machine_setup_full: Default::default(),
+            machine_setup_open: Default::default(),
         }
     }
 

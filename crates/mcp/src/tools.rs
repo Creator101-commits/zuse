@@ -1944,7 +1944,7 @@ impl Tools {
         Ok(json!({
             "ok": true,
             "proposalId": id,
-            "message": "The proposed change is shown below your reply with Apply & rebuild and Discard. Don't describe the card; tell the user in one line what it changes and wait for their decision.",
+            "message": "The draft is updated; the user sees it above their composer with Rebuild and rebuilds when they are done. Tell them in one line what changed and keep going; when they say they are finished, ask them to press Rebuild.",
         }))
     }
 

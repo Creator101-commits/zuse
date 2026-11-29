@@ -568,6 +568,9 @@ pub struct MachineImageBuild {
     pub base_release_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built_at: Option<i64>,
+    /// When the worker started building it (absent while queued).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Redacted tail of the setup script's output, for a failed build.

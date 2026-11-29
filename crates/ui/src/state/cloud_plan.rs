@@ -134,6 +134,15 @@ impl AppState {
         }
     }
 
+    /// Review fixtures: a subscribed account with this sidebar catalog.
+    #[cfg(feature = "appshots-fixture")]
+    pub fn fixture_cloud_sidebar(&mut self, context: &Value, list: &Value) -> bool {
+        if let Some(owner) = self.cloud_plan_owner() {
+            self.apply_cloud_subscription(&owner, Some(true));
+        }
+        self.apply_cloud_sidebar_catalog(context, list)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_cloud_subscription_for_test(&mut self, subscribed: bool) {
         let owner = self.cloud_plan_owner().expect("a signed-in cloud account");

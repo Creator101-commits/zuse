@@ -159,6 +159,7 @@ fn image_build(row: &Value) -> MachineImageBuild {
         recipe_revision: row["recipe_revision"].as_i64().unwrap_or_default(),
         base_release_id: row["base_release_id"].as_str().map(str::to_owned),
         built_at: row["built_at"].as_i64(),
+        started_at: row["started_at"].as_i64(),
         error: row["error_code"].as_str().map(str::to_owned),
         log_excerpt: (state == "failed")
             .then(|| row["log_excerpt"].as_str().map(str::to_owned))

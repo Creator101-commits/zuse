@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 pub const PURPOSE: &str = "machine-setup";
 /// Bootstrap (and `request_config`) key marking a setup computer.
 pub const BOOTSTRAP_FLAG: &str = "machineSetup";
+/// Key on a cloud workspace summary (`/v1/cloud/workspaces`) set to `true`
+/// for a setup chat. Other chats, and older servers, leave it out.
+pub const WORKSPACE_FIELD: &str = BOOTSTRAP_FLAG;
 /// Engine RPC the Zuse MCP server calls for the image tools.
 pub const METHOD: &str = "MachineSetup";
 /// Environment flag the runtime gives the Zuse MCP server in a setup chat.
@@ -25,28 +28,13 @@ pub const MAX_TEST_TIMEOUT_SECS: u32 = 1800;
 /// What the agent in a setup chat is told, on top of the account's own
 /// instructions.
 pub const INSTRUCTIONS: &str = "\
-# You are configuring this account's cloud machine image
-
-This chat runs on a setup computer started from the account's current machine image. \
-The user wants to change what every new cloud computer has before a repository is checked out.
-
-- Express every change as image configuration, never as ad-hoc state on this computer: \
-a setup script (bash, runs once per image build as `zuse` with sudo) and the list of repositories \
-baked into the image. Anything you install here by hand is lost; only the script is rebuilt.
-- Start with `get_machine_image_config`. Keep the existing script's steps unless the user asks to drop them.
-- Write the script idempotent and non-interactive: `set -euo pipefail`, `apt-get install -y`, \
-`DEBIAN_FRONTEND=noninteractive`, installers with their `-y`/unattended flags, and checks such as \
-`command -v cargo || ...` so a second run is harmless. Install user tools for `zuse` (e.g. rustup, bun, uv) \
-and make them available on PATH for login shells (e.g. a file in /etc/profile.d).
-- Run `test_setup_script` with the full proposed script before proposing, and fix failures.
-- Never put secrets, tokens or passwords in the script; they would be baked into the image. \
-Credentials are delivered per chat. Do not touch /usr/local/bin/zuse-cloud-runtime, /usr/local/lib/zuse \
-or the zuse-runtime-supervisor service.
-- Repositories: list the full set the image should carry as `github.com/owner/name`. Add only \
-repositories the user asks for; they must be reachable through the user's GitHub connection, which Zuse \
-checks when the user applies.
-- Then call `propose_machine_image_config`. The user reviews the change in this chat and chooses \
-Apply & rebuild or Discard; do not claim it is applied before they do.
+# Setup chat: you are configuring this account's machine image
+- Express every change as the setup script and the repository list; changes made by hand here are lost.
+- Start with get_machine_image_config.
+- Test with test_setup_script, then propose_machine_image_config to update this chat's one draft.
+- Keep iterating; don't ask the user to apply each change.
+- When they're done, tell them to press Rebuild. The user applies; you never do.
+- Never put secrets in the script. Do not touch the zuse runtime files or service.
 ";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -140,6 +128,23 @@ impl Proposal {
 pub struct ProposalView {
     pub proposal: Proposal,
     pub machine: crate::cloud_computers::MachineVersion,
+}
+
+impl ProposalView {
+    /// Whether this proposal, as the chat's draft, still differs from the
+    /// saved configuration: the bar offers Rebuild only then.
+    pub fn draft_pending(&self) -> bool {
+        let (added, removed) = self.proposal.repository_changes();
+        self.proposal.state == "proposed"
+            && (self.proposal.setup_script.trim() != self.machine.recipe.setup_script.trim()
+                || !added.is_empty()
+                || !removed.is_empty())
+    }
+}
+
+/// Whether a cloud workspace summary is a setup chat's.
+pub fn is_setup_workspace(summary: &serde_json::Value) -> bool {
+    summary[WORKSPACE_FIELD] == true
 }
 
 /// A proposal ID: `msp_` and 32 lowercase hex digits.
@@ -271,6 +276,64 @@ pub fn validate_proposal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instructions_stay_short_and_keep_the_essentials() {
+        assert!(INSTRUCTIONS.len() <= 600, "{}", INSTRUCTIONS.len());
+        for needle in [
+            "setup script",
+            "get_machine_image_config",
+            "test_setup_script",
+            "propose_machine_image_config",
+            "secrets",
+            "zuse runtime",
+            "Rebuild",
+            "one draft",
+            "you never do",
+        ] {
+            assert!(INSTRUCTIONS.contains(needle), "{needle}");
+        }
+    }
+
+    #[test]
+    fn a_draft_is_pending_only_while_it_differs_from_the_saved_config() {
+        let mut view: ProposalView = serde_json::from_value(serde_json::json!({
+            "proposal": {"proposalId":"msp_x","chatId":"c","baseRevision":1,
+                "currentSetupScript":"true","setupScript":"true\n",
+                "currentRepositories":["github.com/a/b"],"repositories":["github.com/a/b"],
+                "state":"proposed","createdAt":1},
+            "machine": {"revision":1,"recipe":{"setupScript":"true"},"createdAt":0,"imageState":"ready"}
+        }))
+        .unwrap();
+        assert!(!view.draft_pending(), "same script and repositories");
+        view.proposal.repositories.push("github.com/c/d".into());
+        assert!(view.draft_pending());
+        view.proposal.repositories.pop();
+        view.proposal.setup_script = "sudo apt-get install -y jq".into();
+        assert!(view.draft_pending());
+        view.machine.recipe.setup_script = "sudo apt-get install -y jq".into();
+        assert!(!view.draft_pending(), "saved since");
+        view.machine.recipe.setup_script = "true".into();
+        for state in ["applied", "discarded", "superseded"] {
+            view.proposal.state = state.into();
+            assert!(!view.draft_pending(), "{state}");
+        }
+    }
+
+    #[test]
+    fn workspace_summaries_mark_setup_chats_and_default_to_normal() {
+        let summary = serde_json::json!({"workspaceId":"w","machineSetup":true});
+        let wire: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
+        assert!(is_setup_workspace(&wire));
+        for other in [
+            serde_json::json!({"workspaceId":"w"}),
+            serde_json::json!({"workspaceId":"w","machineSetup":false}),
+            serde_json::json!({"workspaceId":"w","machineSetup":"yes"}),
+        ] {
+            assert!(!is_setup_workspace(&other), "{other}");
+        }
+    }
 
     #[test]
     fn repositories_normalize_to_one_identity() {

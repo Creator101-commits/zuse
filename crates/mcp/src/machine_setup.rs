@@ -30,10 +30,10 @@ pub fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: PROPOSE,
-            description: "Propose a new machine image configuration for the user to review. Pass the COMPLETE setup script (it replaces the current one) and the COMPLETE list of repositories the image should carry. The user sees the change in this chat with Apply & rebuild and Discard; applying saves it and rebuilds the image, and the current image keeps serving until the new one is verified. Test the script with test_setup_script first. Never include secrets. Returns the proposal id; don't describe the card.",
+            description: "Update this setup chat's draft of the machine image configuration. Pass the COMPLETE setup script (it replaces the current one) and the COMPLETE list of repositories the image should carry; each call replaces the previous draft. Test the script with test_setup_script first and call this after each tested change. The user rebuilds from the draft when they are done; never ask them to apply each change. Never include secrets. Returns the proposal id; don't describe the draft row.",
             input_schema: json!({"type":"object","additionalProperties":false,"required":["setup_script","repositories"],"properties":{
-                "setup_script":{"type":"string","maxLength":65536,"description":"The full bash setup script: idempotent and non-interactive."},
-                "repositories":{"type":"array","maxItems":zuse_protocol::machine_setup::MAX_REPOSITORIES,"items":{"type":"string"},"description":"Every repository the image should carry, as github.com/owner/name. Omitting a current one removes it."},
+                "setup_script":{"type":"string","maxLength":65536,"description":"The full bash setup script. It runs once per image build as zuse with sudo, so make it idempotent and non-interactive (set -euo pipefail, apt-get install -y, DEBIAN_FRONTEND=noninteractive, command -v checks) and put user tools on PATH for login shells via /etc/profile.d."},
+                "repositories":{"type":"array","maxItems":zuse_protocol::machine_setup::MAX_REPOSITORIES,"items":{"type":"string"},"description":"Every repository the image should carry, as github.com/owner/name. Omitting a current one removes it; add only ones the user asks for."},
                 "notes":{"type":"string","maxLength":zuse_protocol::machine_setup::MAX_NOTES,"description":"One or two sentences for the user: what changes and why."}
             }}),
         },
@@ -41,7 +41,7 @@ pub fn definitions() -> Vec<ToolDef> {
             name: TEST,
             description: "Run a setup script on this setup computer with bash -euo pipefail, as the image build would, and wait for it. Returns the exit code, whether it timed out, and the end of its combined output (secrets redacted). Changes it makes stay on this computer only; the image changes only when the user applies a proposal.",
             input_schema: json!({"type":"object","additionalProperties":false,"required":["setup_script"],"properties":{
-                "setup_script":{"type":"string","maxLength":65536},
+                "setup_script":{"type":"string","maxLength":65536,"description":"The complete script you plan to propose."},
                 "timeout_seconds":{"type":"integer","minimum":1,"maximum":MAX_TEST_TIMEOUT_SECS,"default":DEFAULT_TEST_TIMEOUT_SECS}
             }}),
         },

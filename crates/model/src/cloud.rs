@@ -92,6 +92,11 @@ pub struct Workspace {
         skip_serializing_if = "Option::is_none"
     )]
     pub archive_status: Option<zuse_protocol::cloud::CloudArchiveStatus>,
+    /// A setup chat: it can change the account's machine image
+    /// (`zuse_protocol::machine_setup::WORKSPACE_FIELD`). Older servers
+    /// leave it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub machine_setup: bool,
 }
 fn read_archive_status<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -303,7 +308,24 @@ mod tests {
             rpc_protocol: Some("zuse-rpc-v1".into()),
             local_mirror_cleanup: None,
             archive_status: None,
+            machine_setup: false,
         }
+    }
+    #[test]
+    fn setup_chats_keep_their_mark_through_the_engine_and_others_omit_it() {
+        let mut wire = serde_json::to_value(workspace("setup")).unwrap();
+        assert!(
+            wire.get(zuse_protocol::machine_setup::WORKSPACE_FIELD)
+                .is_none()
+        );
+        // An older server's row reads as a normal chat.
+        let read: Workspace = serde_json::from_value(wire.clone()).unwrap();
+        assert!(!read.machine_setup);
+        wire[zuse_protocol::machine_setup::WORKSPACE_FIELD] = serde_json::json!(true);
+        let read: Workspace = serde_json::from_value(wire).unwrap();
+        assert!(read.machine_setup);
+        let forwarded = serde_json::to_value(read).unwrap();
+        assert!(zuse_protocol::machine_setup::is_setup_workspace(&forwarded));
     }
     #[test]
     fn workspace_list_round_trip_preserves_project_grouping_and_sort_metadata() {

@@ -391,7 +391,7 @@ mod tests {
         assert!(
             delivery
                 .instructions
-                .starts_with("Keep commits small.\n\n# You are")
+                .starts_with("Keep commits small.\n\n# Setup chat")
         );
         let long = MachineDelivery {
             revision: 1,

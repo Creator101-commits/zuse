@@ -155,6 +155,7 @@ pub(super) fn phase_copy(phase: &str) -> &'static str {
     match phase {
         "allocate" => "Starting a build machine",
         "setup" => "Running your setup script",
+        "repositories" => "Adding repositories",
         "sanitize" => "Removing credentials and history",
         "capture" | "retire-builder" => "Saving the image",
         "verify" | "retire-verifier" => "Checking the image boots",
@@ -688,6 +689,7 @@ pub(super) fn build_fraction(phase: &str) -> f32 {
     match phase {
         "allocate" => 0.1,
         "setup" => 0.35,
+        "repositories" => 0.5,
         "sanitize" => 0.6,
         "capture" | "retire-builder" => 0.75,
         "verify" | "retire-verifier" => 0.88,
@@ -709,7 +711,13 @@ mod tests {
         assert_eq!(image_tone("none"), Tone::Neutral);
         assert_eq!(image_copy("none").0, "Standard machine");
         let phases = [
-            "allocate", "setup", "sanitize", "capture", "verify", "publish",
+            "allocate",
+            "setup",
+            "repositories",
+            "sanitize",
+            "capture",
+            "verify",
+            "publish",
         ];
         let fractions: Vec<f32> = phases.iter().map(|p| build_fraction(p)).collect();
         assert!(fractions.windows(2).all(|w| w[0] < w[1]));

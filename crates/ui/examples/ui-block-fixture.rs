@@ -55,38 +55,58 @@ const SETUP_BEFORE: &str =
     "set -euo pipefail\nsudo apt-get update\nsudo apt-get install -y ripgrep jq\nnpm i -g pnpm\n";
 const SETUP_AFTER: &str = "set -euo pipefail\nsudo apt-get update\nsudo apt-get install -y ripgrep jq build-essential pkg-config libssl-dev\nnpm i -g pnpm\n# Rust for the API service\ncommand -v cargo || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal\necho 'export PATH=\"$HOME/.cargo/bin:$PATH\"' | sudo tee /etc/profile.d/cargo.sh\n# Bun for the web app\ncommand -v bun || curl -fsSL https://bun.sh/install | bash\n";
 
-/// A setup chat's turn: the agent reads the image configuration, tests a
-/// script on its computer and proposes the change as a live card.
+const SETUP_FIRST: &str = "msp_6b1e0d4c2a9f47e38d5c1b0a9e8f7d61";
+const SETUP_FIRST_SCRIPT: &str = "set -euo pipefail\nsudo apt-get update\nsudo apt-get install -y ripgrep jq build-essential pkg-config libssl-dev\nnpm i -g pnpm\n# Rust for the API service\ncommand -v cargo || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal\n";
+
+/// A setup chat over two turns: the agent updates the draft after each
+/// tested change, then the user asks to rebuild.
 fn machine_setup_turn(device: &str) -> serde_json::Value {
     let mcp = |tool: &str, input: serde_json::Value| ToolCall::Mcp {
         server: "zuse".into(),
         tool: tool.into(),
         input: Some(input),
     };
-    let spec = format!("root = MachineImageProposal(\"{SETUP_PROPOSAL}\")");
+    let spec = |id: &str| format!("root = MachineImageProposal(\"{id}\")");
     json!([
         {"id": "u1", "role": "user", "createdAt": 1788900000000_i64, "deviceId": device,
-         "parts": [{"id": "t", "kind": "text", "text": "Install Rust and bun, and add acme/api to my image."}]},
+         "parts": [{"id": "t", "kind": "text", "text": "Install Rust on my image."}]},
         {"id": "a1", "role": "assistant", "createdAt": 1788900001000_i64, "deviceId": device,
-         "status": "complete", "durationMs": 214_000,
+         "status": "complete", "durationMs": 132_000,
          "parts": [
             tool("t1", mcp("get_machine_image_config", json!({})), "{\"revision\":4}"),
-            tool("t2", mcp("test_setup_script", json!({"setup_script": SETUP_AFTER})), "{\"succeeded\":true}"),
-            tool("t3", mcp("propose_machine_image_config", json!({"setup_script": SETUP_AFTER, "repositories": ["github.com/acme/web", "github.com/acme/api"]})), "{\"ok\":true}"),
-            {"id": "p1", "kind": "text", "text": "The script ran cleanly here in 3 min 12 s. It adds Rust and bun, and acme/api joins your image."},
-            {"id": "ui1", "kind": "uiBlock", "spec": spec},
+            tool("t2", mcp("test_setup_script", json!({"setup_script": SETUP_FIRST_SCRIPT})), "{\"succeeded\":true}"),
+            tool("t3", mcp("propose_machine_image_config", json!({"setup_script": SETUP_FIRST_SCRIPT, "repositories": ["github.com/acme/web"]})), "{\"ok\":true}"),
+            {"id": "p1", "kind": "text", "text": "Rust installs cleanly here; the draft has it."},
+            {"id": "ui1", "kind": "uiBlock", "spec": spec(SETUP_FIRST)},
+         ]},
+        {"id": "u2", "role": "user", "createdAt": 1788900200000_i64, "deviceId": device,
+         "parts": [{"id": "t", "kind": "text", "text": "Also bun, and add acme/api."}]},
+        {"id": "a2", "role": "assistant", "createdAt": 1788900201000_i64, "deviceId": device,
+         "status": "complete", "durationMs": 82_000,
+         "parts": [
+            tool("t4", mcp("test_setup_script", json!({"setup_script": SETUP_AFTER})), "{\"succeeded\":true}"),
+            tool("t5", mcp("propose_machine_image_config", json!({"setup_script": SETUP_AFTER, "repositories": ["github.com/acme/web", "github.com/acme/api"]})), "{\"ok\":true}"),
+            {"id": "p2", "kind": "text", "text": "Added bun and acme/api to the draft. Press Rebuild when you're done."},
+            {"id": "ui2", "kind": "uiBlock", "spec": spec(SETUP_PROPOSAL)},
          ]},
     ])
 }
 
-/// The proposal the setup card shows: `proposed`, `building` or `ready`.
-fn machine_setup_view(stage: &str) -> zuse_protocol::machine_setup::ProposalView {
+/// The proposals the setup rows read, for `stage`: `draft` (two drafts,
+/// the newer one pending), `building`, `failed` or `ready`.
+fn machine_setup_views(stage: &str) -> Vec<zuse_protocol::machine_setup::ProposalView> {
+    let now = chrono::Utc::now().timestamp_millis();
     let image = match stage {
         "building" => {
-            json!({"state":"building","phase":"setup","reason":"manual","recipeRevision":5,"updatedAt":2})
+            json!({"state":"building","phase":"repositories","reason":"manual","recipeRevision":5,"startedAt":now - 150_000,"updatedAt":2})
+        }
+        "failed" => {
+            json!({"state":"failed","reason":"manual","recipeRevision":5,"startedAt":now - 200_000,"updatedAt":3,
+            "error":"user_image_setup_failed",
+            "logExcerpt":"Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease\nReading package lists...\nBuilding dependency tree...\nlibssl-dev is already the newest version.\ninfo: downloading installer\ninfo: profile set to 'minimal'\ninfo: default toolchain set to 'stable'\n  stable-x86_64-unknown-linux-gnu installed - rustc 1.91.0\n+ curl -fsSL https://bun.sh/install | bash\nerror: unzip is required to install bun\n[exit 1]"})
         }
         "ready" => {
-            json!({"state":"ready","reason":"manual","recipeRevision":5,"builtAt":1788900400000_i64,"updatedAt":3,
+            json!({"state":"ready","reason":"manual","recipeRevision":5,"startedAt":now - 260_000,"builtAt":now - 62_000,"updatedAt":3,
             "repositories":[{"repositoryIdentity":"github.com/acme/web","state":"baked","commit":"4be1c2d"},
                             {"repositoryIdentity":"github.com/acme/api","state":"baked","commit":"9ad03f1"}]})
         }
@@ -94,25 +114,43 @@ fn machine_setup_view(stage: &str) -> zuse_protocol::machine_setup::ProposalView
             json!({"state":"ready","reason":"recipe","recipeRevision":4,"builtAt":1788800000000_i64,"updatedAt":1})
         }
     };
-    let image_state = if stage == "building" {
-        "building"
-    } else {
-        "ready"
-    };
-    serde_json::from_value(json!({
-        "proposal": {
-            "proposalId": SETUP_PROPOSAL, "chatId": "ui-blocks", "baseRevision": 4,
-            "currentSetupScript": SETUP_BEFORE, "setupScript": SETUP_AFTER,
-            "currentRepositories": ["github.com/acme/web"],
-            "repositories": ["github.com/acme/web", "github.com/acme/api"],
-            "notes": "Adds Rust (rustup, minimal profile) and bun, with the build tools Rust crates need, and bakes acme/api.",
-            "state": if stage == "proposed" { "proposed" } else { "applied" },
-            "createdAt": 1788900001000_i64,
-        },
-        "machine": {"revision": if stage == "proposed" { 4 } else { 5 }, "recipe": {"setupScript": SETUP_BEFORE},
-            "createdAt": 1, "imageState": image_state, "image": image},
-    }))
-    .unwrap()
+    let applied = stage != "draft";
+    let image_state = image["state"].clone();
+    let saved = if applied { SETUP_AFTER } else { SETUP_BEFORE };
+    let view =
+        |id: &str, script: &str, repos: serde_json::Value, notes: &str, state: &str, at: i64| {
+            serde_json::from_value(json!({
+            "proposal": {
+                "proposalId": id, "chatId": "ui-blocks", "baseRevision": 4,
+                "currentSetupScript": SETUP_BEFORE, "setupScript": script,
+                "currentRepositories": ["github.com/acme/web"],
+                "repositories": repos, "notes": notes,
+                "state": state, "createdAt": at,
+                "appliedRevision": if state == "applied" { json!(5) } else { json!(null) },
+            },
+            "machine": {"revision": if applied { 5 } else { 4 }, "recipe": {"setupScript": saved},
+                "createdAt": 1, "imageState": image_state, "image": image},
+        }))
+        .unwrap()
+        };
+    vec![
+        view(
+            SETUP_FIRST,
+            SETUP_FIRST_SCRIPT,
+            json!(["github.com/acme/web"]),
+            "Adds Rust (rustup, minimal profile) with the build tools Rust crates need.",
+            "superseded",
+            1788900001000,
+        ),
+        view(
+            SETUP_PROPOSAL,
+            SETUP_AFTER,
+            json!(["github.com/acme/web", "github.com/acme/api"]),
+            "Adds bun and bakes acme/api.",
+            if applied { "applied" } else { "proposed" },
+            1788900201000,
+        ),
+    ]
 }
 
 /// A user message carrying a pull request context item, an image and a file
@@ -279,7 +317,8 @@ fn main() -> anyhow::Result<()> {
     // `--context-chips [--click x,y]`: the context/attachment chips above a
     // user bubble instead of the block gallery; the click opens a pill's card.
     let context_chips = std::env::args().any(|arg| arg == "--context-chips");
-    // `--machine-setup <proposed|building|ready>`: a setup chat's proposal card.
+    // `--machine-setup <draft|building|failed|ready>`: a setup chat's draft
+    // rows with the Rebuild bar, or its build card.
     let machine_setup = std::env::args()
         .skip_while(|arg| arg != "--machine-setup")
         .nth(1);
@@ -383,13 +422,49 @@ fn main() -> anyhow::Result<()> {
             cx.spawn(async move |cx| {
                 pause(cx, 800).await;
                 if let Some(stage) = &machine_setup {
-                    let view = machine_setup_view(stage);
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let seen: Vec<(&str, i64)> = match stage.as_str() {
+                        "building" => vec![("queued", now - 170_000), ("allocate", now - 150_000),
+                            ("setup", now - 118_000), ("repositories", now - 21_000)],
+                        "failed" => vec![("queued", now - 215_000), ("allocate", now - 200_000),
+                            ("setup", now - 171_000)],
+                        _ => vec![],
+                    };
+                    // The sidebar lists this account's chats; the setup one
+                    // wears its mark.
+                    state.update(cx, |s, cx| {
+                        s.apply_cloud_account(json!({"user":{"id":"owner"},"orgId":null}));
+                        let row = |id: &str, title: &str, at: i64, setup: bool| json!({
+                            "workspaceId": id, "projectId": "project_acme", "providerId": "boxd",
+                            "chatId": format!("{id}-thread"), "initialSessionId": format!("{id}-session"),
+                            "title": title, "branch": format!("cloud/{id}"), "state": "paused",
+                            "desiredState": "paused", "statusCode": "paused", "revision": 1,
+                            "rpcProtocol": "zuse-rpc-v1", "createdAt": at, "updatedAt": at,
+                            "machineSetup": setup,
+                        });
+                        s.fixture_cloud_sidebar(
+                            &json!({"accountId":"owner","organizationId":null,"ownerId":"owner","projects":[
+                                {"projectId":"project_acme","displayName":"acme/web",
+                                 "repositoryIdentity":"github.com/acme/web",
+                                 "repositoryUrl":"https://github.com/acme/web","canCreate":true}]}),
+                            &json!({"accountId":"owner","organizationId":null,"workspaces":[
+                                row("workspace_setup", "Install Rust and bun", now - 60_000, true),
+                                row("workspace_checkout", "Fix checkout rounding", now - 3_600_000, false),
+                            ]}),
+                        );
+                        cx.notify();
+                    });
                     cx.update(|cx| {
-                        machine_setup_cards::MachineSetupCards::fixture_seed(
-                            state.clone(),
-                            view,
-                            cx,
-                        )
+                        for view in machine_setup_views(stage) {
+                            let applied = view.proposal.state == "applied";
+                            machine_setup_cards::MachineSetupCards::fixture_seed_with(
+                                state.clone(),
+                                view,
+                                if applied { &seen } else { &[] },
+                                applied && stage == "failed",
+                                cx,
+                            )
+                        }
                     });
                     let entries = machine_setup_turn(&device);
                     state.update(cx, |s, cx| {
