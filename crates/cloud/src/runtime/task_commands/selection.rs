@@ -13,6 +13,24 @@ pub(super) fn from_run(run: &zuse_protocol::RunRequest) -> Option<wire::RunSelec
     })
 }
 impl RuntimeControl {
+    #[cfg(test)]
+    pub(in crate::runtime) async fn active_task_run_selection_for_test(
+        &self,
+        id: &str,
+        access: &Access,
+        session: &str,
+    ) -> Result<Option<wire::RunSelection>, ApiError> {
+        let mut tx = self.pool.begin().await?;
+        let workspace: Value = sqlx::query_scalar(
+            "SELECT to_jsonb(w) FROM api_cloud_workspaces w WHERE workspace_id=$1 AND account_id=$2",
+        )
+        .bind(id)
+        .bind(&access.owner_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        self.active_task_run_selection_tx(&mut tx, &workspace, session)
+            .await
+    }
     pub(super) async fn active_task_run_selection_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,

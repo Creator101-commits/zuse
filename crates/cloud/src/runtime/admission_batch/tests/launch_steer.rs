@@ -1,0 +1,184 @@
+//! Steering a queued message into a chat's launch turn, through the real
+//! creation preparation with the curated Claude catalog and the create body
+//! the desktop sends.
+use super::*;
+use zuse_protocol::cloud_task_commands as w;
+
+pub(super) async fn exercise(
+    control: &std::sync::Arc<RuntimeControl>,
+    pool: &PgPool,
+    access: &crate::access::Access,
+    master: &crate::crypto::MasterKey,
+    mut actual: Value,
+    now: i64,
+) {
+    let id = "launch-steer";
+    let sid = "session:launch-steer";
+    let (_, wrapped) = master.create_transcript_key(&access.owner_id, id).unwrap();
+    actual["wrappedTranscriptKey"] = json!(wrapped);
+    let config = &mut actual["requestConfig"];
+    config["runtimeRpcProtocol"] = json!(zuse_protocol::cloud_gateway::RUST_RPC);
+    config["rustCommandMailboxEnabled"] = json!(true);
+    // The desktop's create body names the agent by its harness id.
+    config["agent"] = json!("claude-code");
+    config["agentConnectionId"] = json!("connection");
+    config["agentConnectionOwnerId"] = json!(access.owner_id);
+    config["rustActorId"] = json!(access.actor.account_id);
+    let row = json!({"workspace_id":id,"account_id":access.owner_id,"chat_id":"chat:launch-steer","initial_session_id":sid,"wrapped_transcript_key":wrapped,"state":"provisioning","desired_state":"ready","request_config":config});
+    let release = json!({"manifest":{"commandAdmission":{"managedAgentVersion":1}},"harnesses":[{"agent":"claude","catalog":crate::model_catalog::claude_code()}]});
+    // The create body as the desktop sends it for Opus 5.5 at Medium with no
+    // option changed: creation keeps only what was sent (no modelOptions).
+    let intent = json!({"commandId":format!("launch:{id}"),"turnId":format!("turn:{id}"),"runtimeMode":"approval-required","model":"claude-opus-5-5","reasoning":"medium","firstMessage":"Build the feature","title":"Launch steer fixture","attachments":[]});
+    actual["commandId"] = json!(format!("launch:{id}"));
+    actual["turnId"] = json!(format!("turn:{id}"));
+    actual["initialTaskCommand"] = serde_json::to_value(
+        control
+            .prepare_initial_task_command(&row, access, &intent, &release, now)
+            .unwrap(),
+    )
+    .unwrap();
+    sqlx::query_scalar::<_, Value>(WRITE_V2.as_str())
+        .bind(actual)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    // The launch turn is running on the computer.
+    sqlx::query("UPDATE zuse_rust_task_command_execution SET state='running',turn_id='launch-turn' WHERE workspace_id=$1 AND command_id=$2").bind(id).bind(format!("launch:{id}")).execute(pool).await.unwrap();
+    sqlx::query("UPDATE zuse_rust_mailbox_commands SET state='applied',ever_leased=true WHERE workspace_id=$1").bind(id).execute(pool).await.unwrap();
+
+    let launch = control
+        .active_task_run_selection_for_test(id, access, sid)
+        .await
+        .unwrap()
+        .expect("the launch turn's selection");
+    // The desktop's queued selection for the same, unchanged choice: the
+    // catalog-resolved model, the picker's reasoning and option defaults, and
+    // the access mode now shown in the composer.
+    let unchanged = |edit: &dyn Fn(&mut w::RunSelection)| {
+        let mut selection = w::RunSelection {
+            harness: zuse_protocol::HarnessId::ClaudeCode,
+            model: "claude-opus-5-5".into(),
+            reasoning: Some(zuse_protocol::ReasoningLevel::Medium),
+            model_options: Default::default(),
+            sandbox: zuse_protocol::SandboxLevel::WorkspaceWrite,
+        };
+        edit(&mut selection);
+        selection
+    };
+    assert_eq!(launch, unchanged(&|_| {}), "the launch run's own selection");
+    let mut index = 0;
+    let mut steer = |selection: w::RunSelection| {
+        index += 1;
+        let q = format!("launch-steer-{index}");
+        let req = |cid: String, action: w::Action| w::Request {
+            command_id: cid,
+            session_id: sid.into(),
+            action,
+            wake: w::WakePolicy::PreserveSleep,
+        };
+        let queue = req(
+            format!("queue-{q}"),
+            w::Action::Queue {
+                queue_id: q.clone(),
+                message_id: format!("mid-{q}"),
+                input: w::Input {
+                    text: "keep going".into(),
+                    run_selection: Some(selection),
+                    attachments: vec![],
+                    computer_files: vec![],
+                    file_refs: vec![],
+                    skill_refs: vec![],
+                    annotations: vec![],
+                    as_goal: false,
+                },
+                hold_for_turn_end: true,
+            },
+        );
+        let send = req(
+            format!("steer-{q}"),
+            w::Action::SteerNow {
+                queue_id: q.clone(),
+                revision: 1,
+                based_on: None,
+            },
+        );
+        let at = now + index as i64 * 10;
+        async move {
+            control
+                .task_command_submit(id, access, queue, at)
+                .await
+                .unwrap();
+            let result = control
+                .task_command_submit(id, access, send, at + 1)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.code);
+            if result.is_err() {
+                control
+                    .task_command_submit(
+                        id,
+                        access,
+                        req(
+                            format!("delete-{q}"),
+                            w::Action::Delete {
+                                queue_id: q,
+                                revision: 1,
+                                lease_id: None,
+                            },
+                        ),
+                        at + 2,
+                    )
+                    .await
+                    .unwrap();
+            }
+            result
+        }
+    };
+    use zuse_protocol::{ReasoningLevel, SandboxLevel};
+    // Every spelling of the same choice steers into the running turn.
+    for (case, selection) in [
+        ("identical", unchanged(&|_| {})),
+        ("alias", unchanged(&|s| s.model = "opus".into())),
+        (
+            "explicit defaults",
+            unchanged(&|s| {
+                s.model_options
+                    .insert("contextWindow".into(), json!("200k"));
+                s.model_options.insert("fastMode".into(), json!("off"));
+            }),
+        ),
+        (
+            "access mode for the next run",
+            unchanged(&|s| s.sandbox = SandboxLevel::DangerFullAccess),
+        ),
+    ] {
+        assert_eq!(steer(selection).await, Ok(()), "{case} must steer");
+    }
+    // A genuinely different model, reasoning, option or agent stays queued.
+    for (case, selection) in [
+        ("model", unchanged(&|s| s.model = "claude-sonnet-5".into())),
+        (
+            "reasoning",
+            unchanged(&|s| s.reasoning = Some(ReasoningLevel::High)),
+        ),
+        (
+            "option",
+            unchanged(&|s| {
+                s.model_options.insert("contextWindow".into(), json!("1m"));
+            }),
+        ),
+        (
+            "agent",
+            unchanged(&|s| {
+                s.harness = zuse_protocol::HarnessId::Codex;
+                s.model = "gpt-6.1-sol".into();
+            }),
+        ),
+    ] {
+        assert_eq!(
+            steer(selection).await,
+            Err("cloud_task_steer_selection_changed"),
+            "{case} change must not steer"
+        );
+    }
+}

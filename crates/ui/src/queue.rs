@@ -52,6 +52,57 @@ fn queue_mutation_acknowledged(method: &str, reply: &serde_json::Value) -> bool 
     reply.get(field).and_then(serde_json::Value::as_bool) == Some(true)
 }
 
+/// The server kept a message queued rather than steer it into the running
+/// turn, because it chose other agent settings than that turn.
+fn steer_kept_queued(error: &str) -> bool {
+    error.contains("This queued message uses different agent settings")
+}
+
+/// Whether the "sends after this turn" note still describes `hint`: its chat
+/// is in front, its turn is still running and the message is still queued.
+fn queued_after_turn_visible<'a>(
+    hint: Option<&(String, String)>,
+    selected_chat: Option<&str>,
+    live: bool,
+    mut queued: impl Iterator<Item = &'a str>,
+) -> bool {
+    hint.is_some_and(|(chat, id)| {
+        live && selected_chat == Some(chat.as_str()) && queued.any(|row| row == id)
+    })
+}
+
+impl Composer {
+    /// A quiet tray note for a message the running turn could not take: it
+    /// stays queued and sends after this turn.
+    pub(crate) fn queued_after_turn_row(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::composer::tray::TrayPill> {
+        let state = self.state.read(cx);
+        if !queued_after_turn_visible(
+            self.queued_after_turn.as_ref(),
+            state.selected_chat.as_deref(),
+            self.run_live(cx),
+            // A row being edited or reviewed does not send by itself.
+            state
+                .queue
+                .iter()
+                .filter(|row| {
+                    row.delivery_gate.is_none()
+                        && self.editing_queued.as_deref() != Some(row.id.as_str())
+                })
+                .map(|row| row.id.as_str()),
+        ) {
+            return None;
+        }
+        Some(
+            crate::composer::tray::TrayPill::new("queued-after-turn", "Sends after this turn")
+                .subtitle("It uses other agent settings than the running turn.")
+                .glyph(icons::CLOCK_CIRCLE),
+        )
+    }
+}
+
 fn queue_action_failure_message(error: &str, fallback: &str) -> String {
     if error.contains("This queued message uses different agent settings") {
         "This message is still queued. Stop the current turn and use Send now to change its agent or model, or let it run afterward.".into()
@@ -2353,8 +2404,27 @@ impl Composer {
                                 cx.notify();
                             });
                         }
-                        composer.failure =
-                            Some(queue_action_failure_message(&err.to_string(), failure).into());
+                        let error = err.to_string();
+                        if method == methods::STEER_QUEUED_MESSAGE_NOW
+                            && steer_kept_queued(&error)
+                            && let Some(id) = &pending_message
+                        {
+                            // It chose other agent settings than the running
+                            // turn: it stays queued and sends when the turn
+                            // ends. A quiet note, not a failure.
+                            composer.queued_after_turn = Some((chat_id.clone(), id.clone()));
+                            // An earlier failure of this same delivery is superseded.
+                            if composer.failure.as_ref().is_some_and(|shown| {
+                                let shown = shown.to_string();
+                                shown == failure
+                                    || shown == queue_action_failure_message(&error, failure)
+                            }) {
+                                composer.failure = None;
+                            }
+                        } else {
+                            composer.failure =
+                                Some(queue_action_failure_message(&error, failure).into());
+                        }
                         composer
                             .state
                             .update(cx, |state, cx| state.refresh_selected_queue(cx));
@@ -2376,8 +2446,45 @@ mod tests {
         PANEL_PAD_TOP, QueuePrimaryAction, ROW_SLOT, available_queue_primary_action,
         latest_queued_message, one_line, queue_action_failure_message, queue_action_needs_host,
         queue_drag_offsets, queue_drop_index, queue_latest_shortcut_visible, queue_lifted_top,
-        queue_mutation_acknowledged, queue_visible_text, visible_queue_rows,
+        queue_mutation_acknowledged, queue_visible_text, queued_after_turn_visible,
+        steer_kept_queued, visible_queue_rows,
     };
+
+    #[test]
+    fn a_steer_kept_queued_is_a_quiet_note_while_its_turn_runs() {
+        let refusal = zuse_rpc::RpcError::Failed("This queued message uses different agent settings, or the active settings could not be verified. It is still queued. Stop the current turn and use Send now, or let it run afterward.".into());
+        assert!(steer_kept_queued(&refusal.to_string()));
+        assert!(!steer_kept_queued("The cloud action was not confirmed."));
+        let hint = ("chat".to_owned(), "queued".to_owned());
+        let rows = || ["other", "queued"].into_iter();
+        assert!(queued_after_turn_visible(
+            Some(&hint),
+            Some("chat"),
+            true,
+            rows()
+        ));
+        // It goes once the turn ends, the message leaves the queue, or
+        // another chat is in front.
+        assert!(!queued_after_turn_visible(
+            Some(&hint),
+            Some("chat"),
+            false,
+            rows()
+        ));
+        assert!(!queued_after_turn_visible(
+            Some(&hint),
+            Some("chat"),
+            true,
+            ["other"].into_iter()
+        ));
+        assert!(!queued_after_turn_visible(
+            Some(&hint),
+            Some("elsewhere"),
+            true,
+            rows()
+        ));
+        assert!(!queued_after_turn_visible(None, Some("chat"), true, rows()));
+    }
 
     #[test]
     fn selected_queue_steer_refusal_keeps_actionable_recovery_without_exposing_other_errors() {

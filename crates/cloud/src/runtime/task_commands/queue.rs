@@ -309,7 +309,14 @@ impl RuntimeControl {
                         let actual = self
                             .active_task_run_selection_tx(tx, workspace, session)
                             .await?;
-                        if actual.as_ref() != Some(selected) {
+                        // The same choice spelled differently (a model alias,
+                        // omitted defaults, another access mode for the next
+                        // run) steers; another agent or model does not.
+                        let (policy, _) = self.task_policy_tx(tx, workspace).await?;
+                        let steers = actual.as_ref().is_some_and(|actual| {
+                            selected.steers_into(actual, policy.catalog_for(&actual.harness).ok())
+                        });
+                        if !steers {
                             return Err(error("cloud_task_steer_selection_changed"));
                         }
                     }

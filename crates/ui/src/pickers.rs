@@ -211,14 +211,9 @@ fn selected_catalog_model<'a>(models: &'a [Model], selected: Option<&str>) -> Op
 /// `None` only for ladder-less models (e.g. Haiku's thinking toggle instead).
 pub fn default_reasoning(ladder: &[ReasoningLevel]) -> Option<ReasoningLevel> {
     // The recommended default is High (user-corrected — not X-High globally);
-    // fall to Medium then the ladder's first entry for shorter ladders.
-    if ladder.contains(&ReasoningLevel::High) {
-        return Some(ReasoningLevel::High);
-    }
-    if ladder.contains(&ReasoningLevel::Medium) {
-        return Some(ReasoningLevel::Medium);
-    }
-    ladder.first().copied()
+    // fall to Medium then the ladder's first entry for shorter ladders. The
+    // cloud server fills the same default when it compares choices.
+    zuse_protocol::default_reasoning(ladder)
 }
 
 /// Clamp a picked/remembered level to what the model actually offers: keep it
