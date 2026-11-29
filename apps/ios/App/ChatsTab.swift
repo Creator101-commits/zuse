@@ -64,10 +64,10 @@ struct ChatsListView: View {
       })
     let activity = workspace.zappers.chats.compactMapValues { $0.lastMessageAt }
     return ChatList.homeRows(
-      computerLabel: workspace.connectedComputer ?? "Computer", projectNames: names,
+      computerLabel: workspace.listedComputerName ?? "Computer", projectNames: names,
       sessions: workspace.listedSessions, archivedSessions: workspace.listedArchivedSessions,
       excludedChatIDs: excluded, lastActivity: activity,
-      includesComputerChats: !workspace.isCloudActive, cloudChats: workspace.cloudChats)
+      includesComputerChats: workspace.listsComputerChats, cloudChats: workspace.cloudChats)
   }
 
   var body: some View {

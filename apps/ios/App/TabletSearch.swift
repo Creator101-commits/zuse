@@ -178,7 +178,8 @@ import ZuseCore
         if !sessions.isEmpty || !clouds.isEmpty {
           group("Recent chats")
           let names = Dictionary(
-            workspace.listedProjects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+            workspace.listedProjects.map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first })
           ForEach(sessions.prefix(Self.recentLimit)) { session in
             sessionRow(session, project: names[session.projectId])
           }

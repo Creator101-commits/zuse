@@ -182,6 +182,12 @@ import ZuseCore
   var listedProjects: [ProjectRow] { parkedCatalog?.projects ?? projects }
   var listedSessions: [SessionRow] { parkedCatalog?.sessions ?? sessions }
   var listedArchivedSessions: [SessionRow] { parkedCatalog?.archived ?? archivedSessions }
+  /// Whether the list has computer chats to show: always, unless a cloud chat is the only place
+  /// connected (its own sessions are not computer chats).
+  var listsComputerChats: Bool { !(source?.isCloud ?? false) || parked != nil }
+  var listedComputerName: String? {
+    parkedCatalog.map { $0.name ?? $0.connection.displayName } ?? connectedComputer
+  }
   private var parkedCatalog: ParkedComputer? {
     if case .cloud = source { return parked }
     return nil
@@ -1911,7 +1917,8 @@ import ZuseCore
     loading = false
     healthySince = .now
     connectionState = "Connected"
-    ZuseTrace.log("connect", "back on \(connectedComputer ?? "computer"): reused its open connection")
+    let name = connectedComputer ?? "computer"
+    ZuseTrace.log("connect", "back on \(name): reused its open connection")
     let current = selection
     resumeProbeTask?.cancel()
     resumeProbeTask = Task {
