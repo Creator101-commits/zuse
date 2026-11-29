@@ -79,7 +79,8 @@ struct ChatsListView: View {
     let projects = ChatList.projectNames(all.filter { !$0.archived })
     List(selection: $selection) {
       if showsConnectionBanner {
-        ConnectionBanner(workspace: workspace).chatsRow(minHeight: 0).padding(.vertical, 4)
+        ConnectionBanner(workspace: workspace, pairAgain: connect).chatsRow(minHeight: 0)
+          .padding(.vertical, 4)
         if rows.isEmpty && !workspace.connectionIssue {
           LoadingRows(count: 5, tile: 18, circle: true).chatsRow(minHeight: 0).padding(.top, 10)
         }
@@ -649,6 +650,8 @@ private struct GitBranchShape: Shape {
 /// Connecting progress, or why the computer can't be reached, with a retry.
 struct ConnectionBanner: View {
   let workspace: WorkspaceModel
+  /// Opens pairing, offered when the computer's saved address no longer answers.
+  var pairAgain: (() -> Void)?
   private var connecting: Bool { !workspace.connectionIssue }
   var body: some View {
     HStack(alignment: .top, spacing: 10) {
@@ -672,8 +675,16 @@ struct ConnectionBanner: View {
       }
       Spacer(minLength: 4)
       if !connecting {
-        Button("Retry") { workspace.reconnect() }.font(.subheadline.weight(.medium))
-          .buttonStyle(.borderless).tint(AppTheme.accent)
+        VStack(alignment: .trailing, spacing: 8) {
+          if workspace.computerUnreachable, let pairAgain {
+            Button("Pair again", action: pairAgain).font(.subheadline.weight(.semibold))
+              .buttonStyle(.borderless).tint(AppTheme.accent)
+              .accessibilityIdentifier("connection-pair-again")
+          }
+          Button("Retry") { workspace.reconnect() }.font(.subheadline.weight(.medium))
+            .buttonStyle(.borderless)
+            .tint(workspace.computerUnreachable ? .secondary : AppTheme.accent)
+        }
       }
     }
     .padding(12).frame(maxWidth: .infinity, alignment: .leading)

@@ -79,10 +79,12 @@ public enum ConnectionProfiles {
   public static func saving(_ connection: RemoteConnection, in profiles: [RemoteConnection])
     -> [RemoteConnection]
   {
-    // Pairing the same SSH computer again replaces its older invitation.
+    // Pairing the same computer again (same SSH target, or the same engine at a new address
+    // after a network change) replaces its older invitation.
     var result = profiles.filter {
       $0.id != connection.id
         && (connection.ssh == nil || $0.ssh?.target != connection.ssh?.target)
+        && (connection.environmentID == nil || $0.environmentID != connection.environmentID)
     }
     result.insert(connection, at: 0)
     return result

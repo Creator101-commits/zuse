@@ -45,8 +45,16 @@ import ZuseCore
   }
   /// Set only when a failure outlasts automatic retries or needs the user; brief reconnects stay quiet.
   private(set) var connectionIssue = false
+  /// The paired computer answered on none of its known addresses: off, asleep, or on another
+  /// network, where pairing again from there gives the phone its new address.
+  private(set) var computerUnreachable = false
+  /// Set while an automatic retry tears its old attempt down, so the passing "Not connected"
+  /// doesn't hide a problem the user should still see.
+  private var restartingConnection = false
   private var connectionIssueTask: Task<Void, Never>?
   private func updateConnectionIssue() {
+    if connectionState == "Not connected" && restartingConnection { return }
+    if connectionState == "Connected" { computerUnreachable = false }
     switch connectionState {
     case "Connected", "Not connected", "Preview · offline":
       connectionIssueTask?.cancel()
@@ -626,8 +634,15 @@ import ZuseCore
     let retainedDraft = draft
     persistDraft(immediate: true)
     if let session = selectedSession { drafts[session.id] = draft }
+    restartingConnection = preserving
     disconnect()
+    restartingConnection = false
+    if !preserving { computerUnreachable = false }
     self.source = source
+    // Name the computer while it connects, before it describes itself.
+    if case .remote(let connection) = source, connectedComputer == nil {
+      connectedComputer = connection.displayName
+    }
     if let retainedSession {
       selectedSession = retainedSession
       transcript = retainedTranscript
@@ -849,6 +864,13 @@ import ZuseCore
         account.recordAuthenticationFailure(error)
         connectionState = "Offline · reconnecting"
         connectionProblem = error.localizedDescription
+        if (error as? ClientError)?.code == ClientError.computerUnreachable,
+          case .remote(let connection) = source
+        {
+          computerUnreachable = true
+          connectionProblem = Self.unreachableProblem(connection)
+          connectionIssue = true
+        }
         if let rpc { await rpc.close() }
         rpc = nil
         if let failure = error as? ClientError, failure.requiresUserAction {
@@ -1622,6 +1644,11 @@ import ZuseCore
   /// Starts the bounded deadline for a fresh connect. If the socket has not come up by then the
   /// attempt is torn down and resolved to a retryable state, then retried with backoff — a stuck
   /// route or an asleep computer can no longer leave the UI on "Connecting…" forever.
+  private static func unreachableProblem(_ connection: RemoteConnection) -> String {
+    let address = URLComponents(string: connection.address)?.host ?? "its saved address"
+    return "No answer at \(address). If it’s on another Wi‑Fi now, pair it again from there; "
+      + "if it’s asleep, wake it."
+  }
   private static func traceDescription(_ source: Source) -> String {
     switch source {
     case .remote(let connection):

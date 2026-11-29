@@ -72,6 +72,8 @@ public struct ClientError: LocalizedError, Sendable {
     self.code = code
   }
   public var errorDescription: String? { message }
+  /// A paired computer answered on none of its known addresses.
+  public static let computerUnreachable = "computer-unreachable"
   public var requiresUserAction: Bool {
     [
       "authentication-required", "access-unavailable", "protocol-incompatible", "identity-changed",

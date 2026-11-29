@@ -57,6 +57,8 @@ actor PairedTransport {
   private var starters: [CheckedContinuation<Void, Error>] = []
   private var deliveries: [Data] = []
   private var receiver: CheckedContinuation<Data, Error>?
+  /// Why the link gave up, when it says.
+  private var endedReason: String?
 
   init(
     link: String, session: URLSession, onRoute: (@Sendable (PairedRouteStatus) -> Void)? = nil
@@ -155,6 +157,7 @@ actor PairedTransport {
     }
     if let reason = result["ended"].string {
       ZuseTrace.log("link", "ended: \(reason)")
+      endedReason = reason
       handle = .null
       fail()
       return
@@ -245,7 +248,11 @@ actor PairedTransport {
     }
   }
   private func receive() async throws -> Data {
-    do { try await ensureStarted() } catch {
+    do { try await ensureStarted() } catch let error as ClientError
+      where error.code == ClientError.computerUnreachable
+    {
+      throw error
+    } catch {
       throw ClientError("Paired connection unavailable. Reconnect with a valid invitation.")
     }
     if !deliveries.isEmpty { return deliveries.removeFirst() }
@@ -261,7 +268,12 @@ actor PairedTransport {
     observer = nil
     wake?.cancel()
     for id in Array(sockets.keys) { discard(id) }
-    let error = ClientError("Paired connection closed.")
+    // No route answered: the computer is off, asleep or on another network, not a bad invitation.
+    let error =
+      endedReason == "unreachable"
+      ? ClientError(
+        "No answer from its saved address.", code: ClientError.computerUnreachable)
+      : ClientError("Paired connection closed.")
     let waiting = starters
     starters = []
     for starter in waiting { starter.resume(throwing: error) }
