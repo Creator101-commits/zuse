@@ -140,6 +140,10 @@ impl Drop for Cleanup {
     }
 }
 
+/// How a test run starts the script. The image build runs it under the same
+/// `umask 022`, so what a test leaves in `~/.codex` matches the image.
+const SCRIPT_SHELL: &str = "exec 2>&1; umask 022; exec bash -euo pipefail \"$0\"";
+
 /// Run `script` here and report how it went.
 pub async fn test_script(script: &str, timeout_seconds: Option<u64>) -> anyhow::Result<Value> {
     anyhow::ensure!(!script.trim().is_empty(), "setup_script is empty");
@@ -159,10 +163,11 @@ pub async fn test_script(script: &str, timeout_seconds: Option<u64>) -> anyhow::
     tokio::fs::write(&path, script).await?;
     let started = std::time::Instant::now();
     let mut command = tokio::process::Command::new("bash");
-    // One stream, in order, like the build log.
+    // One stream, in order, like the build log, and the build's umask:
+    // agents refuse profiles a group-writable umask would leave behind.
     command
         .arg("-c")
-        .arg("exec 2>&1; exec bash -euo pipefail \"$0\"")
+        .arg(SCRIPT_SHELL)
         .arg(&path)
         .env("DEBIAN_FRONTEND", "noninteractive")
         .stdin(std::process::Stdio::null())
@@ -246,6 +251,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unset["succeeded"], false, "-u catches unset variables");
+    }
+
+    #[tokio::test]
+    async fn a_test_run_uses_the_image_builds_umask() {
+        assert!(SCRIPT_SHELL.contains("umask 022; exec bash"));
+        let run = test_script("umask", Some(30)).await.unwrap();
+        assert_eq!(run["succeeded"], true);
+        assert_eq!(run["output"], "0022");
     }
 
     #[tokio::test]

@@ -322,6 +322,29 @@ pub enum Step {
     },
 }
 
+/// A setup script left an agent profile (`~/.codex`, `~/.claude`, ...) that
+/// an agent would refuse: not owned by the task user, writable by others or
+/// reached through a link. The guest helpers report it from sanitize and
+/// from the verifier's check, so such an image is never published.
+pub const AGENT_PROFILE_UNSAFE: &str = "user_image_agent_profile_unsafe";
+
+/// The failure for a guest receipt refusing an agent profile, with the
+/// guest's sentence naming it as the build log.
+pub(super) fn agent_profile_refusal(receipt: &Value, resources: Value) -> Option<Step> {
+    (receipt["error"] == AGENT_PROFILE_UNSAFE).then(|| Step::Failed {
+        code: AGENT_PROFILE_UNSAFE,
+        log: Some(
+            receipt["detail"]
+                .as_str()
+                .unwrap_or("Setup script left an agent profile unsafe.")
+                .chars()
+                .take(512)
+                .collect(),
+        ),
+        resources,
+    })
+}
+
 /// The ordered build phases. Cleanup and retirement are separate chains.
 /// `repositories` is run by the worker for every backend (see
 /// `UserImageBackend::builder_guest`); a backend's `setup` may advance

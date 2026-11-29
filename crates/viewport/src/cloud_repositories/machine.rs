@@ -180,6 +180,9 @@ pub(super) fn error_copy(code: &str) -> &'static str {
             "The setup script started Zuse's computer service. Don't start or restart zuse-runtime-supervisor."
         }
         "user_image_processes_running" => "Processes from the setup script would not stop.",
+        "user_image_agent_profile_unsafe" => {
+            "The setup script left an agent folder like ~/.codex unsafe, so agents would refuse it. Details are below."
+        }
         "user_image_verification_failed" | "user_image_fresh_boot_rejected" => {
             "The built image didn't pass its boot check, so it was not used."
         }
