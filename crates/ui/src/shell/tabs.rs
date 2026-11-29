@@ -1657,6 +1657,11 @@ impl Shell {
         } else {
             None
         };
+        let agent_usage = if !takeover && !on_canvas {
+            self.render_agent_usage(&theme, cx)
+        } else {
+            Vec::new()
+        };
         let inner = div()
             .size_full()
             .flex()
@@ -1689,6 +1694,7 @@ impl Shell {
                     .items_center()
                     .gap(px(4.))
                     .children(cloud_info)
+                    .children(agent_usage)
                     .children(open_in)
                     .children(session_info_toggle)
                     .children(terminal_toggle),

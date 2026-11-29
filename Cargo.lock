@@ -14784,6 +14784,7 @@ dependencies = [
  "zuse-providers",
  "zuse-rpc",
  "zuse-serve",
+ "zuse-usage",
 ]
 
 [[package]]

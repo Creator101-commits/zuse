@@ -62,6 +62,7 @@ import { PendingUserInputCard } from "~/components/messages/pending-user-input-c
 import { PlanReviewCard } from "~/components/messages/plan-review-card";
 import { TurnRow } from "~/components/messages/turn-row";
 import { ReviewChangesPill } from "~/components/review-changes-pill";
+import { AgentUsageButton } from "~/components/agent-usage";
 import { SessionActionsMenu } from "~/components/session-actions-menu";
 import { ThreadHeaderTitle } from "~/components/thread-header-title";
 import { GlassSurface } from "~/components/ui/glass-surface";
@@ -1137,6 +1138,12 @@ function ThreadScreen() {
 						/>
 					),
 					headerRight: () => (
+						<View className="flex-row items-center">
+							{options?.cloudWorkspaceId && <AgentUsageButton
+								machineId={options.cloudWorkspaceId}
+								chatId={normalizedSessionId}
+								activity={rawMessages.length}
+							/>}
 						<SessionActionsMenu
 							isPinned={isPinned}
 							onNewChat={() => router.push("/new-chat")}
@@ -1184,6 +1191,7 @@ function ThreadScreen() {
 							}
 							onArchive={onArchive}
 						/>
+						</View>
 					),
 				}}
 			/>

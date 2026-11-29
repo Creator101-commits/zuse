@@ -29,6 +29,7 @@ export const M = {
   CLOUD_AGENT_LOGIN: "CloudAgentLogin",
   CLOUD_AGENT_LOGIN_CANCEL: "CloudAgentLoginCancel",
   CLOUD_AGENT_LOGIN_STATUS: "CloudAgentLoginStatus",
+  CLOUD_AGENT_USAGE: "CloudAgentUsage",
   CLOUD_ALLOCATION_RETRY: "CloudAllocationRetry",
   CLOUD_ARCHIVE: "CloudArchive",
   CLOUD_BILLING_CAP: "CloudBillingSetCap",
@@ -294,6 +295,7 @@ export const M = {
   UPLOAD_CHUNK: "UploadChunk",
   UPLOAD_COMMIT: "UploadCommit",
   UPSERT_PROJECT_ACTION: "UpsertProjectAction",
+  USAGE_SUMMARY: "UsageSummary",
   VOICE_CAPABILITIES_V2: "VoiceCapabilitiesV2",
   WARM_WORKSPACE_SEARCH: "WarmWorkspaceSearch",
   WATCH_CHANGE_REQUEST: "WatchChangeRequest",
@@ -320,6 +322,7 @@ export const M = {
   WORKSPACE_SYNC_SNAPSHOT: "WorkspaceSyncSnapshot",
   WRITE_TERMINAL: "WriteTerminal",
   WRITE_WORKSPACE_FILE: "WriteWorkspaceFile",
+  ZAPPER_USAGE_SUMMARY: "ZapperUsageSummary",
 } as const
 
 export type Method = (typeof M)[keyof typeof M]
@@ -331,6 +334,7 @@ const RETRYABLE = new Set<string>([
   "CloudAccountStatus",
   "CloudAgentConnections",
   "CloudAgentLoginStatus",
+  "CloudAgentUsage",
   "CloudBillingEntitlements",
   "CloudBillingSummary",
   "CloudBillingUsage",
@@ -395,6 +399,7 @@ const RETRYABLE = new Set<string>([
   "SlackChatLink",
   "SlackConnections",
   "SubscribeTerminal",
+  "UsageSummary",
   "WatchChangeRequest",
   "WatchChatConfig",
   "WatchChats",
@@ -410,6 +415,7 @@ const RETRYABLE = new Set<string>([
   "ZapperEvents",
   "ZapperFiles",
   "ZapperIssue",
+  "ZapperUsageSummary",
   "ZotEvents",
   "ZotFiles",
   "ZotIssue",

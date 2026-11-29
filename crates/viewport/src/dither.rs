@@ -149,6 +149,63 @@ pub fn meter(fraction: f32, on: Hsla, off: Hsla) -> impl IntoElement {
     .inset_0()
 }
 
+/// One colour per ranked share (chat, model, machine), shared by its swatch,
+/// its meter and its run in a [`stack`]. Past the end, callers use muted ink.
+pub const SHARE_COLORS: [u32; 9] = [
+    0x5b9cf6, 0xe3a948, 0xe2789f, 0x5fc488, 0xb38af0, 0x7f86f2, 0xec8462, 0xa9c74f, 0x4fc6d8,
+];
+
+/// A stacked share bar: one dithered run per `(fraction, colour)` segment,
+/// each densest at its leading edge with a one-cell gap after it, then the
+/// sparse `off` track. Fills its positioned parent, like [`meter`].
+pub fn stack(segments: Vec<(f32, Hsla)>, off: Hsla) -> impl IntoElement {
+    const CELL: f32 = 2.0;
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let scale = window.scale_factor().max(1.0);
+            let snap = |value: gpui::Pixels| px((f32::from(value) * scale).round() / scale);
+            let origin = point(snap(bounds.origin.x), snap(bounds.origin.y));
+            let columns = (f32::from(bounds.size.width) / CELL) as usize;
+            let rows = (f32::from(bounds.size.height) / CELL) as usize;
+            let mut paint = |x: usize, y: usize, color: Hsla| {
+                let at = point(px(x as f32 * CELL), px(y as f32 * CELL));
+                window.paint_quad(gpui::fill(
+                    gpui::Bounds::new(origin + at, size(px(CELL), px(CELL))),
+                    color,
+                ));
+            };
+            let mut start = 0;
+            for (fraction, on) in &segments {
+                let span = lit_columns(*fraction, columns);
+                if span == 0 || start + span > columns {
+                    continue;
+                }
+                let run = span.saturating_sub(1).max(1);
+                for y in 0..rows {
+                    for x in 0..run {
+                        match meter_cell(x, y, run) {
+                            MeterCell::On => paint(start + x, y, *on),
+                            MeterCell::Faint => paint(start + x, y, on.opacity(0.25)),
+                            _ => {}
+                        }
+                    }
+                }
+                start += span;
+            }
+            for y in 0..rows {
+                for x in start..columns {
+                    if meter_cell(x, y, 0) == MeterCell::Track {
+                        paint(x, y, off);
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// Whether the point `(cx, cy)` falls inside a `width` x `height` box with
 /// `radius` corners.
 fn inside_rounded(cx: f32, cy: f32, width: f32, height: f32, radius: f32) -> bool {

@@ -2398,6 +2398,14 @@ impl Shell {
                                     .child(status),
                             ),
                     )
+                    .children(self.zapper_worker_usage(zapper, &id, cx).map(|cost| {
+                        div()
+                            .flex_none()
+                            .pr(px(18.))
+                            .text_size(px(11.))
+                            .text_color(theme.text_muted)
+                            .child(cost)
+                    }))
                     .child(actions)
                     .on_click(cx.listener(move |this, _, _, cx| this.open_chat(open.clone(), cx))),
             );
@@ -2505,6 +2513,10 @@ impl Shell {
                 .iter()
                 .find(|i| i.threads.contains(&id))
                 .map(|i| i.code());
+            let code = match (code, self.zapper_worker_usage(zapper, &id, cx)) {
+                (Some(code), Some(cost)) => Some(format!("{code}  ·  {cost}")),
+                (code, cost) => code.or(cost),
+            };
             let open = id.clone();
             group = group.child(list_row(
                 format!("zapper-finished-{id}"),

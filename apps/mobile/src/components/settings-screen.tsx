@@ -365,6 +365,11 @@ export default function SettingsScreen({
 								title="Computers"
 								onPress={() => setPage("computers")}
 							/>
+							{account && <ListRow
+								symbol="chart.bar"
+								title="Cloud usage"
+								onPress={() => router.push("/usage")}
+							/>}
 							<ListRow
 								symbol="archivebox.fill"
 								title="Archived chats"
