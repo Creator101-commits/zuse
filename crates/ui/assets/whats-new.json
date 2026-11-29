@@ -1,4 +1,31 @@
 {
+	"0.27.12": {
+		"summary": "Rebuild your machine image and watch it build",
+		"scene": "image-build",
+		"tint": "teal",
+		"highlights": [
+			{
+				"icon": "monitor",
+				"title": "One draft, one Rebuild",
+				"body": "A setup chat keeps one draft as the agent tests. Press Rebuild and follow each step live, or ask the agent to fix a failed one."
+			},
+			{
+				"icon": "activity",
+				"title": "What cloud agents cost",
+				"body": "The cost pill and the Usage page show spend by chat, machine, model and Zapper."
+			},
+			{
+				"icon": "globe",
+				"title": "Remote access over Tailscale",
+				"body": "Setup help in Settings, one link for home and away, and every new device waits for your approval."
+			},
+			{
+				"icon": "chat",
+				"title": "Quieter queued messages",
+				"body": "A queued message with the same choice no longer fails with Couldn't send. It says Sends after this turn."
+			}
+		]
+	},
 	"0.27.11": {
 		"summary": "Set up your cloud machine by asking an agent",
 		"scene": "machine-setup",
