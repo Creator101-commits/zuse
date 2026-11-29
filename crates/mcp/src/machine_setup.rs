@@ -179,13 +179,29 @@ fn profile_labels() -> Vec<String> {
 fn profile_warnings(home: &std::path::Path, uid: u32) -> Vec<String> {
     use std::os::unix::fs::MetadataExt;
     let mut warnings = Vec::new();
+    // Like the build's `no_symlink`: the folders above home are not links.
+    for ancestor in home.ancestors().skip(1) {
+        if std::fs::symlink_metadata(ancestor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            warnings.push(format!(
+                "WARNING: {} is a link. Agents refuse a profile reached through a link.",
+                ancestor.display()
+            ));
+        }
+    }
     for label in profile_labels() {
         let path = match label.strip_prefix("~/") {
             Some(rest) => home.join(rest),
             None => home.to_path_buf(),
         };
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                warnings.push(format!(
+                    "WARNING: {label} could not be checked. Agents need to reach and read it."
+                ));
+                continue;
+            }
         };
         let problem = if meta.file_type().is_symlink() {
             "is a link. Agents refuse a profile reached through a link"
@@ -346,7 +362,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        home
+        // The system temp folder may itself sit behind a link (macOS).
+        std::fs::canonicalize(&home).unwrap()
     }
 
     #[test]
@@ -411,6 +428,43 @@ mod tests {
         assert!(output.ends_with("no group or other write."));
         std::fs::set_permissions(home.join(".codex"), std::fs::Permissions::from_mode(0o700))
             .unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_folder_that_cannot_be_checked_is_reported_and_links_above_home_too() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home();
+        let uid = current_uid();
+        std::fs::create_dir_all(home.join(".config/grok")).unwrap();
+        std::fs::set_permissions(
+            home.join(".config/grok"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::set_permissions(home.join(".config"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        // A privileged test process reads past permissions; only check
+        // where the folder is really out of reach.
+        if std::fs::symlink_metadata(home.join(".config/grok")).is_err() {
+            assert_eq!(
+                profile_warnings(&home, uid),
+                ["WARNING: ~/.config/grok could not be checked. Agents need to reach and read it."]
+            );
+        }
+        std::fs::set_permissions(home.join(".config"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        assert!(profile_warnings(&home, uid).is_empty());
+        let link = home.join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        assert_eq!(
+            profile_warnings(&link.join("inner"), uid),
+            [format!(
+                "WARNING: {} is a link. Agents refuse a profile reached through a link.",
+                link.display()
+            )]
+        );
         std::fs::remove_dir_all(&home).unwrap();
     }
 
