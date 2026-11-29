@@ -32,8 +32,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Boat while it can start sandboxes, GitHub's ubuntu-24.04 when it refuses.
+  runner:
+    uses: ./.github/workflows/linux-runner.yml
+
   release:
-    runs-on: boat-large
+    needs: runner
+    runs-on: ${{ needs.runner.outputs.label }}
     # Pushes to main publish to staging; production is an explicit manual run.
     # Secrets are environment-scoped with the same names in both environments.
     environment: ${{ inputs.environment || 'staging' }}
