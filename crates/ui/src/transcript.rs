@@ -1660,7 +1660,9 @@ pub fn rows_for_entry(
             // Keep that call's running label and shimmer until it resolves.
             let live = streaming
                 && (last_ix == last_part_ix
-                    || tools.iter().any(|t| t.kind == ToolItemKind::Call && !t.resolved));
+                    || tools
+                        .iter()
+                        .any(|t| t.kind == ToolItemKind::Call && !t.resolved));
             rows.push(Row {
                 id: format!("{}#g{}", entry.id, group_ix).into(),
                 version: tool_fingerprint(&tools, live),
