@@ -19,6 +19,9 @@ public struct CloudChat: Codable, Identifiable, Sendable {
   public var branch: String? = nil
   /// When the workspace last had activity, in Unix milliseconds.
   public var lastActivityAt: Int? = nil
+  /// The repository as the cloud names it (`CloudProject.repositoryIdentity`, like
+  /// `github.com/acme/web`), from the projects list; nil when that couldn't load.
+  public var repositoryIdentity: String? = nil
   public var id: String { workspaceId + ":" + chatId }
   public var sessionID: String { activeSessionId ?? initialSessionId }
   /// The repository's name for display. Never the raw project id, which older catalogs (and
@@ -136,6 +139,11 @@ public struct CloudClient: Sendable {
     let names = Dictionary(
       (projects ?? []).map { ($0.projectId, $0.displayName) },
       uniquingKeysWith: { first, _ in first })
+    let identities = Dictionary(
+      (projects ?? []).compactMap { project in
+        project.repositoryIdentity.flatMap { $0.isEmpty ? nil : (project.projectId, $0) }
+      },
+      uniquingKeysWith: { first, _ in first })
     return try rows.filter { row in
       guard !["deleted", "deleting"].contains(row["state"].string ?? "") else { return false }
       let archived =
@@ -153,6 +161,7 @@ public struct CloudClient: Sendable {
       value["title"] = .string(row["title"].string ?? "Cloud chat")
       value["repositoryDisplayName"] = .string(repository ?? CloudChat.unknownRepository)
       value["runtimeState"] = .string(row["runtimeState"].string ?? "unknown")
+      value["repositoryIdentity"] = identities[projectID].map(JSONValue.string) ?? .null
       let branch = row["branch"].string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       value["branch"] = branch.isEmpty ? .null : .string(branch)
       // Unix milliseconds; anything else (an older server's date string) is dropped.
