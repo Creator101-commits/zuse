@@ -168,8 +168,8 @@ enum TabletMeasure {
 
     private static func shortcut(_ tab: AppTab) -> KeyEquivalent {
       switch tab {
-      case .zappers: return "1"
-      case .chats: return "2"
+      case .chats: return "1"
+      case .zappers: return "2"
       case .prs: return "3"
       case .more: return "4"
       case .search: return "f"

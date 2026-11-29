@@ -334,6 +334,13 @@ struct UnconfirmedZapperCommand: Identifiable, Equatable {
       loaded = false
       zappers = []
     }
+    /// `--home-preview`: when the sample chats last had a message, so the Chats list can order
+    /// and date them. Leaves whether the computer hosts Zappers alone.
+    func loadPreviewActivity(_ dates: [String: Date]) {
+      for (id, date) in dates where chats[id] == nil {
+        chats[id] = ZapperChatInfo(archived: false, lastMessageAt: date)
+      }
+    }
     func loadPreview(
       zappers: [Zapper], chats: [String: ZapperChatInfo],
       running: [String: ZapperRunStatus], files: [String: [ZapperFile]],

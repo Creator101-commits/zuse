@@ -40,7 +40,13 @@ extension CloudChat {
     if state == "archived" && ["paused", "ready"].contains(desiredState ?? "") {
       return "Restoring"
     }
-    return state.replacingOccurrences(of: "_", with: " ").capitalized
+    switch state {
+    case "queued", "provisioning": return "Starting"
+    case "setup": return "Setting up"
+    case "resuming": return "Waking"
+    case "failed": return "Failed to start"
+    default: return state.replacingOccurrences(of: "_", with: " ").capitalized
+    }
   }
   public var availableActions: [CloudWorkspaceAction] {
     if isTransitioning { return [] }

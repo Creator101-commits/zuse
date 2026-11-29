@@ -59,6 +59,14 @@
         projects.append(ProjectRow(id: "preview-website", name: "Website"))
       }
       if ProcessInfo.processInfo.arguments.contains("--zapper-preview") { loadZapperPreview() }
+      if ProcessInfo.processInfo.arguments.contains("--home-preview") {
+        // Minutes since each sample chat's last message, for the list's order and ages.
+        let ago = [
+          "preview-0": 4, "preview-1": 130, "preview-2": 1_500, "preview-3": 4_400,
+          "preview-4": 20_000, "preview-5": 55, "preview-archived": 30_000,
+        ]
+        zappers.loadPreviewActivity(ago.mapValues { Date(timeIntervalSinceNow: -60 * Double($0)) })
+      }
       selectedProject = projects.first
       let arguments = ProcessInfo.processInfo.arguments
       // Long transcripts use the legacy record shape, which older hosts still send.
@@ -210,11 +218,42 @@
     }
 
     /// Sample Zuse Cloud chats for `--cloud-chats-preview`, decoded through the same path as the
-    /// cloud API so they render exactly like live ones.
+    /// cloud API so they render exactly like live ones: workspace rows carry only a project id,
+    /// and the projects list names their repositories.
     static func previewCloudChats() -> [CloudChat] {
-      let json =
-        #"[{"workspaceId":"ws-1","projectId":"proj_web","chatId":"c1","initialSessionId":"s1","activeSessionId":"s1","title":"Ship the pricing page","repositoryDisplayName":"acme/web","state":"ready","desiredState":"ready","runtimeState":"running"},{"workspaceId":"ws-2","projectId":"proj_api","chatId":"c2","initialSessionId":"s2","activeSessionId":null,"title":"Investigate the webhook retries","repositoryDisplayName":"acme/api","state":"paused","desiredState":"ready","runtimeState":"paused"}]"#
-      return (try? JSONDecoder().decode([CloudChat].self, from: Data(json.utf8))) ?? []
+      let now = Int(Date().timeIntervalSince1970 * 1000)
+      func workspace(
+        _ id: String, project: String, title: String, branch: String?, state: String,
+        desired: String = "ready", minutesAgo: Int
+      ) -> JSONValue {
+        .object([
+          "workspaceId": .string("ws-" + id), "projectId": .string(project),
+          "chatId": .string("c-" + id), "initialSessionId": .string("s-" + id),
+          "title": .string(title), "branch": branch.map(JSONValue.string) ?? .null,
+          "state": .string(state), "desiredState": .string(desired),
+          "runtimeState": .string(state == "ready" ? "online" : "offline"),
+          "lastActivityAt": .number(Double(now - minutesAgo * 60_000)),
+        ])
+      }
+      let rows = [
+        workspace(
+          "1", project: "proj_web", title: "Ship the pricing page", branch: "pricing-refresh",
+          state: "ready", minutesAgo: 12),
+        workspace(
+          "2", project: "proj_api", title: "Investigate the webhook retries", branch: nil,
+          state: "paused", minutesAgo: 95),
+        workspace(
+          "3", project: "proj_web", title: "Tighten the signup form", branch: "signup-copy",
+          state: "paused", desired: "paused", minutesAgo: 2_900),
+        workspace(
+          "4", project: "proj_api", title: "Add rate limits to the public API",
+          branch: "rate-limits", state: "provisioning", minutesAgo: 2),
+      ]
+      let projects = try? JSONValue.array([
+        .object(["projectId": .string("proj_web"), "displayName": .string("acme/web")]),
+        .object(["projectId": .string("proj_api"), "displayName": .string("acme/api")]),
+      ]).decode([CloudProject].self)
+      return (try? CloudClient.chats(rows, projects: projects, scope: .all)) ?? []
     }
 
     /// Sample Zappers for `--zapper-preview`: one busy release coordinator and one paused one.

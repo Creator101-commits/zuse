@@ -64,11 +64,11 @@ struct ChatsListView: View {
 
   var body: some View {
     let all = chatRows
-    let rows: [ChatListRow] = {
+    let sections: [ChatListSection] = {
       switch view {
-      case .all: return ChatList.recent(all)
-      case .project(let name): return ChatList.recent(all, project: name)
-      case .archived: return ChatList.recent(all, archive: .archived)
+      case .all: return ChatList.sections(all)
+      case .project(let name): return ChatList.sections(all, project: name)
+      case .archived: return ChatList.sections(all, archive: .archived)
       }
     }()
     let sessionsByKey = Dictionary(
@@ -80,7 +80,7 @@ struct ChatsListView: View {
     List(selection: $selection) {
       if showsConnectionBanner {
         ConnectionBanner(workspace: workspace).chatsRow(minHeight: 0).padding(.vertical, 4)
-        if rows.isEmpty && !workspace.connectionIssue {
+        if sections.isEmpty && !workspace.connectionIssue {
           LoadingRows(count: 5, tile: 18, circle: true).chatsRow(minHeight: 0).padding(.top, 10)
         }
       }
@@ -90,31 +90,34 @@ struct ChatsListView: View {
       if let problem = workspace.cloudCatalogProblem {
         ChatsNotice(text: problem, icon: "cloud.bolt")
       }
-      ForEach(rows) { row in
-        if row.archived {
-          ArchivedChatRow(
-            title: row.title, cloud: row.isCloud, project: row.projectName,
-            busy: restoring(row, chat: cloudByKey[row.id])
-          ) { open in
-            restore(row, open: open)
-          }
-          .chatsRow()
-        } else if row.isCloud, let chat = cloudByKey[row.id] {
-          cloudRow(chat)
-        } else if let session = sessionsByKey[row.id] {
-          SessionListRow(
-            workspace: workspace, session: session, project: row.projectName,
-            selected: highlightsSelection && selection?.id == session.id
-          )
-          .swipeActions {
-            Button("Archive", systemImage: "archivebox") {
-              Task { await workspace.archiveChat(session) }
+      ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
+        ChatsSectionHeader(title: section.title, cloud: section.isCloud, first: index == 0)
+        ForEach(section.rows) { row in
+          if row.archived {
+            ArchivedChatRow(
+              title: row.title, cloud: row.isCloud, meta: row.meta(),
+              busy: restoring(row, chat: cloudByKey[row.id])
+            ) { open in
+              restore(row, open: open)
             }
-            .tint(.gray)
+            .chatsRow()
+          } else if row.isCloud, let chat = cloudByKey[row.id] {
+            cloudRow(chat, row: row)
+          } else if let session = sessionsByKey[row.id] {
+            SessionListRow(
+              workspace: workspace, session: session, meta: row.meta(),
+              selected: highlightsSelection && selection?.id == session.id
+            )
+            .swipeActions {
+              Button("Archive", systemImage: "archivebox") {
+                Task { await workspace.archiveChat(session) }
+              }
+              .tint(.gray)
+            }
           }
         }
       }
-      if rows.isEmpty { emptyState.chatsRow(minHeight: 0).padding(.top, 64) }
+      if sections.isEmpty { emptyState.chatsRow(minHeight: 0).padding(.top, 64) }
     }
     .listStyle(.plain)
     .environment(\.defaultMinListRowHeight, 32)
@@ -370,7 +373,7 @@ struct ChatsListView: View {
   // MARK: Cloud
 
   /// A cloud chat is an ordinary chat; only the dithered cloud says where it runs.
-  private func cloudRow(_ chat: CloudChat) -> some View {
+  private func cloudRow(_ chat: CloudChat, row: ChatListRow) -> some View {
     let busy = workspace.cloudRequestsBusy.contains(chat.workspaceId)
     let pending = workspace.pendingCloudActions[chat.workspaceId]
     return Button {
@@ -381,12 +384,7 @@ struct ChatsListView: View {
       }
     } label: {
       ChatRowLabel(
-        title: chat.title.isEmpty ? "Untitled chat" : chat.title,
-        meta: [
-          chat.repositoryDisplayName.isEmpty ? nil : chat.repositoryDisplayName,
-          pending.map { $0.title + " pending" }
-            ?? (chat.state == "ready" && !chat.isTransitioning ? "Cloud" : chat.statusLabel),
-        ].compactMap { $0 }.joined(separator: " · ")
+        title: row.title, meta: row.meta(status: pending.map { $0.title + " pending" })
       ) {
         if busy {
           ProgressView().controlSize(.mini)
@@ -453,6 +451,28 @@ struct ChatsListView: View {
 
 // MARK: - Rows
 
+/// A project's name over its chats; Zuse Cloud repositories carry the dithered cloud.
+private struct ChatsSectionHeader: View {
+  let title: String
+  let cloud: Bool
+  /// The first section sits right under the filter chips; later ones leave a gap above.
+  let first: Bool
+  @Environment(\.tabletLists) private var tablet
+  var body: some View {
+    HStack(spacing: 6) {
+      Text(title).font(.system(size: tablet ? 15 : 14, weight: .medium))
+        .foregroundStyle(.secondary).lineLimit(1)
+      if cloud { DitherCloudIcon(size: 14) }
+      Spacer(minLength: 0)
+    }
+    .padding(.top, first ? 2 : 14)
+    .chatsRow(minHeight: 30)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(cloud ? title + ", Zuse Cloud" : title)
+    .accessibilityAddTraits(.isHeader)
+  }
+}
+
 /// A chat row: where it runs, its title, then its project and age.
 struct ChatRowLabel<Leading: View, Trailing: View>: View {
   let title: String
@@ -494,15 +514,12 @@ extension ChatRowLabel where Trailing == EmptyView {
 private struct SessionListRow: View {
   let workspace: WorkspaceModel
   let session: SessionRow
-  let project: String?
+  /// The second line (`ChatListRow.meta`); the section header names the project.
+  let meta: String
   var selected = false
   private var context: String {
     (workspace.operationScope ?? "") + workspace.connectionState
       + workspace.account.generation.uuidString
-  }
-  private var meta: String {
-    let age = workspace.zappers.chats[session.id]?.lastMessageAt.map { CompactTime.label($0) }
-    return [project ?? "No project", age].compactMap { $0 }.joined(separator: " · ")
   }
   var body: some View {
     let info = workspace.gitState(for: session)
@@ -548,6 +565,8 @@ struct ArchivedChatRow: View {
   let title: String
   let cloud: Bool
   var project: String? = nil
+  /// Replaces the project-and-place line, for lists whose sections already name the project.
+  var meta: String? = nil
   let busy: Bool
   let restore: (Bool) -> Void
   var body: some View {
@@ -557,8 +576,9 @@ struct ArchivedChatRow: View {
     } label: {
       ChatRowLabel(
         title: title,
-        meta: [project, cloud ? "Cloud" : nil, "Archived"].compactMap { $0 }.joined(
-          separator: " · "), dimmed: true
+        meta: meta
+          ?? [project, cloud ? "Cloud" : nil, "Archived"].compactMap { $0 }.joined(
+            separator: " · "), dimmed: true
       ) {
         if busy {
           ProgressView().controlSize(.mini)

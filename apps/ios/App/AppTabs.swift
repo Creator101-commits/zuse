@@ -4,8 +4,9 @@ import ZuseCore
 /// The app's top-level tabs: the system tab bar on iPhone, a compact floating bar under
 /// full-width lists on iPad (`TabletShell`) and a sidebar on Mac.
 enum AppTab: String, Hashable, CaseIterable {
-  case zappers, chats, prs, more, search
-  /// `--tab=<zappers|chats|prs|more>` picks the first tab for screenshots.
+  /// In tab bar order: Chats first, then Zappers.
+  case chats, zappers, prs, more, search
+  /// `--tab=<chats|zappers|prs|more|search>` picks the first tab for screenshots.
   static var launchArgument: AppTab? {
     #if DEBUG
       for argument in ProcessInfo.processInfo.arguments where argument.hasPrefix("--tab=") {
@@ -105,7 +106,7 @@ struct SearchView: View {
           Button {
             openCloud(chat)
           } label: {
-            ChatRowLabel(title: chat.title, meta: chat.repositoryDisplayName) { DitherCloudIcon() }
+            ChatRowLabel(title: chat.title, meta: chat.summary()) { DitherCloudIcon() }
           }
           .buttonStyle(.plain).chatsRow()
         }
