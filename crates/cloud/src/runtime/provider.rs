@@ -282,7 +282,9 @@ impl AllocationProvider for RuntimeProvider {
                     "planSizeRepair",
                     self.provider.apply_size(machine, &self.size),
                 )
-                .await?;
+                .await
+                // The computer exists: a failed resize retries, never stops.
+                .map_err(|_| ProviderError::Unavailable)?;
             return Err(ProviderError::Unavailable);
         }
         if result.exit_code != 0 {
