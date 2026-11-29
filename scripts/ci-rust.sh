@@ -5,7 +5,8 @@ cd "$(dirname "$0")/.."
 
 suite=${1:?Usage: ci-rust.sh rust|native|cloud|cloud-compat}
 build=(--locked --profile ci)
-tests=(--locked --cargo-profile ci --profile ci --test-threads 16)
+# Large runners take 16 test threads; smaller ones pass CI_TEST_THREADS.
+tests=(--locked --cargo-profile ci --profile ci --test-threads "${CI_TEST_THREADS:-16}")
 case "$suite" in
   rust)
     packages=(zuse-analytics zuse-cli zuse-client zuse-commands zuse-control zuse-doc
