@@ -74,8 +74,6 @@ struct WorkspaceView: View {
   /// Where iPad's search close button returns to.
   @State private var tabBeforeSearch: AppTab = .zappers
   @State private var chatActions: ChatActionsTarget?
-  /// Until the user moves on, the chat restored at launch opens in the Chats tab.
-  @State private var opensRestoredChat = true
   /// The wide layout: the sidebar's place, the Zapper overview inspector, the open issue
   /// stack and the open settings page.
   @State private var section: ShellSection?
@@ -484,12 +482,9 @@ struct WorkspaceView: View {
       .onChange(of: workspace.selectedSession) { _, session in
         guard let session else { return }
         // Zapper conversations stay in the stack that opened them.
-        if workspace.zappers.keepsChat(session.id) {
-          opensRestoredChat = false
-          return
-        }
-        guard tab == .chats || newChat != nil || opensRestoredChat else { return }
-        opensRestoredChat = false
+        if workspace.zappers.keepsChat(session.id) { return }
+        // Only a chat the user asked for goes on screen; restores and reconnects stay put.
+        guard workspace.takeOpenRequest(for: session.id) || newChat != nil else { return }
         if selection?.id != session.id || newChat != nil { openChat(session) }
       }
       .onChange(of: chatsColumn) { _, column in
@@ -510,7 +505,6 @@ struct WorkspaceView: View {
         }
       }
       .onChange(of: tab) { old, new in
-        opensRestoredChat = false
         if new == .search && old != .search { tabBeforeSearch = old }
       }
       .onChange(of: section) { _, section in followSection(section) }
@@ -546,14 +540,12 @@ struct WorkspaceView: View {
     await cloud
     let launchTab = AppTab.launchArgument
     if let session = workspace.selectedSession, !workspace.zappers.keepsChat(session.id) {
-      opensRestoredChat = false
       selection = session
       chatsColumn = .detail
       if launchTab == nil { tab = .chats }
     }
     if let launchTab {
       tab = launchTab
-      opensRestoredChat = false
     }
     #if DEBUG
       let arguments = ProcessInfo.processInfo.arguments
@@ -757,20 +749,32 @@ struct WorkspaceView: View {
       Tab(value: AppTab.zappers) {
         zappersTab
       } label: {
-        Label("Zappers", image: AppIcon.zapper)
+        Label {
+          Text("Zappers")
+        } icon: {
+          TabIcon.asset(AppIcon.zapper)
+        }
       }
       .badge(needsYouCount)
       Tab(value: AppTab.chats) {
         chatsTab
       } label: {
-        Label("Chats", systemImage: "bubble.left.and.bubble.right")
-          .environment(\.symbolVariants, .none)
+        Label {
+          Text("Chats")
+        } icon: {
+          TabIcon.symbol("bubble.left.and.bubble.right")
+        }
+        .environment(\.symbolVariants, .none)
       }
       Tab(value: AppTab.prs) {
         PullRequestsTab(workspace: workspace, path: $pullRequestPath)
       } label: {
-        Label("Pull requests", image: AppIcon.pullRequest)
-          .environment(\.symbolVariants, .none)
+        Label {
+          Text("Pull requests")
+        } icon: {
+          TabIcon.asset(AppIcon.pullRequest)
+        }
+        .environment(\.symbolVariants, .none)
       }
       Tab(value: AppTab.more) {
         moreTab
@@ -800,11 +804,11 @@ struct WorkspaceView: View {
   /// Your picture once signed in (drawn in its own colours), the usual More glyph otherwise.
   @ViewBuilder private var moreTabIcon: some View {
     if workspace.account.signedIn, let url = workspace.account.pictureURL,
-      let picture = AccountPictureStore.shared.circularImage(for: url, size: 26)
+      let picture = AccountPictureStore.shared.circularImage(for: url, size: TabIcon.avatarSize)
     {
       Image(nativeImage: picture)
     } else {
-      Image(systemName: "ellipsis.circle")
+      TabIcon.symbol("ellipsis.circle")
     }
   }
 

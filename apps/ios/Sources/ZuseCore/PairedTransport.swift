@@ -86,6 +86,8 @@ actor PairedTransport {
       started = true
       var open: [String: JSONValue] = ["op": .string("linkOpen"), "link": .string(link)]
       if let store = PairedNetwork.routesDirectory { open["store"] = .string(store) }
+      ZuseTrace.log(
+        "link", "open invitation=\(ZuseTrace.redact(link)) savedRoutes=\(open["store"] != nil)")
       do {
         let result = try bridge.request(open)
         handle = result["handle"]
@@ -94,6 +96,7 @@ actor PairedTransport {
         }
         apply(result)
       } catch {
+        ZuseTrace.log("link", "linkOpen rejected by bridge: \(error)")
         fail()
         throw ClientError("Paired connection unavailable. Reconnect with a valid invitation.")
       }
@@ -101,14 +104,23 @@ actor PairedTransport {
     if connected { return }
     try await withCheckedThrowingContinuation { starters.append($0) }
   }
-  private func networkChanged() { request("linkNetworkChanged") }
+  private func networkChanged() {
+    ZuseTrace.log("link", "network changed → re-evaluating routes")
+    request("linkNetworkChanged")
+  }
 
   private func apply(_ result: JSONValue) {
     for entry in result["open"].array {
-      if let id = entry["socket"].int, let url = entry["url"].string { open(id, url) }
+      if let id = entry["socket"].int, let url = entry["url"].string {
+        ZuseTrace.log("link", "socket \(id) dial \(ZuseTrace.redact(url))")
+        open(id, url)
+      }
     }
     for entry in result["close"].array {
-      if let id = entry.int { discard(id) }
+      if let id = entry.int {
+        ZuseTrace.log("link", "socket \(id) closed by link")
+        discard(id)
+      }
     }
     for entry in result["write"].array {
       guard let id = entry["socket"].int else { continue }
@@ -131,13 +143,18 @@ actor PairedTransport {
           label: status["label"].string, rttMs: status["rttMs"].int,
           resumable: status["resumable"].bool))
     }
+    if result["connected"].bool, !connected {
+      ZuseTrace.log(
+        "link", "connected kind=\(status["kind"].string ?? "-") \(status["label"].string ?? "")")
+    }
     if result["connected"].bool {
       connected = true
       let waiting = starters
       starters = []
       for starter in waiting { starter.resume() }
     }
-    if result["ended"].string != nil {
+    if let reason = result["ended"].string {
+      ZuseTrace.log("link", "ended: \(reason)")
       handle = .null
       fail()
       return
@@ -172,6 +189,7 @@ actor PairedTransport {
           await self?.received(id, record)
         }
       } catch {
+        ZuseTrace.log("link", "socket \(id) failed: \(error.localizedDescription)")
         await self?.socketClosed(id)
       }
     }
@@ -237,6 +255,7 @@ actor PairedTransport {
 
   private func fail() {
     guard !closed else { return }
+    ZuseTrace.log("link", "closed (starters waiting: \(starters.count))")
     closed = true
     if let observer { PairedNetwork.remove(observer) }
     observer = nil

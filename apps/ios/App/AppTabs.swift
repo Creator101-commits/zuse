@@ -180,6 +180,42 @@ extension View {
 
 /// The iPhone tab bar as iOS draws it: it shrinks while you scroll down, and on Chats it carries
 /// an "Ask anything" accessory that opens a new chat, the way Music carries its player.
+/// Tab bar glyphs drawn at a fixed size. The system tab bar scales vector assets and symbols
+/// up to its own icon size but draws a bitmap at its point size, so each glyph is rendered once
+/// as a template bitmap. Labels keep the system size.
+enum TabIcon {
+  static let assetHeight: CGFloat = 19
+  static let symbolPointSize: CGFloat = 16
+  static let avatarSize: CGFloat = 22
+
+  static func asset(_ name: String) -> Image {
+    #if os(iOS)
+      guard let source = UIImage(named: name), source.size.height > 0 else { return Image(name) }
+      let height = assetHeight
+      let size = CGSize(width: height * source.size.width / source.size.height, height: height)
+      let drawn = UIGraphicsImageRenderer(size: size).image { _ in
+        source.draw(in: CGRect(origin: .zero, size: size))
+      }
+      return Image(uiImage: drawn.withRenderingMode(.alwaysTemplate))
+    #else
+      return Image(name)
+    #endif
+  }
+
+  static func symbol(_ name: String) -> Image {
+    #if os(iOS)
+      let configuration = UIImage.SymbolConfiguration(pointSize: symbolPointSize, weight: .regular)
+      guard let source = UIImage(systemName: name, withConfiguration: configuration) else {
+        return Image(systemName: name)
+      }
+      let drawn = UIGraphicsImageRenderer(size: source.size).image { _ in source.draw(at: .zero) }
+      return Image(uiImage: drawn.withRenderingMode(.alwaysTemplate))
+    #else
+      return Image(systemName: name)
+    #endif
+  }
+}
+
 enum NativeTabBar {
   /// iOS 26.1 and later host the Chats ask row in the tab bar; earlier systems keep it under
   /// the list.

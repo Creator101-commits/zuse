@@ -89,7 +89,11 @@ public actor RPCClient {
       request.setValue(
         protocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol")
     }
-    if canonical {
+    // The cloud gateway refuses any Origin it was not configured for: native clients send none,
+    // as desktop does. Direct computer connections still identify their origin.
+    let isGateway =
+      protocols.contains(CloudGateway.legacy) || protocols.contains(CloudGateway.rust)
+    if canonical && !isGateway {
       var origin = components
       origin.scheme = url.scheme == "wss" ? "https" : "http"
       origin.path = ""
@@ -153,6 +157,7 @@ public actor RPCClient {
         }
       }
     }
+    ZuseTrace.log("rpc", "connect gateway=\(gateway) canonical=\(canonical) available=\(available)")
     transport.start()
     reader = Task { [weak self, transport] in
       do {
@@ -184,6 +189,7 @@ public actor RPCClient {
             readinessTimer = Task { [weak self, readinessTimeout] in
               try? await Task.sleep(for: readinessTimeout)
               guard !Task.isCancelled else { return }
+              ZuseTrace.log("rpc", "readiness timeout: no 'available' frame in \(readinessTimeout)")
               await self?.close(
                 error: ClientError("The cloud runtime is not ready. Try reconnecting."))
             }
@@ -214,11 +220,18 @@ public actor RPCClient {
 
   public func call(_ method: String, _ payload: [String: JSONValue] = [:]) async throws -> JSONValue
   {
-    let stream = try await request(method, payload, timeout: requestTimeout)
-    var result: JSONValue = .null
-    for try await value in stream { result = value }
-    try Task.checkCancellation()
-    return result
+    let started = ContinuousClock.now
+    do {
+      let stream = try await request(method, payload, timeout: requestTimeout)
+      var result: JSONValue = .null
+      for try await value in stream { result = value }
+      try Task.checkCancellation()
+      ZuseTrace.log("rpc", "\(method) ok \(ZuseTrace.ms(since: started))ms")
+      return result
+    } catch {
+      ZuseTrace.log("rpc", "\(method) failed after \(ZuseTrace.ms(since: started))ms: \(error)")
+      throw error
+    }
   }
   /// Read one watch value, then explicitly release the server subscription.
   public func snapshot(_ method: String, _ payload: [String: JSONValue] = [:]) async throws
@@ -306,6 +319,10 @@ public actor RPCClient {
   }
   private func receive(_ frame: JSONValue) async throws {
     if frame["_zuseGateway"].string == "availability" {
+      ZuseTrace.log(
+        "rpc",
+        "gateway availability state=\(frame["state"].string ?? "-") reset=\(frame["reset"].bool)"
+          + " alreadyAvailable=\(available)")
       if frame["reset"].bool || (available && gateway) {
         throw ClientError("The workspace runtime changed. Reconnect to continue.")
       }
@@ -320,7 +337,10 @@ public actor RPCClient {
       }
       return
     }
-    if gateway && !available { throw ClientError("Cloud runtime was not ready.") }
+    if gateway && !available {
+      ZuseTrace.log("rpc", "frame arrived before 'available' → dropping connection")
+      throw ClientError("Cloud runtime was not ready.")
+    }
     if canonical {
       guard case .object(let fields) = frame, let number = frame["id"].int else { return }
       let id = String(number)
@@ -423,6 +443,7 @@ public actor RPCClient {
   }
   public func close(error: Error = CancellationError()) {
     guard !closed else { return }
+    ZuseTrace.log("rpc", "closed: \(error)")
     closed = true
     authorizationExpiry?.cancel()
     reader?.cancel()

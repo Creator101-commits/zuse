@@ -70,10 +70,23 @@ public struct CloudClient: Sendable {
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     }
     try Task.checkCancellation()
-    let (data, response) = try await session.data(for: request)
+    let started = ContinuousClock.now
+    let data: Data
+    let response: URLResponse
+    do {
+      (data, response) = try await session.data(for: request)
+    } catch {
+      ZuseTrace.log(
+        "cloud-http",
+        "\(method) \(url.path) failed after \(ZuseTrace.ms(since: started))ms: \(error)")
+      throw error
+    }
     guard let response = response as? HTTPURLResponse else {
       throw ClientError("Invalid cloud response.")
     }
+    ZuseTrace.log(
+      "cloud-http",
+      "\(method) \(url.path) → \(response.statusCode) \(ZuseTrace.ms(since: started))ms")
     guard (200..<300).contains(response.statusCode) else {
       if response.statusCode == 401 {
         throw ClientError("Your session expired. Sign in again.", code: "authentication-required")
@@ -140,6 +153,9 @@ public struct CloudClient: Sendable {
       ]))
     let url = try CloudGateway.validate(
       ticket, workspaceID: workspaceID, protocolName: protocolName, origin: baseURL)
+    ZuseTrace.log(
+      "cloud",
+      "gateway ticket ok → \(ZuseTrace.redact(url.absoluteString)) protocol=\(protocolName)")
     guard let credential = ticket["credential"].string
     else { throw ClientError("Invalid cloud connection ticket.") }
     let rpc = try RPCClient(
@@ -167,6 +183,10 @@ public struct CloudClient: Sendable {
       let row =
         workspace["workspace"]["workspaceId"].string == nil ? workspace : workspace["workspace"]
       let state = row["state"].string ?? ""
+      ZuseTrace.log(
+        "cloud",
+        "runtime state=\(state) desired=\(row["desiredState"].string ?? "-")"
+          + " ingressReady=\(row["runtimeIngressReady"] == .bool(true))")
       if ["archived", "archiving", "deleted", "deleting"].contains(state)
         || ["archived", "deleted"].contains(row["desiredState"].string ?? "")
       {
