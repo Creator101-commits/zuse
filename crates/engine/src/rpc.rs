@@ -60,6 +60,7 @@ mod git_workspace;
 mod list_watch;
 mod simulators;
 mod transcript_window;
+mod usage;
 mod visuals;
 mod voice_chat;
 mod voice_remote;
@@ -741,6 +742,7 @@ pub struct EngineRpc {
     analytics: Option<zuse_analytics::Analytics>,
     archives: crate::archives::Archives,
     usage: Option<crate::usage::Usage>,
+    paired_usage: usage::PairedUsageCache,
     pairings: Option<zuse_remote::authority::Authority>,
     browser_access: Option<crate::browser_access::BrowserAccess>,
     relay_access: Option<crate::relay_access::RelayAccess>,
@@ -812,6 +814,7 @@ impl EngineRpc {
             analytics: None,
             archives,
             usage: None,
+            paired_usage: Default::default(),
             pairings: None,
             browser_access: None,
             relay_access: None,
@@ -1856,7 +1859,7 @@ fn forwardable(method: &str) -> bool {
     matches!(
         method,
         zuse_protocol::permission::LIST | zuse_protocol::permission::UPDATE | zuse_protocol::permission::REMOVE
-            | zuse_protocol::usage::OVERVIEW | zuse_protocol::usage::SESSIONS
+            | zuse_protocol::usage::OVERVIEW | zuse_protocol::usage::SESSIONS | zuse_protocol::usage::SUMMARY | zuse_protocol::usage::ZAPPER_SUMMARY
             | zuse_protocol::creation_source::LIST | zuse_protocol::creation_source::RESOLVE
             | zuse_protocol::external_chat::LIST | zuse_protocol::external_chat::IMPORT
             | methods::OPEN_VISUAL | methods::CONTROL_VISUAL | methods::DRAW_VISUAL
@@ -3083,6 +3086,9 @@ impl EngineRpc {
             }
             return self.forward(&target, method, params).await;
         }
+        if matches!(method, methods::SIGN_OUT | methods::SELECT_ORG) {
+            self.paired_usage.clear();
+        }
         if matches!(
             method,
             methods::SIGN_OUT
@@ -3313,6 +3319,51 @@ impl EngineRpc {
             }
             zuse_protocol::creation_source::LIST | zuse_protocol::creation_source::RESOLVE => {
                 self.creation_sources(method, params).await
+            }
+            zuse_protocol::usage::ZAPPER_SUMMARY => {
+                let request = parse_params(params)?;
+                RpcReply::value(&self.zapper_usage(request).await?)
+            }
+            zuse_protocol::usage::SUMMARY => {
+                let scope: zuse_protocol::usage::SummaryRequest = parse_params(params)?;
+                if scope
+                    .since
+                    .zip(scope.until)
+                    .is_some_and(|(since, until)| since > until)
+                {
+                    return Err(RpcError::BadParams(
+                        "Usage start must precede its end.".into(),
+                    ));
+                }
+                let device = self.doc_host.device_id();
+                let chat = scope
+                    .chat_id
+                    .as_deref()
+                    .map(|id| self.workspace.chat(id))
+                    .transpose()
+                    .map_err(failed)?
+                    .flatten();
+                let chat_allowed = scope.chat_id.is_none()
+                    || chat.as_ref().is_some_and(|chat| chat.device_id == device);
+                if scope.machine_id.as_deref().is_some_and(|id| id != device) || !chat_allowed {
+                    return Err(RpcError::BadParams(
+                        "Usage scope is unavailable on this host.".into(),
+                    ));
+                }
+                let usage = self.usage.as_ref().ok_or_else(|| {
+                    RpcError::Failed("Recorded usage is unavailable on this host.".into())
+                })?;
+                let records = usage.attributed(&self.workspace, device, false).await?;
+                let partial = chat.is_some_and(|chat| {
+                    chat.last_message_at.is_some()
+                        && !records.iter().any(|row| row.chat_id == chat.id)
+                });
+                RpcReply::value(&zuse_usage::aggregate::scoped_summary(
+                    &records,
+                    &scope,
+                    partial,
+                    chrono::Utc::now(),
+                ))
             }
             zuse_protocol::usage::OVERVIEW | zuse_protocol::usage::SESSIONS => {
                 let usage = self.usage.as_ref().ok_or_else(|| {

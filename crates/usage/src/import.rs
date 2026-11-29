@@ -1,5 +1,5 @@
 //! Source importers inspect usage metadata without launching a provider or writing its files.
-use crate::{Data, Record, SourceStatus, TokenCounts};
+use crate::{Data, FundingWindow, Record, SessionLink, SourceStatus, TokenCounts};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -46,6 +46,8 @@ struct Parsed {
     size: u64,
     format: Format,
     records: Vec<Record>,
+    session_links: Vec<SessionLink>,
+    funding_windows: Vec<FundingWindow>,
     skipped: usize,
 }
 #[derive(Default)]
@@ -75,6 +77,8 @@ impl Importer {
                 match self.read(file, source) {
                     Ok(parsed) => {
                         records.extend(parsed.records);
+                        result.session_links.extend(parsed.session_links);
+                        result.funding_windows.extend(parsed.funding_windows);
                         skipped += parsed.skipped;
                     }
                     Err(_) => failures += 1,
@@ -186,6 +190,8 @@ impl Importer {
             size: metadata.len(),
             format: source.format,
             records: Vec::new(),
+            session_links: Vec::new(),
+            funding_windows: Vec::new(),
             skipped: 0,
         };
         if database {
@@ -289,6 +295,7 @@ fn record(source: &Source, path: &Path, time: DateTime<Utc>, tokens: TokenCounts
         provider_id: source.id.clone(),
         model: "unknown".into(),
         session_id: None,
+        harness_session_id: None,
         project_path: None,
         workspace_path: None,
         started_at: time,
@@ -378,6 +385,7 @@ impl CodexCount {
 fn read_codex(lines: impl Iterator<Item = Value>, path: &Path, source: &Source, out: &mut Parsed) {
     let mut model = "gpt-5".to_owned();
     let mut cwd = None;
+    let mut harness_session_id = None;
     let mut previous = CodexCount::default();
     let session = source
         .roots
@@ -387,6 +395,9 @@ fn read_codex(lines: impl Iterator<Item = Value>, path: &Path, source: &Source, 
         .or_else(|| file_session(path));
     for v in lines {
         let p = &v["payload"];
+        if v["type"] == "session_meta" {
+            harness_session_id = text(&p["id"]).or(harness_session_id);
+        }
         if v["type"] == "session_meta" || v["type"] == "turn_context" {
             cwd = text(&p["cwd"]).or(cwd);
         }
@@ -429,6 +440,7 @@ fn read_codex(lines: impl Iterator<Item = Value>, path: &Path, source: &Source, 
         let mut row = record(source, path, time, tokens);
         row.model = model.clone();
         row.session_id = session.clone();
+        row.harness_session_id = harness_session_id.clone();
         row.project_path = cwd.clone();
         row.workspace_path = cwd.clone();
         row.identify(&format!(
@@ -578,16 +590,65 @@ fn read_grok(lines: impl Iterator<Item = Value>, path: &Path, source: &Source, o
         out.records.push(row);
     }
 }
+pub fn source_for_harness(harness: zuse_protocol::HarnessId) -> Option<&'static str> {
+    use zuse_protocol::HarnessId::*;
+    match harness {
+        ClaudeCode => Some("claude"),
+        Codex => Some("codex"),
+        Opencode => Some("opencode"),
+        Pi => Some("pi"),
+        Grok => Some("grok"),
+        _ => None,
+    }
+}
+
 fn read_native(lines: impl Iterator<Item = Value>, path: &Path, source: &Source, out: &mut Parsed) {
     let mut model = "unknown".to_owned();
     let mut cwd = None;
     let mut native = false;
+    let mut codex_session = None;
+    let mut funded_turn = None;
     for v in lines {
         let e = &v["event"];
         if e["type"] == "sessionStarted" {
             model = text(&e["model"]).unwrap_or(model);
             cwd = text(&e["cwd"]).or(cwd);
             native = e["harness"] == "zuse";
+            codex_session = (e["harness"] == "codex")
+                .then(|| text(&e["sessionId"]))
+                .flatten();
+            funded_turn = None;
+            if let Some(chat_id) = file_session(path)
+                && let Some(session_id) = text(&e["sessionId"])
+                && let Ok(harness) = serde_json::from_value(e["harness"].clone())
+                && let Some(source_id) = source_for_harness(harness)
+            {
+                out.session_links.push(SessionLink {
+                    chat_id,
+                    source_id: source_id.into(),
+                    session_id,
+                });
+            }
+        }
+        if e["type"] == "requestUsage"
+            && let Some(start) = timestamp(&v["at"])
+            && let Ok(funding) = serde_json::from_value(e["details"]["fundingSource"].clone())
+        {
+            funded_turn = Some((start, funding));
+        }
+        if e["type"] == "done"
+            && let Some((start, funding)) = funded_turn.take()
+            && let Some(end) = timestamp(&v["at"])
+            && let Some(chat_id) = file_session(path)
+            && let Some(session_id) = codex_session.as_ref()
+        {
+            out.funding_windows.push(FundingWindow {
+                chat_id,
+                session_id: session_id.clone(),
+                start,
+                end,
+                funding,
+            });
         }
         if e["type"] != "usage" || !native {
             continue;

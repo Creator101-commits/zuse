@@ -1,3 +1,5 @@
+import { conversationUsage, UsageButton } from "@/features/settings/usage/ScopedUsage";
+import { state } from "@/core/store";
 // The conversation's top bar: project mark, branch switcher with changed-file count, copy controls,
 // then the session card, terminal and right-panel toggles. Mirrors crates/ui/src/shell/top_bar.rs.
 import { rpc } from "@/core/connection";
@@ -25,6 +27,10 @@ export function TopBar() {
       </div>
       <Show when={target()}>
         <div class="ws-topbar-actions">
+          <Show when={target()}>{t => <UsageButton
+            scope={conversationUsage(t().chatId, t().deviceId)}
+            activity={state.sessions[t().chatId]?.status}
+          />}</Show>
           <SessionInfoToggle />
           <IconButton
             icon="terminal"

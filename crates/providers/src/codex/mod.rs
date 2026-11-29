@@ -1441,9 +1441,11 @@ async fn run_session(session: Session) {
             .await?;
         client.notify("initialized", None);
         drop(startup_guard.take());
-        if let Some(credentials) = &credentials {
-            auth::login(&client, credentials.as_ref()).await?;
-        }
+        let funding = if let Some(credentials) = &credentials {
+            Some(auth::login(&client, credentials.as_ref()).await?)
+        } else {
+            None
+        };
 
         if realtime.is_some() {
             // Codex's first account/read announces the initial auth snapshot
@@ -1507,9 +1509,9 @@ async fn run_session(session: Session) {
             cwd: thread["cwd"].as_str().unwrap_or(&request.cwd).to_owned(),
             model_provider: thread["modelProvider"].as_str().map(str::to_owned),
         };
-        Ok::<_, HarnessError>((thread_id, children, voice_context, restore_fence))
+        Ok::<_, HarnessError>((thread_id, children, voice_context, restore_fence, funding))
     };
-    let (thread_id, mut children, voice_context, restore_fence) = tokio::select! {
+    let (thread_id, mut children, voice_context, restore_fence, funding) = tokio::select! {
         res = setup => match res {
             Ok(thread_id) => thread_id,
             Err(e) => {
@@ -1607,6 +1609,12 @@ async fn run_session(session: Session) {
         )
     });
     if !idle {
+        if let Some(funding) = funding
+            && !send(&event_tx, funding_event(funding)).await
+        {
+            shutdown_child(&mut child, kill_grace).await;
+            return;
+        }
         match start_turn(&client, turn_params(&live, &request.prompt)).await {
             Ok(id) => router.adopt_started(id),
             Err(e) => {
@@ -2383,6 +2391,12 @@ fn send_turn_interrupt(client: &RpcClient, thread_id: &str, turn: String) {
     });
 }
 
+fn funding_event(funding: zuse_protocol::usage::FundingSource) -> AgentEvent {
+    AgentEvent::RequestUsage {
+        details: json!({"fundingSource": funding}),
+    }
+}
+
 /// Deliver a steer as a fresh `turn/start` on the same thread (the fallback
 /// leg of the steer race, and the between-turns delivery path). Returns false
 /// when the loop should end (turn/start failed or the consumer hung up).
@@ -2399,8 +2413,14 @@ async fn steer_as_new_turn(
     // Refresh the explicitly selected connection before starting the next
     // turn, using its supported login RPC rather than changing process env.
     if let Some(credentials) = credentials {
-        if let Err(error) = auth::login_before_turn(client, credentials).await {
-            let _ = event_tx.send(Err(error)).await;
+        let funding = match auth::login_before_turn(client, credentials).await {
+            Ok(funding) => funding,
+            Err(error) => {
+                let _ = event_tx.send(Err(error)).await;
+                return false;
+            }
+        };
+        if !send(event_tx, funding_event(funding)).await {
             return false;
         }
     }

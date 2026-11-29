@@ -107,8 +107,21 @@ impl RuntimeControl {
             }
             (start, entries)
         } else {
-            serde_json::from_value::<zuse_cloud_projection::Head>(value.clone())
+            let head = serde_json::from_value::<zuse_cloud_projection::Head>(value.clone())
                 .map_err(|_| invalid())?;
+            if let Some(usage) = head
+                .agent_usage
+                .as_ref()
+                .filter(|_| head.chat.id == upload.session_id)
+            {
+                self.save_agent_usage(tx, owner, id, &head.chat, usage, now)
+                    .await?;
+            }
+            // The usage ledger owns retention. Transcript readers do not need raw records.
+            value
+                .as_object_mut()
+                .ok_or_else(invalid)?
+                .remove("agentUsage");
             let entries = value["transcript"]["reset"]
                 .as_array()
                 .ok_or_else(invalid)?
@@ -467,6 +480,10 @@ mod tests {
             .unwrap();
         sqlx::raw_sql("CREATE TABLE api_cloud_workspaces(workspace_id text PRIMARY KEY,account_id text,request_config jsonb,wrapped_transcript_key text,state text,desired_state text)").execute(&pool).await.unwrap();
         sqlx::raw_sql(MIGRATION).execute(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/0061_agent_usage.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
         let master = MasterKey::parse(&URL_SAFE_NO_PAD.encode([26; 32])).unwrap();
         let (key, wrapped) = master.create_transcript_key("owner", "computer").unwrap();
         let signing = ed25519_dalek::SigningKey::from_bytes(&[27; 32]);
@@ -514,7 +531,9 @@ mod tests {
         let entries:Vec<Value>=(0..70).map(|n| json!({"id":format!("message-{n}"),"role":"user","parts":[{"kind":"text","id":format!("part-{n}"),"text":format!("Saved message {n}")}],"createdAt":n,"deviceId":"guest"})).collect();
         let head:zuse_cloud_projection::Head=serde_json::from_value(json!({"schemaVersion":1,"payloadFormat":zuse_cloud_projection::FORMAT,"workspaceId":"computer","sessionId":"session","runtimeGeneration":1,"cursor":{"epoch":"real-engine-epoch","version":4},
             "chat":{"id":"session","deviceId":"guest","title":"Task","archived":false,"cwd":"/repo","branch":"task","checkoutId":null,"config":null,"lastMessagePreview":null,"lastMessageAt":null,"createdAt":"2026-10-30T00:00:00Z"},
-            "conversations":[],"transcript":{"reset":entries},"queue":[],"queuePaused":false,"olderMessageSequence":null})).unwrap();
+            "conversations":[],"transcript":{"reset":entries},"queue":[],"queuePaused":false,"olderMessageSequence":null,
+            "agentUsage":{"partial":false,"records":[{"id":"provider-record","model":"model-a","startedAt":"2026-10-30T00:00:00Z","endedAt":"2026-10-30T00:00:01Z","tokens":{"inputTokens":30,"outputTokens":5,"cacheReadTokens":20,"cacheCreationTokens":0,"reasoningTokens":0},"costUsd":0.001,"funding":"api-key"}]}
+        })).unwrap();
         let uploads = zuse_cloud_projection::encode(
             head,
             &zuse_cloud_projection::TranscriptKey::parse(&key).unwrap(),
@@ -534,6 +553,31 @@ mod tests {
                 .unwrap();
             tx.commit().await.unwrap();
         }
+        let mut replay = pool.begin().await.unwrap();
+        control
+            .save_task_history_tx(&mut replay, &row, &uploads[0], 21)
+            .await
+            .unwrap();
+        replay.commit().await.unwrap();
+        let usage_scope = zuse_protocol::usage::SummaryRequest {
+            machine_id: Some("computer".into()),
+            chat_id: Some("session".into()),
+            ..Default::default()
+        };
+        let usage = control.agent_usage(&access, &usage_scope).await.unwrap();
+        assert_eq!(usage.summary.record_count, 1);
+        assert_eq!(usage.summary.tokens.total(), 55);
+        assert_eq!(usage.summary.cost_usd, Some(0.001));
+        assert_eq!(usage.by_chat[0].label, "Task");
+        assert_eq!(usage.by_funding[0].label, "API key");
+        assert_eq!(
+            control
+                .agent_usage(&stranger, &usage_scope)
+                .await
+                .unwrap_err()
+                .code,
+            "cloud_workspace_not_found"
+        );
         let latest = control
             .task_history(&access, "computer", "session", None)
             .await
