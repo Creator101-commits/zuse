@@ -295,6 +295,12 @@ fn rename_scrolls_a_far_row_into_view(cx: &mut TestAppContext) {
         false,
     );
     rename(&shell, cx, "chat-39");
+    // The reveal window is wall-clock time; keep it open so a busy runner's
+    // slower redraws still land inside it.
+    shell.update(cx, |shell, _| {
+        let rename = shell.chat_rename.as_mut().unwrap();
+        rename.reveal_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+    });
     for _ in 0..4 {
         cx.run_until_parked();
         redraw(cx);

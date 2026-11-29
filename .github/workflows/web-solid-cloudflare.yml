@@ -32,8 +32,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Boat while it can start sandboxes, GitHub's ubuntu-24.04 when it refuses.
+  runner:
+    uses: ./.github/workflows/linux-runner.yml
+
   build:
-    runs-on: boat-large
+    needs: runner
+    runs-on: ${{ needs.runner.outputs.label }}
     defaults:
       run:
         working-directory: apps/web-solid
@@ -85,9 +90,9 @@ jobs:
 
   # Credentials reach only this job, which runs nothing from a pull request.
   deploy:
-    needs: build
+    needs: [runner, build]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: boat-large
+    runs-on: ${{ needs.runner.outputs.label }}
     concurrency:
       group: web-solid-cloudflare-deploy
       cancel-in-progress: false
