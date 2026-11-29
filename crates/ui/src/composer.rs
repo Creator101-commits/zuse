@@ -6802,6 +6802,10 @@ pub struct Composer {
     /// session navigation, which must continue to snap.
     launching_new_chat: bool,
     pub(crate) failure: Option<SharedString>,
+    /// A queued message the server kept queued instead of steering it into
+    /// the running turn (it chose other agent settings): `(chat, queue id)`.
+    /// A quiet note while it waits; it sends when the turn ends.
+    pub(crate) queued_after_turn: Option<(String, String)>,
     /// The chat key `failure` belongs to (`None` = global, e.g. "Engine not
     /// connected"). Chat-scoped failures survive navigation and render only
     /// under their own chat — a blanket clear-on-switch erased the one
@@ -7615,6 +7619,7 @@ impl Composer {
             sending: false,
             launching_new_chat: false,
             failure: None,
+            queued_after_turn: None,
             wizard: None,
             private_input: None,
             wizard_focus: cx.focus_handle(),

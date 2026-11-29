@@ -450,6 +450,26 @@ pub struct Model {
     pub options: Vec<ModelOption>,
 }
 
+impl Model {
+    /// The reasoning level a run uses when none is picked: High when the
+    /// ladder offers it, else Medium, else the ladder's first entry. `None`
+    /// only for ladder-less models (e.g. Haiku's thinking toggle instead).
+    pub fn default_reasoning(&self) -> Option<ReasoningLevel> {
+        default_reasoning(&self.reasoning_levels)
+    }
+}
+
+/// See [`Model::default_reasoning`].
+pub fn default_reasoning(ladder: &[ReasoningLevel]) -> Option<ReasoningLevel> {
+    if ladder.contains(&ReasoningLevel::High) {
+        return Some(ReasoningLevel::High);
+    }
+    if ladder.contains(&ReasoningLevel::Medium) {
+        return Some(ReasoningLevel::Medium);
+    }
+    ladder.first().copied()
+}
+
 /// A model ID the user added for a provider (Settings → Providers → Models).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
