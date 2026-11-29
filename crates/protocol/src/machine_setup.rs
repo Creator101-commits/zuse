@@ -30,12 +30,21 @@ pub const MAX_TEST_TIMEOUT_SECS: u32 = 1800;
 pub const INSTRUCTIONS: &str = "\
 # Setup chat: you are configuring this account's machine image
 - Express every change as the setup script and the repository list; changes made by hand here are lost.
-- Start with get_machine_image_config.
+- Start with get_machine_image_config. Use the machine-image-setup skill before writing or changing the script.
 - Test with test_setup_script, then propose_machine_image_config to update this chat's one draft.
 - Keep iterating; don't ask the user to apply each change.
 - When they're done, tell them to press Rebuild. The user applies; you never do.
 - Never put secrets in the script. Do not touch the zuse runtime files or service.
 ";
+
+/// Ceiling for [`INSTRUCTIONS`]: they sit in every turn's context, so the
+/// detail lives in [`SKILL`], which the agent loads when it needs it.
+pub const INSTRUCTIONS_BUDGET: usize = 700;
+
+/// Name of the skill a setup chat's agent is given (and nothing else gets).
+pub const SKILL_NAME: &str = "machine-image-setup";
+/// Its SKILL.md: how images are built and what keeps a script safe.
+pub const SKILL: &str = include_str!("machine_setup_skill.md");
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
@@ -279,7 +288,11 @@ mod tests {
 
     #[test]
     fn instructions_stay_short_and_keep_the_essentials() {
-        assert!(INSTRUCTIONS.len() <= 600, "{}", INSTRUCTIONS.len());
+        assert!(
+            INSTRUCTIONS.len() <= INSTRUCTIONS_BUDGET,
+            "{}",
+            INSTRUCTIONS.len()
+        );
         for needle in [
             "setup script",
             "get_machine_image_config",
@@ -290,8 +303,30 @@ mod tests {
             "Rebuild",
             "one draft",
             "you never do",
+            SKILL_NAME,
         ] {
             assert!(INSTRUCTIONS.contains(needle), "{needle}");
+        }
+    }
+
+    #[test]
+    fn the_skill_is_named_for_its_folder_and_keeps_the_rules() {
+        assert!(SKILL.starts_with(&format!("---\nname: {SKILL_NAME}\ndescription: ")));
+        assert!(SKILL.len() <= 3 * 1024, "{}", SKILL.len());
+        for needle in [
+            "umask 022",
+            "set -euo pipefail",
+            "DEBIAN_FRONTEND=noninteractive",
+            "/etc/profile.d/",
+            "~/.codex",
+            "~/.config/grok",
+            "zuse-runtime-supervisor",
+            "second time",
+            "stat -c",
+            "--no-modify-path",
+            "github.com/owner/name",
+        ] {
+            assert!(SKILL.contains(needle), "{needle}");
         }
     }
 

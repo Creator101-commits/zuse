@@ -333,6 +333,39 @@ mod tests {
     }
 
     #[test]
+    fn the_setup_chats_skill_is_installed_for_every_agent_in_private_folders() {
+        use zuse_protocol::machine_setup::{SKILL, SKILL_NAME};
+        let (_root, data, layout) = fixture();
+        let setup = MachineDelivery {
+            revision: 0,
+            instructions: String::new(),
+            skills: vec![MachineSkill {
+                name: SKILL_NAME.into(),
+                content: SKILL.into(),
+            }],
+            files: vec![],
+        };
+        apply(&data, &layout, Some(&setup)).unwrap();
+        let home = &layout.home;
+        for root in [".claude/skills", ".agents/skills"] {
+            assert_eq!(
+                read(home.join(root).join(SKILL_NAME).join("SKILL.md")),
+                SKILL
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The same rule agents apply to their profiles.
+            for folder in [".claude", ".agents", ".claude/skills", ".agents/skills"] {
+                let meta = std::fs::symlink_metadata(home.join(folder)).unwrap();
+                assert!(meta.is_dir(), "{folder}");
+                assert_eq!(meta.permissions().mode() & 0o022, 0, "{folder}");
+            }
+        }
+    }
+
+    #[test]
     fn honours_agent_config_directories_from_the_environment() {
         let (root, data, mut layout) = fixture();
         layout.claude = root.path().join("claude-profile");

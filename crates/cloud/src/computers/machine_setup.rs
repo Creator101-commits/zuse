@@ -9,8 +9,9 @@ use zuse_protocol::machine_setup::{
     self as setup, ImageConfig, ImageRepository, Proposal, ProposalView,
 };
 
-/// The account's own delivered instructions with the setup chat's on top.
-/// Kept within the delivery limits: the account's part is cut, never ours.
+/// The account's own delivered instructions with the setup chat's on top,
+/// plus the setup skill. Kept within the delivery limits: the account's part
+/// is cut, never ours.
 pub(crate) fn with_setup_instructions(delivery: Option<MachineDelivery>) -> MachineDelivery {
     const LIMIT: usize = 64 * 1024;
     let mut delivery = delivery.unwrap_or(MachineDelivery {
@@ -30,6 +31,21 @@ pub(crate) fn with_setup_instructions(delivery: Option<MachineDelivery>) -> Mach
     } else {
         format!("{}\n\n{}", &own[..cut], setup::INSTRUCTIONS)
     };
+    // Ours replaces an account skill of the same name and comes first, so
+    // when the account's skills leave no room, theirs are dropped from the end.
+    delivery
+        .skills
+        .retain(|skill| skill.name != setup::SKILL_NAME);
+    delivery.skills.insert(
+        0,
+        zuse_protocol::cloud_computers::MachineSkill {
+            name: setup::SKILL_NAME.to_owned(),
+            content: setup::SKILL.to_owned(),
+        },
+    );
+    while delivery.skills.len() > 1 && delivery.validate().is_err() {
+        delivery.skills.pop();
+    }
     delivery
 }
 
@@ -402,5 +418,50 @@ mod tests {
         let delivery = with_setup_instructions(Some(long));
         assert!(delivery.instructions.ends_with(setup::INSTRUCTIONS));
         assert_eq!(delivery.validate(), Ok(()));
+    }
+
+    #[test]
+    fn setup_chats_get_the_setup_skill_alongside_the_accounts_own() {
+        use zuse_protocol::cloud_computers::MachineSkill;
+        let skill = |name: &str, content: &str| MachineSkill {
+            name: name.into(),
+            content: content.into(),
+        };
+        let delivery = with_setup_instructions(None);
+        assert_eq!(
+            delivery.skills,
+            vec![skill(setup::SKILL_NAME, setup::SKILL)]
+        );
+        // The account's skills stay; one reusing our name is replaced.
+        let own = MachineDelivery {
+            revision: 2,
+            instructions: String::new(),
+            skills: vec![
+                skill("deploy", "# Deploy"),
+                skill(setup::SKILL_NAME, "# Not ours"),
+            ],
+            files: vec![],
+        };
+        let delivery = with_setup_instructions(Some(own));
+        assert_eq!(
+            delivery.skills,
+            vec![
+                skill(setup::SKILL_NAME, setup::SKILL),
+                skill("deploy", "# Deploy")
+            ]
+        );
+        // A full account makes room for ours.
+        let full = MachineDelivery {
+            revision: 3,
+            instructions: String::new(),
+            skills: (0..64).map(|i| skill(&format!("s{i}"), "x")).collect(),
+            files: vec![],
+        };
+        assert_eq!(full.validate(), Ok(()));
+        let delivery = with_setup_instructions(Some(full));
+        assert_eq!(delivery.validate(), Ok(()));
+        assert_eq!(delivery.skills.len(), 64);
+        assert_eq!(delivery.skills[0].name, setup::SKILL_NAME);
+        assert_eq!(delivery.skills[63].name, "s62");
     }
 }
