@@ -36,6 +36,12 @@ import ZuseCore
   var connectionState = "Not connected" {
     didSet {
       guard connectionState != oldValue else { return }
+      if connectionState == "Connected" {
+        startLiveness()
+      } else if connectionState != "Synchronizing…" {
+        livenessTask?.cancel()
+        livenessTask = nil
+      }
       ZuseTrace.log(
         "state", "\(oldValue) → \(connectionState)\(connectionProblem.map { " · " + $0 } ?? "")")
       updateConnectionIssue()
@@ -120,6 +126,11 @@ import ZuseCore
   private var checkpointRevision = UUID()
   private var recoveryTask: Task<Void, Never>?
   private var heartbeatTask: Task<Void, Never>?
+  /// Checks a live connection on return to the foreground instead of replacing it.
+  private var resumeProbeTask: Task<Void, Never>?
+  /// Pings the open connection so a dead socket is noticed in seconds, not on the next send.
+  private var livenessTask: Task<Void, Never>?
+  private var catalogSaveTask: Task<Void, Never>?
   private var runtimeExpiryTask: Task<Void, Never>?
   private var canonicalRuntimeRow: JSONValue = .null
   private var hydrationTask: Task<Void, Never>?
@@ -632,6 +643,9 @@ import ZuseCore
     let retainedSession = preserving ? selectedSession : nil
     let retainedTranscript = transcript
     let retainedDraft = draft
+    // A reconnect to the same place keeps what is on screen until fresh data replaces it.
+    let retainedCatalog =
+      preserving ? (projects, sessions, archivedSessions, selectedProject) : nil
     persistDraft(immediate: true)
     if let session = selectedSession { drafts[session.id] = draft }
     restartingConnection = preserving
@@ -647,6 +661,9 @@ import ZuseCore
       selectedSession = retainedSession
       transcript = retainedTranscript
       draft = retainedDraft
+    }
+    if let retainedCatalog {
+      (projects, sessions, archivedSessions, selectedProject) = retainedCatalog
     }
     let current = selection
     let accountGeneration = account.generation
@@ -667,6 +684,16 @@ import ZuseCore
         }
         let store = try makeArchive(for: source)
         archive = store
+        if projects.isEmpty, sessions.isEmpty,
+          let cached = try? await store.load(Self.catalogKey).metadata
+        {
+          guard current == selection, account.generation == accountGeneration, !Task.isCancelled
+          else { return }
+          projects = (try? cached["projects"].decode([ProjectRow].self)) ?? []
+          sessions = (try? cached["sessions"].decode([SessionRow].self)) ?? []
+          selectedProject = projects.first
+          ZuseTrace.log("cache", "showing \(sessions.count) cached chats before connecting")
+        }
         // Only a chat that was asked for (or was open before a reconnect) is restored; opening
         // the app or a computer lands on the chat list.
         let restoredID = sessionID
@@ -927,6 +954,7 @@ import ZuseCore
       return
     }
     sessions = sessions.filter { $0.projectId != project.id } + result.rows
+    scheduleCatalogSave()
   }
   func refreshSessionCatalog() async {
     guard let rpc else { return }
@@ -940,6 +968,7 @@ import ZuseCore
         sessions = active.filter { known.contains($0.projectId) }
         archivedSessions = archived.filter { known.contains($0.projectId) }
         catalogProblem = nil
+        scheduleCatalogSave()
       } catch {
         guard current == selection, !Task.isCancelled else { return }
         catalogProblem = "Some project chats could not be loaded. Pull to refresh."
@@ -958,6 +987,7 @@ import ZuseCore
     sessions = result.rows + sessions.filter { failed.contains($0.projectId) }
     catalogProblem =
       failed.isEmpty ? nil : "Some project chats could not be loaded. Pull to refresh."
+    if failed.isEmpty { scheduleCatalogSave() }
   }
   /// Brings an archived chat on the open computer back to the active list.
   @discardableResult func restoreChat(_ session: SessionRow) async -> Bool {
@@ -1688,6 +1718,101 @@ import ZuseCore
     connectionState = ConnectionAttempt.retryableState
     scheduleRecovery()
   }
+  /// Where a computer's project and chat list are kept, so the next launch shows them at once.
+  private static let catalogKey = "__catalog"
+  /// Saves the current computer's list shortly after it changes, only from live data.
+  private func scheduleCatalogSave() {
+    catalogSaveTask?.cancel()
+    guard let archive, rpc != nil else { return }
+    let current = selection
+    let snapshot = (projects, sessions)
+    catalogSaveTask = Task {
+      try? await Task.sleep(for: .milliseconds(500))
+      guard !Task.isCancelled, current == selection else { return }
+      do {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let value: JSONValue = .object([
+          "projects": try decoder.decode(JSONValue.self, from: encoder.encode(snapshot.0)),
+          "sessions": try decoder.decode(JSONValue.self, from: encoder.encode(snapshot.1)),
+        ])
+        try await archive.saveMetadata(value, sessionID: Self.catalogKey)
+      } catch {
+        ZuseTrace.log("cache", "save failed: \(error)")
+      }
+    }
+  }
+  /// Back in the foreground: keep a connection that still answers, finish one that is still
+  /// coming up, and only replace one that is gone. Replacing a healthy link threw its session
+  /// away and blanked the list on every return to the app.
+  private func resumeConnection() {
+    guard source != nil else { return }
+    if ["Connecting…", "Synchronizing…"].contains(connectionState) {
+      ZuseTrace.log("resume", "attempt in flight, left running")
+      return
+    }
+    guard let rpc, connectionState == "Connected" else {
+      reconnect()
+      return
+    }
+    resumeProbeTask?.cancel()
+    let current = selection
+    resumeProbeTask = Task {
+      let alive = await Self.answers(rpc, within: .seconds(3))
+      guard !Task.isCancelled, current == selection, self.rpc === rpc else { return }
+      ZuseTrace.log("resume", alive ? "connection still answers, kept" : "no answer → reconnecting")
+      if alive {
+        startLiveness()
+      } else if connectionState == "Connected" {
+        // Unless a failed stream already started its own reconnect.
+        reconnect()
+      }
+    }
+  }
+  /// While the app is open, a ping every 10 seconds; two misses in a row replace the connection.
+  private func startLiveness() {
+    livenessTask?.cancel()
+    guard foreground, let rpc else { return }
+    let current = selection
+    livenessTask = Task {
+      var misses = 0
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(10))
+        guard !Task.isCancelled, current == selection, self.rpc === rpc,
+          connectionState == "Connected"
+        else { return }
+        if await Self.answers(rpc, within: .seconds(5)) {
+          misses = 0
+          continue
+        }
+        misses += 1
+        ZuseTrace.log("liveness", "no answer (\(misses) in a row)")
+        guard misses >= 2, !Task.isCancelled, current == selection, self.rpc === rpc else {
+          continue
+        }
+        connectionProblem = "The connection stopped answering. Reconnecting…"
+        connectionState = "Offline · reconnecting"
+        reconnect()
+        return
+      }
+    }
+  }
+  /// One cheap round trip, bounded: true only if the engine answered in time.
+  private nonisolated static func answers(_ rpc: RPCClient, within limit: Duration) async -> Bool {
+    await withTaskGroup(of: Bool.self) { group in
+      group.addTask {
+        let method = await rpc.canonical ? "EngineInfo" : "connect.describe"
+        return (try? await rpc.call(method)) != nil
+      }
+      group.addTask {
+        try? await Task.sleep(for: limit)
+        return false
+      }
+      let first = await group.next() ?? false
+      group.cancelAll()
+      return first
+    }
+  }
   private func scheduleRecovery() {
     recoveryTask?.cancel()
     heartbeatTask?.cancel()
@@ -1775,13 +1900,16 @@ import ZuseCore
       // The computer reconnect and the cloud refresh are independent: a stuck computer must not
       // delay cloud chats, and a slow cloud fetch must not delay the computer. A cloud failure
       // stays as a retryable notice rather than a one-shot alert.
-      if source != nil { reconnect() }
+      resumeConnection()
       Task { await refreshCloud(reportErrors: false) }
     } else {
       persistDraft(immediate: true)
       recoveryTask?.cancel()
       heartbeatTask?.cancel()
       runtimeExpiryTask?.cancel()
+      resumeProbeTask?.cancel()
+      livenessTask?.cancel()
+      livenessTask = nil
     }
   }
 
