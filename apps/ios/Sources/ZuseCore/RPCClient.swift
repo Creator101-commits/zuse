@@ -19,7 +19,6 @@ public actor RPCClient {
   private var nextID = 0
   private var accountIdentity: String?
   private var cloudExpiresAt: Int?
-  private var authorizationExpiry: Task<Void, Never>?
   private let transport: RPCTransport
   private let requestTimeout: Duration
   private let readinessTimeout: Duration
@@ -146,16 +145,12 @@ public actor RPCClient {
   public func connect() async throws {
     try Task.checkCancellation()
     guard reader == nil, !closed else { throw ClientError("This connection is already in use.") }
+    // The ticket only has to be valid when the socket opens. The gateway re-validates live
+    // connections itself and closes one whose access ended, so an open connection is never
+    // ended here when its ticket's time runs out (as on desktop).
     if let cloudExpiresAt {
       let remaining = cloudExpiresAt - Int(Date().timeIntervalSince1970 * 1000)
       guard remaining > 0 else { throw ClientError("Cloud authorization expired.") }
-      authorizationExpiry = Task { [weak self] in
-        try? await Task.sleep(for: .milliseconds(remaining))
-        if !Task.isCancelled {
-          await self?.close(
-            error: ClientError("Cloud authorization expired. Reconnect to continue."))
-        }
-      }
     }
     ZuseTrace.log("rpc", "connect gateway=\(gateway) canonical=\(canonical) available=\(available)")
     transport.start()
@@ -445,7 +440,6 @@ public actor RPCClient {
     guard !closed else { return }
     ZuseTrace.log("rpc", "closed: \(error)")
     closed = true
-    authorizationExpiry?.cancel()
     reader?.cancel()
     reader = nil
     readinessTimer?.cancel()

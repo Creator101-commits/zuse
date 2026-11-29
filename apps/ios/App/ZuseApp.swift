@@ -1308,7 +1308,7 @@ struct WorkspaceView: View {
             : "Reconnecting… Messages you send will be delivered when it’s back."
         ).lineLimit(2)
         Spacer(minLength: 4)
-        Button("Retry") { workspace.reconnect() }.fontWeight(.medium).tint(AppTheme.accent)
+        Button("Retry") { workspace.retry() }.fontWeight(.medium).tint(AppTheme.accent)
       }
       .font(.caption).foregroundStyle(.secondary)
       .padding(.horizontal, 12).padding(.vertical, 8).floatingGlass(radius: 14)

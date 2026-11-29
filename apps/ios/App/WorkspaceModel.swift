@@ -45,6 +45,7 @@ import ZuseCore
       ZuseTrace.log(
         "state", "\(oldValue) → \(connectionState)\(connectionProblem.map { " · " + $0 } ?? "")")
       updateConnectionIssue()
+      updateConnectionNotice()
       // "Last connected" means the last moment the connection worked.
       if oldValue == "Connected" { recordActiveComputer() }
     }
@@ -57,6 +58,36 @@ import ZuseCore
   /// Set while an automatic retry tears its old attempt down, so the passing "Not connected"
   /// doesn't hide a problem the user should still see.
   private var restartingConnection = false
+  /// The reconnect notice, shown only once the connection has been down long enough to notice:
+  /// brief handoffs (a runtime swap, a route move) stay invisible.
+  private(set) var connectionNoticeVisible = false
+  private var connectionNoticeTask: Task<Void, Never>?
+  private func updateConnectionNotice() {
+    switch connectionState {
+    case "Connected", "Preview · offline":
+      connectionNoticeTask?.cancel()
+      connectionNoticeTask = nil
+      connectionNoticeVisible = false
+    case "Not connected":
+      // A retry passes through here; only a real disconnect hides the notice.
+      guard !restartingConnection else { return }
+      connectionNoticeTask?.cancel()
+      connectionNoticeTask = nil
+      connectionNoticeVisible = false
+    case "Connection needs attention":
+      connectionNoticeVisible = true
+    default:
+      guard !connectionNoticeVisible, connectionNoticeTask == nil else { return }
+      connectionNoticeTask = Task { [weak self] in
+        try? await Task.sleep(for: .milliseconds(1500))
+        guard !Task.isCancelled, let self else { return }
+        self.connectionNoticeTask = nil
+        if !["Connected", "Not connected", "Preview · offline"].contains(self.connectionState) {
+          self.connectionNoticeVisible = true
+        }
+      }
+    }
+  }
   private var connectionIssueTask: Task<Void, Never>?
   private func updateConnectionIssue() {
     if connectionState == "Not connected" && restartingConnection { return }
@@ -1156,7 +1187,18 @@ import ZuseCore
       }
     }
   }
+  /// Automatic recovery: a fresh attempt unless one is already coming up. Several triggers
+  /// (foreground, network change, backoff, a failed probe) can fire together; restarting on each
+  /// cancelled the attempt that was about to succeed.
   func reconnect() {
+    if ["Connecting…", "Synchronizing…"].contains(connectionState) {
+      ZuseTrace.log("connect", "reconnect skipped: an attempt is already in flight")
+      return
+    }
+    retry()
+  }
+  /// The user asked to try again: always a fresh attempt.
+  func retry() {
     guard let source else { return }
     guard !enqueueing else {
       scheduleRecovery()
@@ -1554,7 +1596,7 @@ import ZuseCore
       draft = ""
     }
     await refreshCloud()
-    if source != nil { reconnect() } else { restoreWorkspace() }
+    if source != nil { retry() } else { restoreWorkspace() }
   }
   func signOut() async {
     clearingAccount = true

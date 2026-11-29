@@ -255,9 +255,7 @@ struct ChatsListView: View {
   /// hides the cloud chats below it. First connections show progress; later reconnects only
   /// surface once they become a problem.
   private var showsConnectionBanner: Bool {
-    workspace.connectionIssue
-      || ["Connecting…", "Synchronizing…", "Offline · reconnecting"].contains(
-        workspace.connectionState)
+    workspace.connectionIssue || workspace.connectionNoticeVisible
   }
 
   // MARK: Ask
@@ -701,7 +699,7 @@ struct ConnectionBanner: View {
               .buttonStyle(.borderless).tint(AppTheme.accent)
               .accessibilityIdentifier("connection-pair-again")
           }
-          Button("Retry") { workspace.reconnect() }.font(.subheadline.weight(.medium))
+          Button("Retry") { workspace.retry() }.font(.subheadline.weight(.medium))
             .buttonStyle(.borderless)
             .tint(workspace.computerUnreachable ? .secondary : AppTheme.accent)
         }

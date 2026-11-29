@@ -96,7 +96,7 @@ struct CloudLaunchView: View {
         .init(id: "open", title: "Opening chat", state: started ? .active : .pending),
       ], prompt: launchedPrompt,
       failure: blocked ? workspace.connectionProblem ?? "The workspace needs attention." : nil,
-      retry: blocked ? { workspace.reconnect() } : nil)
+      retry: blocked ? { workspace.retry() } : nil)
   }
   var body: some View {
     NewChatPage(subtitle: selectedProject?.displayName, progress: launchProgress) {
