@@ -162,6 +162,8 @@ import ZuseCore
   /// Pings the open connection so a dead socket is noticed in seconds, not on the next send.
   private var livenessTask: Task<Void, Never>?
   private var catalogSaveTask: Task<Void, Never>?
+  /// Cloud workspaces whose runtime only takes server-admitted commands.
+  private var admittedWorkspaces = Set<String>()
   private var runtimeExpiryTask: Task<Void, Never>?
   private var canonicalRuntimeRow: JSONValue = .null
   private var hydrationTask: Task<Void, Never>?
@@ -276,7 +278,18 @@ import ZuseCore
             openRemote(connection)
             return
           }
-        case .cloud, .environment:
+        case .cloud:
+          // Cloud chats are listed over the API and open on demand; the list's live
+          // connection is your computer, so a cloud chat left open doesn't hide it at launch.
+          if let computer = recentComputer {
+            openRemote(computer)
+            return
+          }
+          if account.signedIn, account.archiveIdentity == saved.account {
+            startConnection(.cloud(saved.id), sessionID: nil, wakePausedCloud: false)
+            return
+          }
+        case .environment:
           if account.signedIn, account.archiveIdentity == saved.account {
             startConnection(
               saved.kind == .cloud ? .cloud(saved.id) : .environment(saved.id), sessionID: nil,
@@ -289,6 +302,14 @@ import ZuseCore
     // Nothing to resume (no last place, a cloud chat from another session, a removed
     // computer): reopen the computer you used most recently rather than an empty app.
     if let computer = recentComputer { openRemote(computer) }
+  }
+  /// Leaving a cloud chat goes back to your computer: the list shows its cached chats at once
+  /// and the computer reconnects behind them, instead of the list keeping a cloud workspace's
+  /// connection and losing every computer chat.
+  func returnToComputer() {
+    guard case .cloud = source, let computer = recentComputer else { return }
+    ZuseTrace.log("connect", "left the cloud chat → back to \(computer.displayName)")
+    openRemote(computer)
   }
   /// The saved computer connected to most recently, if any.
   var recentComputer: RemoteConnection? {
@@ -1306,7 +1327,10 @@ import ZuseCore
           continue
         }
         if await rpc.canonical {
-          try await CanonicalWorkspace(rpc).send(attempt)
+          let workspace = CanonicalWorkspace(rpc)
+          try await deliver(
+            try await workspace.runCommand(attempt), chatID: session.id,
+            commandID: "send-" + attempt.messageID, via: workspace)
         } else {
           _ = try await rpc.call("messages.send", attempt.payload)
         }
@@ -1332,7 +1356,11 @@ import ZuseCore
   func stop() async {
     guard let session = selectedSession, let rpc else { return }
     if await rpc.canonical {
-      do { try await CanonicalWorkspace(rpc).stop(chatID: session.id) } catch {
+      do {
+        try await deliver(
+          CanonicalWorkspace.interruptCommand, chatID: session.id,
+          commandID: UUID().uuidString, via: CanonicalWorkspace(rpc))
+      } catch {
         self.error = error.localizedDescription
       }
       return
@@ -1494,9 +1522,10 @@ import ZuseCore
     if let rpc, await rpc.canonical, let session = selectedSession {
       guard let question = transcript.interactions.first(where: { $0["id"].string == itemID })
       else { throw ClientError("This question is no longer pending.") }
-      try await CanonicalWorkspace(rpc).answer(
-        chatID: session.id, requestID: itemID, questions: question["questions"].array,
-        answers: answers)
+      try await deliver(
+        try CanonicalWorkspace.answerCommand(
+          requestID: itemID, questions: question["questions"].array, answers: answers),
+        chatID: session.id, commandID: UUID().uuidString, via: CanonicalWorkspace(rpc))
       return
     }
     try await respondToInteraction(
@@ -1759,6 +1788,36 @@ import ZuseCore
       ?? "\(connectedComputer ?? "Your computer") didn’t answer in time. Reconnecting…"
     connectionState = ConnectionAttempt.retryableState
     scheduleRecovery()
+  }
+  /// Sends one session command. A cloud chat whose runtime only takes server-admitted commands
+  /// gets it through the cloud API instead; the first refusal switches that workspace over.
+  private func deliver(
+    _ command: JSONValue, chatID: String, commandID: String, via workspace: CanonicalWorkspace
+  ) async throws {
+    if case .cloud(let workspaceID) = source, admittedWorkspaces.contains(workspaceID) {
+      try await admit(command, chatID: chatID, commandID: commandID, workspaceID: workspaceID)
+      return
+    }
+    do {
+      try await workspace.queue(chatID: chatID, command: command)
+    } catch  where CloudTaskCommands.requiresAdmission(error) {
+      guard case .cloud(let workspaceID) = source else { throw error }
+      ZuseTrace.log(
+        "cloud", "\(workspaceID) takes server-admitted commands; sending through the API")
+      admittedWorkspaces.insert(workspaceID)
+      try await admit(command, chatID: chatID, commandID: commandID, workspaceID: workspaceID)
+    }
+  }
+  private func admit(
+    _ command: JSONValue, chatID: String, commandID: String, workspaceID: String
+  ) async throws {
+    let started = ContinuousClock.now
+    try await cloud.submitTaskCommand(
+      workspaceID: workspaceID,
+      request: CloudTaskCommands.request(commandID: commandID, sessionID: chatID, command: command))
+    ZuseTrace.log(
+      "cloud",
+      "command \(command["kind"].string ?? "?") admitted in \(ZuseTrace.ms(since: started))ms")
   }
   /// Where a computer's project and chat list are kept, so the next launch shows them at once.
   private static let catalogKey = "__catalog"

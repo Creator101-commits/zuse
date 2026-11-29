@@ -263,6 +263,14 @@ public struct CanonicalWorkspace: Sendable {
   }
 
   public func send(_ message: PendingMessage) async throws {
+    try await queue(chatID: message.sessionID, command: runCommand(message))
+  }
+  /// Queues one session command on the chat's host.
+  public func queue(chatID: String, command: JSONValue) async throws {
+    _ = try await rpc.call("QueueCommand", ["chatId": .string(chatID), "command": command])
+  }
+  /// The run a message starts, from the chat's resolved agent and folder.
+  public func runCommand(_ message: PendingMessage) async throws -> JSONValue {
     let chats = try await rpc.snapshot("WatchChats").array
     guard let chat = chats.first(where: { $0["id"].string == message.sessionID }),
       let cwd = chat["cwd"].string, let harness = chat["config"]["harness"].string
@@ -284,28 +292,31 @@ public struct CanonicalWorkspace: Sendable {
     let config = chat["config"]
     let options: JSONValue =
       if case .object = config["modelOptions"] { config["modelOptions"] } else { .object([:]) }
-    _ = try await rpc.call(
-      "QueueCommand",
-      [
-        "chatId": .string(message.sessionID),
-        "command": .object([
-          "kind": .string("run"), "messageId": .string(message.messageID),
-          "request": .object([
-            "prompt": .string(prompt), "attachments": .array(paths.map(JSONValue.string)),
-            "harness": .string(harness),
-            "cwd": .string(cwd), "model": config["model"], "reasoning": config["reasoning"],
-            "modelOptions": options,
-            "sandbox": .string(config["sandbox"].string ?? AccessLevel.ask),
-            "plan": .bool(config["plan"].bool),
-            "autoApprove": .bool(false), "resume": chat["harnessSessionId"],
-          ]),
-        ]),
-      ])
+    return .object([
+      "kind": .string("run"), "messageId": .string(message.messageID),
+      "request": .object([
+        "prompt": .string(prompt), "attachments": .array(paths.map(JSONValue.string)),
+        "harness": .string(harness),
+        "cwd": .string(cwd), "model": config["model"], "reasoning": config["reasoning"],
+        "modelOptions": options,
+        "sandbox": .string(config["sandbox"].string ?? AccessLevel.ask),
+        "plan": .bool(config["plan"].bool),
+        "autoApprove": .bool(false), "resume": chat["harnessSessionId"],
+      ]),
+    ])
   }
 
   public func answer(
     chatID: String, requestID: String, questions: [JSONValue], answers: [JSONValue]
   ) async throws {
+    try await queue(
+      chatID: chatID,
+      command: Self.answerCommand(requestID: requestID, questions: questions, answers: answers))
+  }
+  /// Answers to an agent's question, as the command that delivers them.
+  public static func answerCommand(
+    requestID: String, questions: [JSONValue], answers: [JSONValue]
+  ) throws -> JSONValue {
     let encoded = try answers.map { answer -> JSONValue in
       guard let index = answer["questionIndex"].int, questions.indices.contains(index),
         let id = questions[index]["id"].string
@@ -320,21 +331,15 @@ public struct CanonicalWorkspace: Sendable {
       if let other = answer["other"].string, !other.isEmpty { labels.append(.string(other)) }
       return .object(["questionId": .string(id), "labels": .array(labels)])
     }
-    _ = try await rpc.call(
-      "QueueCommand",
-      [
-        "chatId": .string(chatID),
-        "command": .object([
-          "kind": .string("respondInput"), "requestId": .string(requestID),
-          "answers": .array(encoded),
-        ]),
-      ])
+    return .object([
+      "kind": .string("respondInput"), "requestId": .string(requestID),
+      "answers": .array(encoded),
+    ])
   }
 
+  public static let interruptCommand: JSONValue = .object(["kind": .string("interrupt")])
   public func stop(chatID: String) async throws {
-    _ = try await rpc.call(
-      "QueueCommand",
-      ["chatId": .string(chatID), "command": .object(["kind": .string("interrupt")])])
+    try await queue(chatID: chatID, command: Self.interruptCommand)
   }
 
 }

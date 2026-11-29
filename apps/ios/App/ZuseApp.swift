@@ -488,8 +488,12 @@ struct WorkspaceView: View {
         if selection?.id != session.id || newChat != nil { openChat(session) }
       }
       .onChange(of: chatsColumn) { _, column in
-        // Popping the pushed page on iPhone returns to the list.
-        if column == .sidebar && isCompact { newChat = nil }
+        // Popping the pushed page on iPhone returns to the list, and from a cloud chat, to
+        // your computer's live list.
+        if column == .sidebar && isCompact {
+          newChat = nil
+          workspace.returnToComputer()
+        }
       }
       .onChange(of: zappersColumn) { _, column in
         if column == .sidebar && isCompact {
