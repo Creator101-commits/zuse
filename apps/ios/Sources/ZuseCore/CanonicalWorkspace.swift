@@ -10,10 +10,20 @@ public struct CanonicalWorkspace: Sendable {
     let spaces = try await rpc.snapshot("WatchSpaces").array
     return spaces.compactMap { space in
       guard let id = space["id"].string else { return nil }
-      let path = space["path"].string ?? ""
-      return ProjectRow(
-        id: id, name: space["name"].string ?? URL(fileURLWithPath: path).lastPathComponent)
+      return Self.project(space: space, id: id)
     } + [ProjectRow(id: Self.projectless, name: "Chats without a project")]
+  }
+
+  /// A `WatchSpaces` space as a project: its rename (when not blank) or folder name, and the
+  /// repository identity and origin remote its computer stamped on it.
+  static func project(space: JSONValue, id: String) -> ProjectRow {
+    let path = space["path"].string ?? ""
+    let rename = space["name"].string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let folder = URL(fileURLWithPath: path).lastPathComponent
+    return ProjectRow(
+      id: id, name: !rename.isEmpty ? rename : folder.isEmpty ? path : folder,
+      repositoryId: space["repositoryId"].string,
+      remoteRepository: space["remoteRepository"].string)
   }
 
   public func sessions(projectID: String) async throws -> [SessionRow] {

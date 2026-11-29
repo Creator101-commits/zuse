@@ -65,7 +65,28 @@
       }
       projects = [ProjectRow(id: "preview-project", name: "Zuse · Preview")]
       if ProcessInfo.processInfo.arguments.contains("--home-preview") {
-        projects.append(ProjectRow(id: "preview-website", name: "Website"))
+        // Two checkouts named "zuse" from different owners (so both read `owner/repo`), and a
+        // website whose Zuse Cloud chats join its section.
+        projects = [
+          ProjectRow(
+            id: "preview-project", name: "zuse", repositoryId: "commit:5e1f0c2a",
+            remoteRepository: "github.com/swarajbachu/zuse"),
+          ProjectRow(
+            id: "preview-website", name: "website", repositoryId: "commit:9b7d41e3",
+            remoteRepository: "github.com/opcodehq/website"),
+          ProjectRow(
+            id: "preview-fork", name: "zuse", repositoryId: "commit:a83c77d0",
+            remoteRepository: "github.com/opcodehq/zuse"),
+        ]
+        sessions += [
+          SessionRow(
+            id: "preview-fork-0", projectId: "preview-fork", title: "Port the sidebar grouping",
+            providerId: "Preview", model: "sample-balanced", worktreeId: nil),
+          SessionRow(
+            id: "preview-fork-1", projectId: "preview-fork", title: "Tidy the release notes",
+            providerId: "Preview", model: "sample-balanced", worktreeId: nil),
+        ]
+        cloudChats = Self.previewHomeCloudChats()
       }
       if ProcessInfo.processInfo.arguments.contains("--zapper-preview") { loadZapperPreview() }
       if ProcessInfo.processInfo.arguments.contains("--home-preview") {
@@ -73,7 +94,8 @@
         let ago = [
           "preview-0": 4, "preview-1": 130, "preview-2": 1_500, "preview-3": 4_400,
           "preview-4": 20_000, "preview-5": 55, "preview-6": 30_000, "preview-7": 45_000,
-          "preview-8": 70_000, "preview-archived": 30_000,
+          "preview-8": 70_000, "preview-archived": 30_000, "preview-fork-0": 300,
+          "preview-fork-1": 9_000,
         ]
         zappers.loadPreviewActivity(ago.mapValues { Date(timeIntervalSinceNow: -60 * Double($0)) })
       }
@@ -252,36 +274,67 @@
     /// Sample Zuse Cloud chats for `--cloud-chats-preview`, decoded through the same path as the
     /// cloud API so they render exactly like live ones: workspace rows carry only a project id,
     /// and the projects list names their repositories.
-    static func previewCloudChats() -> [CloudChat] {
+    private static func previewWorkspace(
+      _ id: String, project: String, title: String, branch: String?, state: String,
+      desired: String = "ready", minutesAgo: Int
+    ) -> JSONValue {
       let now = Int(Date().timeIntervalSince1970 * 1000)
-      func workspace(
-        _ id: String, project: String, title: String, branch: String?, state: String,
-        desired: String = "ready", minutesAgo: Int
-      ) -> JSONValue {
+      return .object([
+        "workspaceId": .string("ws-" + id), "projectId": .string(project),
+        "chatId": .string("c-" + id), "initialSessionId": .string("s-" + id),
+        "title": .string(title), "branch": branch.map(JSONValue.string) ?? .null,
+        "state": .string(state), "desiredState": .string(desired),
+        "runtimeState": .string(state == "ready" ? "online" : "offline"),
+        "lastActivityAt": .number(Double(now - minutesAgo * 60_000)),
+      ])
+    }
+
+    /// `--home-preview`'s Zuse Cloud chats: two on the website the computer has checked out (so
+    /// they share its section), one archived, and one on a repository only Zuse Cloud has.
+    static func previewHomeCloudChats() -> [CloudChat] {
+      let rows = [
+        previewWorkspace(
+          "home-1", project: "proj_site", title: "Ship the pricing page", branch: "pricing",
+          state: "ready", desired: "ready", minutesAgo: 12),
+        previewWorkspace(
+          "home-2", project: "proj_site", title: "Tighten the signup form", branch: nil,
+          state: "paused", desired: "paused", minutesAgo: 95),
+        previewWorkspace(
+          "home-3", project: "proj_site", title: "Retire the old blog", branch: nil,
+          state: "archived", desired: "archived", minutesAgo: 9_000),
+        previewWorkspace(
+          "home-4", project: "proj_api", title: "Add rate limits to the public API",
+          branch: "rate-limits", state: "provisioning", desired: "ready", minutesAgo: 2),
+      ]
+      let projects = try? JSONValue.array([
         .object([
-          "workspaceId": .string("ws-" + id), "projectId": .string(project),
-          "chatId": .string("c-" + id), "initialSessionId": .string("s-" + id),
-          "title": .string(title), "branch": branch.map(JSONValue.string) ?? .null,
-          "state": .string(state), "desiredState": .string(desired),
-          "runtimeState": .string(state == "ready" ? "online" : "offline"),
-          "lastActivityAt": .number(Double(now - minutesAgo * 60_000)),
-        ])
-      }
+          "projectId": .string("proj_site"), "displayName": .string("opcodehq/website"),
+          "repositoryIdentity": .string("github.com/opcodehq/website"),
+        ]),
+        .object([
+          "projectId": .string("proj_api"), "displayName": .string("swarajbachu/api"),
+          "repositoryIdentity": .string("github.com/swarajbachu/api"),
+        ]),
+      ]).decode([CloudProject].self)
+      return (try? CloudClient.chats(rows, projects: projects, scope: .all)) ?? []
+    }
+
+    static func previewCloudChats() -> [CloudChat] {
       var rows = [
-        workspace(
+        previewWorkspace(
           "1", project: "proj_web", title: "Ship the pricing page", branch: "pricing-refresh",
           state: "ready", minutesAgo: 12),
-        workspace(
+        previewWorkspace(
           "2", project: "proj_api", title: "Investigate the webhook retries", branch: nil,
           state: "paused", minutesAgo: 95),
-        workspace(
+        previewWorkspace(
           "3", project: "proj_web", title: "Tighten the signup form", branch: "signup-copy",
           state: "paused", desired: "paused", minutesAgo: 2_900),
-        workspace(
+        previewWorkspace(
           "4", project: "proj_api", title: "Add rate limits to the public API",
           branch: "rate-limits", state: "provisioning", minutesAgo: 2),
         // A branch Zuse Cloud named on its own, which the list never shows.
-        workspace(
+        previewWorkspace(
           "5", project: "proj_web", title: "Fix the flaky checkout test",
           branch: "cloud-5c4156c6d7c1", state: "ready", minutesAgo: 40),
       ]
@@ -290,13 +343,19 @@
         "Translate the landing page", "Compress the hero images", "Audit the cookie banner",
         "Add dark mode to the docs", "Clean up unused routes",
       ].enumerated().map { index, title in
-        workspace(
+        previewWorkspace(
           "web-\(index)", project: "proj_web", title: title, branch: nil, state: "ready",
           minutesAgo: 1_440 * (index + 3))
       }
       let projects = try? JSONValue.array([
-        .object(["projectId": .string("proj_web"), "displayName": .string("acme/web")]),
-        .object(["projectId": .string("proj_api"), "displayName": .string("acme/api")]),
+        .object([
+          "projectId": .string("proj_web"), "displayName": .string("acme/web"),
+          "repositoryIdentity": .string("github.com/acme/web"),
+        ]),
+        .object([
+          "projectId": .string("proj_api"), "displayName": .string("acme/api"),
+          "repositoryIdentity": .string("github.com/acme/api"),
+        ]),
       ]).decode([CloudProject].self)
       return (try? CloudClient.chats(rows, projects: projects, scope: .all)) ?? []
     }

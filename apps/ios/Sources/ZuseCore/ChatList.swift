@@ -34,8 +34,8 @@ public struct ChatListRow: Hashable, Identifiable, Sendable {
   public let placeKey: String
   public let placeLabel: String
   public let projectKey: String
-  /// Nil for chats without a project.
-  public let projectName: String?
+  /// The project's name as its section heading shows it; nil for chats without a project.
+  public internal(set) var projectName: String?
   public let title: String
   public let archived: Bool
   /// When the chat last had a message, when the host says.
@@ -44,6 +44,16 @@ public struct ChatListRow: Hashable, Identifiable, Sendable {
   public let branch: String?
   /// A readable state for chats that have one, like a cloud workspace's "Paused".
   public let status: String?
+  /// The project section the chat sits in (`ChatList.homeRows` places it); nil falls back to
+  /// its own project, or for a cloud chat its repository's name.
+  public internal(set) var sectionID: String?
+  /// The repository the chat's project is a checkout of, in any spelling, for its owner's
+  /// picture.
+  public internal(set) var repository: String?
+  /// The computer project a new chat in this chat's section starts in, when there is one.
+  public internal(set) var localProjectID: String?
+  /// The cloud computer is up (the desktop's green cloud); false for computer chats.
+  public internal(set) var online = false
   public init(
     id: String, chatID: String, placeKey: String, placeLabel: String, projectKey: String,
     projectName: String?, title: String, archived: Bool = false, lastActivity: Date? = nil,
@@ -77,19 +87,34 @@ public struct ChatListRow: Hashable, Identifiable, Sendable {
   }
 }
 
-/// One project's chats in the Chats list, under the project's name. Cloud chats get sections of
-/// their own, one per repository.
+/// One project's chats in the Chats list, under the project's name: the computer's chats and
+/// Zuse Cloud's on the same repository together. A repository only Zuse Cloud has gets a section
+/// of its own (`isCloud`).
 public struct ChatListSection: Hashable, Identifiable, Sendable {
   public let id: String
   public let title: String
+  /// No computer project backs the section: it is a Zuse Cloud repository.
   public let isCloud: Bool
   public let rows: [ChatListRow]
-  public init(id: String, title: String, isCloud: Bool, rows: [ChatListRow]) {
+  /// The repository the project is a checkout of, for its owner's picture.
+  public let repository: String?
+  /// The computer project a new chat in this section starts in.
+  public let localProjectID: String?
+  public init(
+    id: String, title: String, isCloud: Bool, rows: [ChatListRow], repository: String? = nil,
+    localProjectID: String? = nil
+  ) {
     self.id = id
     self.title = title
     self.isCloud = isCloud
     self.rows = rows
+    self.repository = repository
+    self.localProjectID = localProjectID
   }
+  /// The repository owner's GitHub picture, nil when the project isn't on GitHub.
+  public var avatarURL: URL? { RepositorySpelling.avatarURL(repository) }
+  /// The section holds chats from Zuse Cloud.
+  public var hasCloudChats: Bool { rows.contains(where: \.isCloud) }
 }
 
 public struct ChatListGroup: Hashable, Identifiable, Sendable {
@@ -120,34 +145,47 @@ public enum ChatList {
   /// caller clears while a cloud workspace is the active source (its transcript replaces the
   /// computer's). `excludedChatIDs` drops chats owned by a Zapper, and `lastActivity` dates the
   /// computer rows so `recent` can order the whole list.
+  ///
+  /// Each row is placed in its project's section the way the desktop sidebar groups projects:
+  /// clones and worktrees of one repository are one project, a cloud chat joins the computer
+  /// project checked out from the same repository (its origin remote against the cloud
+  /// project's repository), and a repository only Zuse Cloud has gets a section of its own.
+  /// Section names that would repeat read `owner/repo` (`projectLabels`).
   public static func homeRows(
-    computerLabel: String, projectNames: [String: String] = [:],
+    computerLabel: String, projects: [ProjectRow] = [],
     sessions: [SessionRow] = [], archivedSessions: [SessionRow] = [],
     excludedChatIDs: Set<String> = [], lastActivity: [String: Date] = [:],
     includesComputerChats: Bool, cloudChats: [CloudChat]
   ) -> [ChatListRow] {
+    let placement = ChatListPlacement(projects: projects, cloudChats: cloudChats)
     var rows: [ChatListRow] = []
     if includesComputerChats {
       for (list, archived) in [(sessions, false), (archivedSessions, true)] {
         for session in list where !excludedChatIDs.contains(session.id) {
-          let name =
-            session.projectId == CanonicalWorkspace.projectless
-            ? nil : projectNames[session.projectId]
-          rows.append(
-            ChatListRow(
-              id: computerPlace + "|" + session.id, chatID: session.id, placeKey: computerPlace,
-              placeLabel: computerLabel, projectKey: session.projectId, projectName: name,
-              title: session.title.isEmpty ? "New chat" : session.title, archived: archived,
-              lastActivity: lastActivity[session.id]))
+          let section = placement.section(project: session.projectId)
+          var row = ChatListRow(
+            id: computerPlace + "|" + session.id, chatID: session.id, placeKey: computerPlace,
+            placeLabel: computerLabel, projectKey: session.projectId, projectName: section.name,
+            title: session.title.isEmpty ? "New chat" : session.title, archived: archived,
+            lastActivity: lastActivity[session.id])
+          row.place(in: section)
+          rows.append(row)
         }
       }
     }
-    return rows + cloudChats.map(row(cloud:))
+    return rows
+      + cloudChats.map { chat in
+        var row = row(cloud: chat)
+        let section = placement.section(cloud: chat)
+        row.projectName = section.name
+        row.place(in: section)
+        return row
+      }
   }
 
   /// A Zuse Cloud chat's row, under its repository's name.
   public static func row(cloud chat: CloudChat) -> ChatListRow {
-    ChatListRow(
+    var row = ChatListRow(
       id: cloudPlace + "|" + chat.id, chatID: chat.chatId, placeKey: cloudPlace,
       placeLabel: "Zuse Cloud", projectKey: chat.projectId, projectName: chat.repositoryName,
       title: chat.title.isEmpty ? "Untitled chat" : chat.title, archived: chat.isArchived,
@@ -155,12 +193,16 @@ public enum ChatList {
       lastActivity: chat.lastActivity, branch: namedBranch(chat.branch),
       // An archived chat says so on its own; one coming back says "Restoring".
       status: chat.isArchived && !chat.isTransitioning ? nil : chat.statusLabel)
+    row.repository = chat.repositoryIdentity
+    row.online = chat.isOnline
+    return row
   }
 
   /// The Chats list grouped by project: one section per project, the most recently active
   /// first, each with its chats newest first (`recent` decides both, so projects with no dated
-  /// chats follow in the order given). Cloud chats get their own sections by repository, even
-  /// when a computer project has the same name, so where a chat runs stays clear.
+  /// chats follow in the order given). Rows from `homeRows` carry their section, so a cloud
+  /// chat sits with the computer's chats on the same repository; rows without one group by
+  /// their own project (a cloud chat by its repository's name).
   public static func sections(
     _ rows: [ChatListRow], query: String = "", archive: ArchiveFilter = .active,
     project: String? = nil
@@ -170,20 +212,22 @@ public enum ChatList {
     for row in recent(rows, query: query, archive: archive, project: project) {
       let name = row.projectName?.trimmingCharacters(in: .whitespaces) ?? ""
       let key =
-        row.isCloud
-        ? cloudPlace + "|" + (name.isEmpty ? CloudChat.unknownRepository : name).lowercased()
-        : row.placeKey + "|" + row.projectKey
+        row.sectionID
+        ?? (row.isCloud
+          ? cloudPlace + "|" + (name.isEmpty ? CloudChat.unknownRepository : name).lowercased()
+          : row.placeKey + "|" + row.projectKey)
       if members[key] == nil { order.append(key) }
       members[key, default: []].append(row)
     }
     return order.map { key in
       let chats = members[key] ?? []
-      let first = chats[0]
-      let name = first.projectName?.trimmingCharacters(in: .whitespaces) ?? ""
+      let name = chats[0].projectName?.trimmingCharacters(in: .whitespaces) ?? ""
+      let local = chats.lazy.compactMap(\.localProjectID).first
+      let cloud = local == nil && chats.allSatisfy(\.isCloud)
       return ChatListSection(
-        id: key,
-        title: name.isEmpty ? (first.isCloud ? CloudChat.unknownRepository : noProject) : name,
-        isCloud: first.isCloud, rows: chats)
+        id: key, title: name.isEmpty ? (cloud ? CloudChat.unknownRepository : noProject) : name,
+        isCloud: cloud, rows: chats, repository: chats.lazy.compactMap(\.repository).first,
+        localProjectID: local)
     }
   }
 
@@ -270,6 +314,14 @@ public enum ChatList {
   }
 }
 
+extension ChatListRow {
+  mutating func place(in section: ChatListPlacement.Section) {
+    sectionID = section.id
+    localProjectID = section.localProjectID
+    if let repository = section.repository { self.repository = repository }
+  }
+}
+
 extension CloudChat {
   /// The chat's second line where chats from several repositories mix, like search results:
   /// its repository, branch, state and age ("acme/web · main · Paused · 2h").
@@ -307,7 +359,27 @@ public enum DitherCloud {
     (3, 12, 1), (5, 12, 1), (7, 12, 1), (9, 12, 1), (11, 12, 1), (13, 12, 1), (6, 13, 1),
     (8, 13, 1), (10, 13, 1), (12, 13, 1),
   ])
-  private static func cells(_ values: [(Int, Int, Int)]) -> [Cell] {
+  static func cells(_ values: [(Int, Int, Int)]) -> [Cell] {
     values.map { Cell(x: $0.0, y: $0.1, width: $0.2) }
   }
+}
+
+/// The dithered monitor that marks chats running on a computer, as cells on the same 16x16 grid
+/// (from `crates/ui/assets/icons/dither-monitor.svg`).
+public enum DitherMonitor {
+  public static let solid: [DitherCloud.Cell] = DitherCloud.cells([
+    (2, 2, 12), (1, 3, 3), (5, 3, 3), (9, 3, 3), (13, 3, 2), (1, 4, 2), (13, 4, 2), (1, 5, 1),
+    (13, 5, 1), (2, 6, 1), (14, 6, 1), (1, 7, 1), (13, 7, 1), (1, 8, 2), (13, 8, 2), (1, 9, 1),
+    (13, 9, 1), (2, 10, 1), (4, 10, 1), (6, 10, 1), (8, 10, 1), (10, 10, 1), (12, 10, 1),
+    (14, 10, 1), (3, 11, 1), (5, 11, 1), (7, 11, 1), (9, 11, 1), (11, 11, 1), (13, 11, 1),
+    (6, 12, 1), (8, 12, 1), (7, 13, 1), (9, 13, 1), (4, 14, 1), (6, 14, 1), (8, 14, 1),
+    (10, 14, 1),
+  ])
+  public static let faint: [DitherCloud.Cell] = DitherCloud.cells([
+    (4, 3, 1), (8, 3, 1), (12, 3, 1), (2, 5, 1), (14, 5, 1), (1, 6, 1), (13, 6, 1), (2, 7, 1),
+    (14, 7, 1), (2, 9, 1), (14, 9, 1), (1, 10, 1), (3, 10, 1), (5, 10, 1), (7, 10, 1), (9, 10, 1),
+    (11, 10, 1), (13, 10, 1), (2, 11, 1), (4, 11, 1), (6, 11, 1), (8, 11, 1), (10, 11, 1),
+    (12, 11, 1), (7, 12, 1), (9, 12, 1), (6, 13, 1), (8, 13, 1), (5, 14, 1), (7, 14, 1),
+    (9, 14, 1), (11, 14, 1), (4, 15, 8),
+  ])
 }

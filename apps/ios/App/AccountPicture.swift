@@ -5,18 +5,30 @@ import SwiftUI
 /// offline. Pictures older than a week are fetched again in the background.
 @MainActor @Observable
 final class AccountPictureStore {
-  static let shared = AccountPictureStore()
+  static let shared = AccountPictureStore(folder: "AccountPictures")
+  /// Repository owners' GitHub pictures for the Chats list's project headings, kept apart so
+  /// signing out of the account leaves them.
+  static let projects = AccountPictureStore(folder: "ProjectPictures")
   private(set) var images: [URL: NativeImage] = [:]
   /// Circular, full-colour copies for the tab bar, which draws images at their own size.
   private var tabImages: [URL: NativeImage] = [:]
   private var loading: Set<URL> = []
+  /// Pictures that couldn't be fetched this launch (an owner without one, or offline), so rows
+  /// scrolling back into view don't ask again; they keep their fallback.
+  private var failed: Set<URL> = []
   /// Bumped by `clear()`, so a load that started before sign-out doesn't write its result.
   private var generation = 0
   private static let maximumAge: TimeInterval = 7 * 24 * 60 * 60
+  private let directory: URL
+
+  init(folder: String) {
+    directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+      .appendingPathComponent(folder, isDirectory: true)
+  }
 
   func load(_ url: URL) async {
-    guard !loading.contains(url) else { return }
-    let file = Self.file(for: url)
+    guard !loading.contains(url), !failed.contains(url) else { return }
+    let file = file(for: url)
     var stale = true
     if images[url] == nil, let data = try? Data(contentsOf: file),
       let image = NativeImage(data: data)
@@ -44,7 +56,10 @@ final class AccountPictureStore {
     guard let (data, response) = try? await URLSession.shared.data(for: request),
       let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status),
       let image = NativeImage(data: data), generation == started
-    else { return }
+    else {
+      if generation == started { failed.insert(url) }
+      return
+    }
     images[url] = image
     tabImages[url] = nil
     try? FileManager.default.createDirectory(
@@ -75,14 +90,11 @@ final class AccountPictureStore {
     generation += 1
     images = [:]
     tabImages = [:]
-    try? FileManager.default.removeItem(at: Self.directory)
+    failed = []
+    try? FileManager.default.removeItem(at: directory)
   }
 
-  private static var directory: URL {
-    FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-      .appendingPathComponent("AccountPictures", isDirectory: true)
-  }
-  private static func file(for url: URL) -> URL {
+  private func file(for url: URL) -> URL {
     let name = SHA256.hash(data: Data(url.absoluteString.utf8))
       .map { String(format: "%02x", $0) }.joined()
     return directory.appendingPathComponent(name)

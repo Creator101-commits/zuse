@@ -127,7 +127,7 @@ private func cloudChat(_ id: String, title: String = "", repo: String = "acme/we
 
 @Test func homeRowsListComputerChatsThenCloudExcludingZapperChats() {
   let rows = ChatList.homeRows(
-    computerLabel: "Studio", projectNames: ["p": "Zuse"],
+    computerLabel: "Studio", projects: [ProjectRow(id: "p", name: "Zuse")],
     sessions: [sessionRow("local", project: "p"), sessionRow("zapper", project: "p")],
     archivedSessions: [sessionRow("old", project: "p", title: "Done")],
     excludedChatIDs: ["zapper"], lastActivity: ["local": Date(timeIntervalSince1970: 1000)],
@@ -201,9 +201,10 @@ private func activityRow(
   #expect(ChatList.sections([]).isEmpty)
 }
 
-@Test func sectionsKeepCloudRepositoriesApartFromComputerProjects() {
+@Test func unplacedCloudRowsGroupByRepositoryName() {
   let now = Date()
   let cloud = ChatList.cloudPlace
+  // Rows built without `homeRows` carry no section: cloud ones group by repository name.
   let rows = [
     activityRow("local", minutesAgo: 60, name: "acme/web", now: now),
     activityRow("c1", minutesAgo: 10, place: cloud, project: "web", name: "acme/web", now: now),
@@ -214,7 +215,6 @@ private func activityRow(
   let sections = ChatList.sections(rows)
   #expect(sections.map(\.title) == ["acme/web", "acme/web", "acme/api", "Cloud"])
   #expect(sections.map(\.isCloud) == [true, false, true, true])
-  // Repositories group by name, whatever its case, and their chats stay newest first.
   #expect(sections.first?.rows.map(\.chatID) == ["c1", "c3"])
   #expect(Set(sections.map(\.id)).count == sections.count)
 }
