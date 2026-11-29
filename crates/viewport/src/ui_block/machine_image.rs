@@ -1,13 +1,15 @@
-//! The `MachineImageProposal` card of a setup chat: what the agent proposes
-//! for the account's machine image (the setup script as a diff, repositories
-//! added and removed) with Apply & rebuild and Discard, then the build.
+//! The `MachineImageProposal` row of a setup chat. Each proposal updates
+//! the chat's one draft (setup script and repositories); the transcript shows
+//! it as a compact "Draft updated" row that expands to the script diff,
+//! repositories and notes. The draft is rebuilt from the floating bar above
+//! the composer ([`latest_draft`]), never from a row.
 //!
 //! Like plugin cards, the spec only names the proposal; its content and the
 //! build are read from the host's [`MachineSetupDirectory`] on every render,
-//! and the buttons emit [`UiBlockEvent::MachineSetup`] for the host to call
+//! and the bar's buttons emit [`MachineSetupAction`]s for the host to call
 //! the cloud.
 
-use super::{UiBlockEvent, UiBlockView, eid, icon};
+use super::{UiBlockView, eid, icon};
 use gpui::{prelude::*, *};
 use std::collections::HashMap;
 use zuse_protocol::machine_setup::ProposalView;
@@ -134,13 +136,13 @@ fn hunks(diff: &[DiffLine]) -> Vec<Option<&DiffLine>> {
     out
 }
 
-/// The card's headline state.
+/// The row's headline state. Every draft update reads the same, whether a
+/// newer one replaced it or not: older rows are the chat's history.
 pub fn status(view: &ProposalView) -> (&'static str, Option<&'static str>) {
     let machine = &view.machine;
     match view.proposal.state.as_str() {
-        "proposed" => ("Proposed change", None),
-        "discarded" => ("Discarded", None),
-        "superseded" => ("Replaced by a newer proposal", None),
+        "proposed" | "superseded" => ("Draft updated", None),
+        "discarded" => ("Draft discarded", None),
         _ => match machine.image_state.as_str() {
             "queued" => ("Applied", Some("Waiting to build")),
             "building" => (
@@ -162,23 +164,241 @@ pub fn status(view: &ProposalView) -> (&'static str, Option<&'static str>) {
 
 const MAX_DIFF_LINES: usize = 60;
 
+/// What a draft changes, in a few words: "Script changed · +1/−0 repos".
+pub fn draft_summary(
+    proposal: &zuse_protocol::machine_setup::Proposal,
+    saved_script: &str,
+) -> String {
+    let (added, removed) = proposal.repository_changes();
+    let mut parts = Vec::new();
+    if proposal.setup_script.trim() != saved_script.trim() {
+        parts.push("Script changed".to_owned());
+    }
+    if !added.is_empty() || !removed.is_empty() {
+        parts.push(format!("+{}/−{} repos", added.len(), removed.len()));
+    }
+    if parts.is_empty() {
+        "No changes".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// The image build's steps, in order: the server's real phases, with the
+/// owner-facing name of each. `retire-builder` and `retire-verifier` belong
+/// to the step they end.
+pub const BUILD_STEPS: [(&str, &str); 8] = [
+    ("queued", "Queued"),
+    ("allocate", "Starting build machine"),
+    ("setup", "Running setup script"),
+    ("repositories", "Adding repositories"),
+    ("sanitize", "Cleaning up"),
+    ("capture", "Saving image"),
+    ("verify", "Checking image"),
+    ("publish", "Publishing image"),
+];
+
+fn step_of(phase: &str) -> Option<usize> {
+    let phase = match phase {
+        "retire-builder" => "capture",
+        "retire-verifier" => "verify",
+        other => other,
+    };
+    BUILD_STEPS.iter().position(|(p, _)| *p == phase)
+}
+
+/// The step a failed build stopped at, from its error code. The server
+/// records the failure, not the phase it failed in (that becomes `cleanup`),
+/// so only codes that name their step map; others name none.
+pub fn failed_step(code: &str) -> Option<&'static str> {
+    let phase = match code {
+        "user_image_setup_failed" | "user_image_setup_timeout" | "user_image_setup_interrupted" => {
+            "setup"
+        }
+        "user_image_runtime_files_changed"
+        | "user_image_runtime_started"
+        | "user_image_processes_running"
+        | "user_image_sanitize_failed" => "sanitize",
+        "user_image_capture_failed"
+        | "user_image_upload_failed"
+        | "user_image_artifact_missing" => "capture",
+        "user_image_verification_failed"
+        | "user_image_fresh_boot_rejected"
+        | "user_image_verifier_lost" => "verify",
+        code if code.starts_with("user_image_repository_") => "repositories",
+        _ => return None,
+    };
+    step_of(phase).map(|i| BUILD_STEPS[i].1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepMark {
+    Done,
+    Current,
+    Failed,
+    Upcoming,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildStep {
+    pub label: &'static str,
+    pub mark: StepMark,
+    /// How long it took (done) or has run (current), when known.
+    pub elapsed_ms: Option<i64>,
+}
+
+/// The build's step list. `seen` is when this app saw each phase start
+/// (phase, epoch ms); steps it did not see run have no time. A build with
+/// no repositories to add skips that step.
+pub fn build_steps(
+    build: &zuse_protocol::cloud_computers::MachineImageBuild,
+    repositories: usize,
+    seen: &[(String, i64)],
+    now: i64,
+) -> Vec<BuildStep> {
+    let steps: Vec<usize> = (0..BUILD_STEPS.len())
+        .filter(|&i| BUILD_STEPS[i].0 != "repositories" || repositories > 0)
+        .collect();
+    let current = match build.state.as_str() {
+        "queued" => Some(0),
+        "building" => build.phase.as_deref().and_then(step_of),
+        _ => None,
+    };
+    let failed = (build.state == "failed")
+        .then(|| build.error.as_deref().and_then(failed_step))
+        .flatten()
+        .and_then(|label| BUILD_STEPS.iter().position(|(_, l)| *l == label));
+    // When each step started, as seen here; the first real step starts
+    // when the server says the build did.
+    let start = |i: usize| -> Option<i64> {
+        let phase = BUILD_STEPS[i].0;
+        seen.iter()
+            .find(|(p, _)| step_of(p) == Some(i))
+            .map(|(_, at)| *at)
+            .or_else(|| (phase == "allocate").then_some(build.started_at).flatten())
+    };
+    let end = |i: usize| -> Option<i64> {
+        steps
+            .iter()
+            .filter(|&&j| j > i)
+            .find_map(|&j| start(j))
+            .or_else(|| (build.state == "ready").then_some(build.built_at).flatten())
+    };
+    steps
+        .iter()
+        .map(|&i| {
+            let mark = match (build.state.as_str(), current, failed) {
+                ("ready", _, _) => StepMark::Done,
+                (_, Some(c), _) if i < c => StepMark::Done,
+                (_, Some(c), _) if i == c => StepMark::Current,
+                (_, _, Some(f)) if i < f => StepMark::Done,
+                (_, _, Some(f)) if i == f => StepMark::Failed,
+                _ => StepMark::Upcoming,
+            };
+            let elapsed_ms = match mark {
+                StepMark::Done => start(i).zip(end(i)).map(|(a, b)| b - a),
+                StepMark::Current | StepMark::Failed => start(i).map(|a| now - a),
+                StepMark::Upcoming => None,
+            }
+            .filter(|ms| *ms >= 0);
+            BuildStep {
+                label: BUILD_STEPS[i].1,
+                mark,
+                elapsed_ms,
+            }
+        })
+        .collect()
+}
+
+/// "45s", "3m 12s", "1h 4m".
+pub fn duration_copy(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// The last `lines` lines of a build log.
+pub fn log_tail(log: &str, lines: usize) -> String {
+    let all: Vec<&str> = log.trim_end().lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// What "Ask agent to fix" sends: the failed step, the error in plain
+/// words and the end of the log.
+pub fn fix_message(step: Option<&str>, error: &str, log: Option<&str>) -> String {
+    let mut out = match step {
+        Some(step) => format!("The machine image build failed at \"{step}\": {error}"),
+        None => format!("The machine image build failed: {error}"),
+    };
+    if let Some(log) = log.map(|l| log_tail(l, 40)).filter(|l| !l.is_empty()) {
+        out.push_str("\n\nEnd of the build log:\n```\n");
+        out.push_str(&log);
+        out.push_str("\n```");
+    }
+    out.push_str("\n\nPlease fix the setup script, test it with test_setup_script and update the draft. I'll press Rebuild.");
+    out
+}
+
+/// The `MachineImageProposal` ids a spec names, in order.
+pub fn spec_proposals(spec: &str) -> Vec<String> {
+    zuse_ui_block::parse(spec)
+        .map(|spec| component_proposals(&spec.root))
+        .unwrap_or_default()
+}
+
+fn component_proposals(root: &zuse_ui_block::Component) -> Vec<String> {
+    fn collect(node: &zuse_ui_block::Component, out: &mut Vec<String>) {
+        if let zuse_ui_block::Component::MachineImageProposal { proposal } = node {
+            out.push(proposal.clone());
+        }
+        for child in node.children() {
+            collect(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    collect(root, &mut out);
+    out
+}
+
+/// The chat's draft for the floating bar: the newest of `proposals` (the
+/// ones a chat shows), while it still differs from the saved configuration.
+/// An older proposal is never offered, even if its last read predates the
+/// newer one: the server refuses to apply it anyway.
+pub fn latest_draft<'a>(
+    directory: &'a MachineSetupDirectory,
+    proposals: &[String],
+) -> Option<(&'a str, &'a ProposalCard)> {
+    let (id, card) = proposals
+        .iter()
+        .filter_map(|id| directory.proposals.get_key_value(id))
+        .filter(|(_, card)| card.view.is_some())
+        .max_by_key(|(_, card)| card.view.as_ref().map(|v| v.proposal.created_at))?;
+    // A newer proposal still loading wins once it is read.
+    let loading = proposals.iter().any(|id| {
+        directory
+            .proposals
+            .get(id)
+            .is_none_or(|card| card.view.is_none() && card.error.is_none())
+    });
+    let view = card.view.as_ref()?;
+    // While Rebuild is in flight (or it failed) the bar stays to say so.
+    (!loading
+        && (view.draft_pending()
+            || (card.busy || card.error.is_some()) && view.proposal.state == "proposed"))
+        .then_some((id.as_str(), card))
+}
+
 impl UiBlockView {
     /// Whether the spec shows a proposal card, so the host only feeds
     /// [`Self::set_machine_setup`] to blocks that need it.
     pub fn machine_setup_proposals(&self) -> Vec<String> {
-        fn collect(node: &zuse_ui_block::Component, out: &mut Vec<String>) {
-            if let zuse_ui_block::Component::MachineImageProposal { proposal } = node {
-                out.push(proposal.clone());
-            }
-            for child in node.children() {
-                collect(child, out);
-            }
+        match &self.root {
+            Ok(root) => component_proposals(root),
+            Err(_) => Vec::new(),
         }
-        let mut out = Vec::new();
-        if let Ok(root) = &self.root {
-            collect(root, &mut out);
-        }
-        out
     }
 
     /// The host's proposals; re-renders only on change.
@@ -193,50 +413,8 @@ impl UiBlockView {
         }
     }
 
-    fn setup_button(
-        &self,
-        path: &str,
-        key: &str,
-        label: &str,
-        primary: bool,
-        enabled: bool,
-        action: MachineSetupAction,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = eid(path, key);
-        let button = if primary {
-            crate::styling::dither_action(id, label.to_owned(), enabled, true)
-        } else {
-            let p = &self.palette;
-            div()
-                .id(id)
-                .role(Role::Button)
-                .aria_label(SharedString::from(label.to_owned()))
-                .h(px(28.))
-                .px_3()
-                .flex()
-                .items_center()
-                .text_size(px(12.))
-                .text_color(p.muted_foreground)
-                .when(!enabled, |d| d.opacity(0.45))
-                .when(enabled, |d| {
-                    let fg = p.foreground;
-                    d.cursor_pointer().hover(move |s| s.text_color(fg))
-                })
-                .child(label.to_owned())
-        };
-        button
-            .when(enabled, |b| {
-                b.tab_index(0).on_click(cx.listener(move |this, _, _, cx| {
-                    if this.plugin_actions {
-                        cx.emit(UiBlockEvent::MachineSetup(action.clone()));
-                    }
-                }))
-            })
-            .into_any_element()
-    }
-
-    /// A `MachineImageProposal(id)` card.
+    /// A `MachineImageProposal(id)` row: "Draft updated" and what it
+    /// changes, expanding to the notes, script diff and repositories.
     pub(super) fn machine_image_card(
         &mut self,
         id: &str,
@@ -245,20 +423,6 @@ impl UiBlockView {
     ) -> AnyElement {
         let p = self.palette.clone();
         let card = self.machine_setup.proposals.get(id).cloned();
-        let frame = div()
-            .id(eid(path, "machine-image"))
-            .role(Role::Group)
-            .aria_label(SharedString::from("Machine image change"))
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .min_w_0()
-            .px(px(16.))
-            .py(px(14.))
-            .rounded(px(18.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.card);
         let muted = |text: String| {
             div()
                 .text_size(px(12.))
@@ -266,37 +430,124 @@ impl UiBlockView {
                 .text_color(p.muted_foreground)
                 .child(text)
         };
-        let Some(view) = card.as_ref().and_then(|c| c.view.clone()) else {
-            let line = if self.machine_setup.unavailable {
-                "Open this chat in the Zuse app to review the image change.".to_owned()
-            } else if let Some(error) = card.as_ref().and_then(|c| c.error.clone()) {
-                error
-            } else {
-                "Loading the proposed image change…".to_owned()
-            };
-            return frame
-                .child(header(&p, "Machine image change", None))
-                .child(muted(line))
-                .into_any_element();
+        let view = card.as_ref().and_then(|c| c.view.clone());
+        let open = view.is_some() && self.machine_setup_open.contains(path);
+        let (title, detail, summary) = match &view {
+            Some(view) => {
+                let (title, detail) = status(view);
+                (
+                    title.to_owned(),
+                    detail,
+                    draft_summary(&view.proposal, &view.proposal.current_setup_script),
+                )
+            }
+            None => (
+                "Draft".to_owned(),
+                None,
+                if self.machine_setup.unavailable {
+                    "Open this chat in the Zuse app to see the draft.".to_owned()
+                } else if let Some(error) = card.as_ref().and_then(|c| c.error.clone()) {
+                    error
+                } else {
+                    "Loading…".to_owned()
+                },
+            ),
         };
-        let busy = card.as_ref().is_some_and(|c| c.busy);
-        let error = card.as_ref().and_then(|c| c.error.clone());
+        let fg = p.foreground;
+        let key = path.to_owned();
+        let head = div()
+            .id(eid(path, "machine-image-toggle"))
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!("{title}: {summary}")))
+            .aria_expanded(open)
+            .h(px(30.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_w_0()
+            .child(icon("dither-monitor", 13., p.muted_foreground))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.foreground)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(p.muted_foreground)
+                    .child(match detail {
+                        Some(detail) => format!("{summary} · {detail}"),
+                        None => summary,
+                    }),
+            )
+            .when(view.is_some(), |row| {
+                row.cursor_pointer()
+                    .tab_index(0)
+                    .hover(move |s| s.text_color(fg))
+                    .child(settings_link(eid(path, "machine-image-settings"), &p))
+                    .child(icon(
+                        if open {
+                            "alt-arrow-up"
+                        } else {
+                            "alt-arrow-down"
+                        },
+                        12.,
+                        p.muted_foreground,
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.machine_setup_open.remove(&key) {
+                            this.machine_setup_open.insert(key.clone());
+                        }
+                        cx.notify();
+                    }))
+            });
+        let mut frame = div()
+            .id(eid(path, "machine-image"))
+            .role(Role::Group)
+            .aria_label(SharedString::from("Machine image draft"))
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(p.border)
+            .child(head);
+        let Some(view) = view else {
+            return frame.into_any_element();
+        };
         let proposal = &view.proposal;
-        let (title, detail) = status(&view);
-        let mut body = frame.child(header(&p, title, detail));
+        // After Rebuild the build card above the composer follows the
+        // build; an open row keeps what it did.
+        let build = (proposal.state == "applied").then(|| self.build_section(&view));
+        if !open {
+            return frame.into_any_element();
+        }
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .min_w_0()
+            .px(px(10.))
+            .pb(px(10.));
         if !proposal.notes.trim().is_empty() {
             body = body.child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(12.5))
                     .line_height(px(18.))
                     .text_color(p.foreground)
                     .child(proposal.notes.clone()),
             );
         }
-        // Setup script.
+        // Setup script: changed lines with context; "Show full script"
+        // lists every line.
         let diff = line_diff(&proposal.current_setup_script, &proposal.setup_script);
-        // Changed lines with context; "Show full script" lists every line
-        // so the owner can read all of it before applying.
         let full = self.machine_setup_full.contains(path);
         let shown: Vec<Option<&DiffLine>> = if full {
             diff.iter().map(Some).collect()
@@ -308,8 +559,8 @@ impl UiBlockView {
             .flex()
             .flex_col()
             .min_w_0()
-            .p(px(10.))
-            .rounded(px(10.))
+            .p(px(8.))
+            .rounded(px(8.))
             .bg(p.muted.opacity(0.4))
             .font_family(p.font_mono.clone())
             .text_size(px(11.5))
@@ -343,7 +594,6 @@ impl UiBlockView {
         }
         let hidden = shown.len().saturating_sub(limit);
         let toggle = (full || hidden > 0 || shown.len() < diff.len()).then(|| {
-            let fg = p.foreground;
             let key = path.to_owned();
             div()
                 .id(eid(path, "full-script"))
@@ -399,56 +649,12 @@ impl UiBlockView {
                     ),
             );
         }
-        body = body.child(label(&p, "Repositories")).child(repos);
-        // After applying: what the build did.
-        if proposal.state == "applied" {
-            body = body.child(self.build_section(&view));
-        }
-        if let Some(error) = error {
-            body = body.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.destructive)
-                    .child(error),
-            );
-        }
-        if proposal.state == "proposed" {
-            let enabled = !busy && self.plugin_actions && !self.machine_setup.unavailable;
-            body = body.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(6.))
-                    .child(self.setup_button(
-                        path,
-                        "discard",
-                        "Discard",
-                        false,
-                        enabled,
-                        MachineSetupAction::Discard {
-                            proposal: id.to_owned(),
-                        },
-                        cx,
-                    ))
-                    .child(self.setup_button(
-                        path,
-                        "apply",
-                        if busy {
-                            "Applying…"
-                        } else {
-                            "Apply & rebuild"
-                        },
-                        true,
-                        enabled,
-                        MachineSetupAction::Apply {
-                            proposal: id.to_owned(),
-                        },
-                        cx,
-                    )),
-            );
-        }
-        body.into_any_element()
+        body = body
+            .child(label(&p, "Repositories"))
+            .child(repos)
+            .children(build);
+        frame = frame.child(body);
+        frame.into_any_element()
     }
 
     fn build_section(&self, view: &ProposalView) -> Div {
@@ -527,27 +733,35 @@ impl UiBlockView {
     }
 }
 
-fn header(p: &super::UiBlockPalette, title: &str, detail: Option<&str>) -> Div {
+/// The quiet "Open in Settings" glyph of a draft row: the Machine page,
+/// where the image and its builds live.
+fn settings_link(id: ElementId, p: &super::UiBlockPalette) -> Stateful<Div> {
+    use crate::tooltip::TooltipExt as _;
+    let fg = p.foreground;
+    let muted = p.muted_foreground;
     div()
+        .id(id)
+        .role(Role::Link)
+        .aria_label(SharedString::from("Open in Settings"))
+        .tab_index(0)
+        .size(px(20.))
         .flex()
         .items_center()
-        .gap(px(8.))
-        .child(icon("dither-monitor", 16., p.foreground))
+        .justify_center()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .text_color(muted)
+        .hover(move |s| s.text_color(fg))
+        .tip_above("Open in Settings")
         .child(
-            div()
-                .text_size(px(15.))
-                .line_height(px(20.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.foreground)
-                .child(title.to_owned()),
+            svg()
+                .path("icons/settings-minimalistic.svg")
+                .size(px(12.))
+                .text_color(muted),
         )
-        .when_some(detail, |d, detail| {
-            d.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.muted_foreground)
-                    .child(format!("· {detail}")),
-            )
+        .on_click(|_, window, cx| {
+            cx.stop_propagation();
+            window.dispatch_action(Box::new(super::OpenMachineSettings), cx);
         })
 }
 
@@ -591,6 +805,173 @@ mod tests {
         assert!(fresh.iter().all(|l| matches!(l, DiffLine::Added(_))));
     }
 
+    fn view(id: &str, created_at: i64, script: &str, state: &str) -> ProposalView {
+        serde_json::from_value(serde_json::json!({
+            "proposal": {"proposalId":id,"chatId":"c","baseRevision":1,
+                "currentSetupScript":"true","setupScript":script,
+                "currentRepositories":["github.com/a/b"],"repositories":["github.com/a/b","github.com/c/d"],
+                "state":state,"createdAt":created_at},
+            "machine": {"revision":1,"recipe":{"setupScript":"true"},"createdAt":0,"imageState":"ready"}
+        }))
+        .unwrap()
+    }
+
+    fn directory(views: Vec<ProposalView>) -> MachineSetupDirectory {
+        MachineSetupDirectory {
+            proposals: views
+                .into_iter()
+                .map(|v| {
+                    (
+                        v.proposal.proposal_id.clone(),
+                        ProposalCard {
+                            view: Some(v),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            unavailable: false,
+        }
+    }
+
+    fn build(
+        state: &str,
+        phase: Option<&str>,
+        error: Option<&str>,
+    ) -> zuse_protocol::cloud_computers::MachineImageBuild {
+        zuse_protocol::cloud_computers::MachineImageBuild {
+            state: state.into(),
+            phase: phase.map(Into::into),
+            error: error.map(Into::into),
+            started_at: Some(1_000),
+            built_at: (state == "ready").then_some(121_000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn build_phases_map_to_steps_in_order() {
+        let marks = |steps: Vec<BuildStep>| -> Vec<(&'static str, StepMark)> {
+            steps.into_iter().map(|s| (s.label, s.mark)).collect()
+        };
+        use StepMark::*;
+        let queued = marks(build_steps(&build("queued", None, None), 1, &[], 0));
+        assert_eq!(queued[0], ("Queued", Current));
+        assert!(queued[1..].iter().all(|(_, m)| *m == Upcoming));
+        let setup = build_steps(&build("building", Some("setup"), None), 2, &[], 0);
+        assert_eq!(
+            marks(setup.clone())[..4],
+            [
+                ("Queued", Done),
+                ("Starting build machine", Done),
+                ("Running setup script", Current),
+                ("Adding repositories", Upcoming)
+            ]
+        );
+        // The retire phases belong to the step they end.
+        let saving = marks(build_steps(
+            &build("building", Some("retire-builder"), None),
+            0,
+            &[],
+            0,
+        ));
+        assert!(saving.contains(&("Saving image", Current)));
+        assert!(
+            !saving.iter().any(|(l, _)| *l == "Adding repositories"),
+            "no repositories"
+        );
+        let ready = build_steps(&build("ready", None, None), 1, &[], 0);
+        assert!(ready.iter().all(|s| s.mark == Done));
+        // Failures stop at the step their code names.
+        let failed = marks(build_steps(
+            &build("failed", None, Some("user_image_setup_failed")),
+            1,
+            &[],
+            0,
+        ));
+        assert!(failed.contains(&("Running setup script", Failed)));
+        assert!(failed.contains(&("Starting build machine", Done)));
+        assert!(failed.contains(&("Cleaning up", Upcoming)));
+        assert_eq!(
+            failed_step("user_image_runtime_started"),
+            Some("Cleaning up")
+        );
+        assert_eq!(
+            failed_step("user_image_fresh_boot_rejected"),
+            Some("Checking image")
+        );
+        assert_eq!(failed_step("user_image_builder_lost"), None);
+        // Times: what this app saw start, and the server's start for the first step.
+        let seen = vec![("setup".to_owned(), 31_000)];
+        let steps = build_steps(&build("building", Some("setup"), None), 0, &seen, 46_000);
+        assert_eq!(steps[1].elapsed_ms, Some(30_000), "allocate ran 1s → 31s");
+        assert_eq!(steps[2].elapsed_ms, Some(15_000), "setup has run 15s");
+        assert_eq!(duration_copy(192_000), "3m 12s");
+    }
+
+    #[test]
+    fn a_failed_build_asks_the_agent_with_step_error_and_log_tail() {
+        let log: String = (1..=60).map(|i| format!("line {i}\n")).collect();
+        let message = fix_message(
+            failed_step("user_image_setup_failed"),
+            "The setup script exited with an error.",
+            Some(&log),
+        );
+        assert!(message.starts_with("The machine image build failed at \"Running setup script\""));
+        assert!(message.contains("line 60") && !message.contains("line 20\n"));
+        assert!(message.contains("update the draft"));
+        assert!(fix_message(None, "x", None).contains("failed: x"));
+    }
+
+    #[test]
+    fn the_bar_offers_only_the_newest_draft_while_it_differs() {
+        // An older row last read as `proposed` never wins over a newer one.
+        let dir = directory(vec![
+            view("msp_a", 1, "echo a", "proposed"),
+            view("msp_b", 2, "echo b", "proposed"),
+        ]);
+        let ids = ["msp_a".to_owned(), "msp_b".to_owned()];
+        assert_eq!(latest_draft(&dir, &ids).map(|(id, _)| id), Some("msp_b"));
+        // Another chat's proposals are not this chat's draft.
+        assert_eq!(
+            latest_draft(&dir, &["msp_a".to_owned()]).map(|(id, _)| id),
+            Some("msp_a")
+        );
+        // Rebuilt: nothing left to offer.
+        let dir = directory(vec![
+            view("msp_a", 1, "echo a", "proposed"),
+            view("msp_b", 2, "echo b", "applied"),
+        ]);
+        assert!(latest_draft(&dir, &ids).is_none());
+        // A draft equal to the saved configuration offers nothing.
+        let mut same = view("msp_c", 3, "true", "proposed");
+        same.proposal.repositories = vec!["github.com/a/b".into()];
+        let dir = directory(vec![same]);
+        assert!(latest_draft(&dir, &["msp_c".to_owned()]).is_none());
+        // A newer proposal still loading holds the bar back.
+        let mut dir = directory(vec![view("msp_a", 1, "echo a", "proposed")]);
+        dir.proposals
+            .insert("msp_b".into(), ProposalCard::default());
+        assert!(latest_draft(&dir, &ids).is_none());
+    }
+
+    #[test]
+    fn summaries_name_the_script_and_repository_counts() {
+        let v = view("msp_a", 1, "echo a", "proposed");
+        assert_eq!(
+            draft_summary(&v.proposal, "true"),
+            "Script changed · +1/−0 repos"
+        );
+        assert_eq!(draft_summary(&v.proposal, "echo a"), "+1/−0 repos");
+        let mut v = v;
+        v.proposal.repositories = vec!["github.com/a/b".into()];
+        assert_eq!(draft_summary(&v.proposal, "echo a"), "No changes");
+        assert_eq!(
+            spec_proposals("root = MachineImageProposal(\"msp_a\")"),
+            ["msp_a"]
+        );
+    }
+
     #[test]
     fn status_follows_the_proposal_then_the_build() {
         let mut view = ProposalView {
@@ -603,7 +984,7 @@ mod tests {
             }))
             .unwrap(),
         };
-        assert_eq!(status(&view), ("Proposed change", None));
+        assert_eq!(status(&view), ("Draft updated", None));
         view.proposal.state = "applied".into();
         view.machine.image_state = "building".into();
         view.machine.image = Some(zuse_protocol::cloud_computers::MachineImageBuild {

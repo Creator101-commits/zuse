@@ -8897,6 +8897,21 @@ impl Transcript {
         div().w_full().child(view).into_any_element()
     }
 
+    /// The machine image proposals this chat shows, oldest first: a setup
+    /// chat's draft history, for the bar above its composer.
+    pub fn machine_setup_proposals(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter_map(|row| match &row.kind {
+                RowKind::UiBlock { spec } if spec.contains("MachineImageProposal") => {
+                    Some(zuse_viewport::ui_block::spec_proposals(spec))
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
     /// Setup chats' proposals for live image cards: reads each shown
     /// proposal once and pushes every change to the cards showing one.
     fn machine_setup_directory(
@@ -8905,13 +8920,15 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) -> std::rc::Rc<zuse_viewport::ui_block::MachineSetupDirectory> {
         use crate::machine_setup_cards::MachineSetupCards;
-        if self.state.read(cx).engine().is_none() {
+        // The cards read through the app's own engine: a cloud chat's
+        // computer going to sleep leaves them readable.
+        let cards = MachineSetupCards::shared(self.state.clone(), cx);
+        if !cards.read(cx).available(cx) {
             return std::rc::Rc::new(zuse_viewport::ui_block::MachineSetupDirectory {
                 unavailable: true,
                 ..Default::default()
             });
         }
-        let cards = MachineSetupCards::shared(self.state.clone(), cx);
         if self.machine_setup_watch.is_none() {
             self.machine_setup_watch = Some(cx.observe(&cards, |this, cards, cx| {
                 let directory = std::rc::Rc::new(cards.read(cx).directory());

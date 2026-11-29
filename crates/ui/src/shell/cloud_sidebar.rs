@@ -764,6 +764,7 @@ mod tests {
                             "canCreate": true,
                         })
                     };
+                    // "yo" is a setup chat, read through the engine's typed row.
                     let workspace = |id: &str, title: &str, at: i64| {
                         let row: zuse_model::cloud::Workspace = serde_json::from_value(json!({
                             "workspaceId": id, "projectId": "project_3d6bff4de5a34ef5b345c71dd9686801",
@@ -771,6 +772,7 @@ mod tests {
                             "initialSessionId": format!("{id}-session"), "title": title, "branch": format!("cloud/{id}"),
                             "state": "ready", "desiredState": "ready", "statusCode": "ready",
                             "revision": 1, "rpcProtocol": "zuse-rpc-v1", "createdAt": at, "updatedAt": at,
+                            "machineSetup": title == "yo",
                         }))
                         .unwrap();
                         serde_json::to_value(row).unwrap()
@@ -883,6 +885,28 @@ mod tests {
             assert_eq!(zuse.1, "opcodehq/zuse");
             assert_eq!(group("project_review").1, "zuse-review");
         });
+    }
+
+    /// A setup chat's row wears a quiet mark with its tooltip; a normal
+    /// cloud chat's row does not.
+    #[gpui::test]
+    fn setup_chat_rows_wear_the_setup_mark(cx: &mut TestAppContext) {
+        let (_shell, cx) = owner_account_sidebar(cx);
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(
+            cx.debug_bounds("chat-setup-mark-cloud:workspace_6d270d98")
+                .is_some(),
+            "the setup chat is marked"
+        );
+        assert!(
+            cx.debug_bounds("chat-setup-mark-cloud:workspace_37ce54a9")
+                .is_none(),
+            "a normal chat is not"
+        );
+        assert_eq!(
+            crate::shell::SETUP_CHAT_TIP,
+            "Setup chat — can change the machine image"
+        );
     }
 
     /// Records archive requests and acknowledges them like the controller.

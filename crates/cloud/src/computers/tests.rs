@@ -945,13 +945,22 @@ async fn setup_chat_proposals_apply_through_the_normal_recipe_and_rebuild() {
         .await
         .unwrap_err();
     assert_eq!(refused.code, "machine_setup_script_contains_secret");
+    // Several proposals over the chat keep one draft: the newest.
     let first = propose("true", vec!["carol/app".into()]).await.unwrap();
+    let middle = propose("sudo apt-get install -y jq tree", vec![])
+        .await
+        .unwrap();
     let script = "sudo apt-get install -y jq\ncommand -v cargo || curl -fsSL https://sh.rustup.rs | sh -s -- -y";
     let second = propose(script, vec!["github.com/carol/app".into()])
         .await
         .unwrap();
     assert_eq!(second.current_setup_script, "sudo apt-get install -y jq");
     assert_eq!(second.current_repositories, ["github.com/carol/app"]);
+    let drafts: Vec<String> = sqlx::query_scalar("SELECT proposal_id FROM cloud_machine_setup_proposals WHERE owner_id='user-carol' AND workspace_id='workspace-setup' AND state='proposed'")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(drafts, [second.proposal_id.clone()]);
     let path = |id: &str, action: &str| format!("/v1/cloud/machine/setup-proposals/{id}{action}");
     let (status, body) = call(
         &app,
@@ -968,6 +977,18 @@ async fn setup_chat_proposals_apply_through_the_normal_recipe_and_rebuild() {
         &app,
         "POST",
         &path(&first.proposal_id, "/apply"),
+        "carol",
+        false,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "machine_setup_proposal_superseded");
+    // The bar applies the draft it showed; an older draft never applies.
+    let (status, body) = call(
+        &app,
+        "POST",
+        &path(&middle.proposal_id, "/apply"),
         "carol",
         false,
         json!({}),

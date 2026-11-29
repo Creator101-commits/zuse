@@ -520,6 +520,10 @@ impl Workspace {
                 out["agentConnectionId"] = json!(connection);
             }
         }
+        // A setup chat: the desktop marks its row.
+        if crate::runtime::setup_workspace(row) {
+            out[zuse_protocol::machine_setup::WORKSPACE_FIELD] = json!(true);
+        }
         if crate::runtime::task_commands::command_mode(row) {
             out["commandDeliveryMode"] = json!(zuse_protocol::cloud_task_commands::MODE);
             out["commandAdmissionVersion"] = json!(zuse_protocol::cloud_task_commands::VERSION);
@@ -843,6 +847,24 @@ mod archive_projection_tests {
             }
             .public();
             assert!(public.get("agentConnectionId").is_none());
+        }
+    }
+
+    #[test]
+    fn public_marks_only_setup_chats() {
+        let setup = Workspace {
+            row: json!({"request_config":{"machineSetup":true}}),
+        }
+        .public();
+        assert!(zuse_protocol::machine_setup::is_setup_workspace(&setup));
+        assert_eq!(setup["machineSetup"], true);
+        for config in [json!({}), json!({"machineSetup":"true"})] {
+            let public = Workspace {
+                row: json!({"request_config":config}),
+            }
+            .public();
+            assert!(public.get("machineSetup").is_none());
+            assert!(!zuse_protocol::machine_setup::is_setup_workspace(&public));
         }
     }
 

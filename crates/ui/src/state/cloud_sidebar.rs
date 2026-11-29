@@ -286,6 +286,10 @@ impl AppState {
         fill(&mut row, "title", launch["firstMessage"].clone());
         fill(&mut row, "agent", launch["agent"].clone());
         fill(&mut row, "state", json!("provisioning"));
+        // Marked at once: the server's own row says the same.
+        if launch["purpose"] == zuse_protocol::machine_setup::PURPOSE {
+            row[zuse_protocol::machine_setup::WORKSPACE_FIELD] = json!(true);
+        }
         fill(&mut row, "createdAt", json!(now));
         fill(&mut row, "updatedAt", json!(now));
         self.cloud_sidebar

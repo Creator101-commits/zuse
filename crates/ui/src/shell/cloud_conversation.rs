@@ -145,6 +145,8 @@ pub(super) struct CloudConversation {
     pub(super) registering: bool,
     /// The request that records it, retried until the server confirms.
     registration: Option<(Value, Task<()>)>,
+    /// Rerenders the draft bar of a setup chat as its proposals load.
+    machine_setup_watch: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 impl gpui::EventEmitter<CloudConversationEvent> for CloudConversation {}
@@ -393,6 +395,7 @@ impl CloudConversation {
             registered: Vec::new(),
             registering: false,
             registration: None,
+            machine_setup_watch: None,
             _subscriptions: subscriptions,
         };
         this.computer.metadata = initial_metadata;
@@ -1692,6 +1695,31 @@ impl CloudConversation {
             )
     }
 }
+impl CloudConversation {
+    /// A setup chat's build card and draft bar, above its composer.
+    fn machine_setup_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let proposals = self.transcript.read(cx).machine_setup_proposals();
+        if proposals.is_empty() {
+            return None;
+        }
+        if self.machine_setup_watch.is_none() {
+            let cards =
+                crate::machine_setup_cards::MachineSetupCards::shared(self.state.clone(), cx);
+            self.machine_setup_watch = Some(cx.observe(&cards, |_, _, cx| cx.notify()));
+        }
+        // "Ask agent to fix" sends through this chat's composer; a message
+        // wakes the sleeping setup computer.
+        let composer = self.composer.downgrade();
+        let fix: crate::machine_setup_cards::FixSender =
+            std::rc::Rc::new(move |text, _window, cx| {
+                if let Some(composer) = composer.upgrade() {
+                    composer.update(cx, |composer, cx| composer.send_reply(text, cx));
+                }
+            });
+        crate::machine_setup_cards::setup_panel(&proposals, fix, cx.entity_id(), cx)
+    }
+}
+
 impl Render for CloudConversation {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
@@ -1703,6 +1731,9 @@ impl Render for CloudConversation {
         let tools_offline = self.tools_offline(cx);
         let reconnecting = self.execution.is_some();
         let show_tray = notice.is_some() || tools_offline;
+        let setup_bar = composer_visible
+            .then(|| self.machine_setup_bar(cx))
+            .flatten();
         div()
             .id("native-cloud-conversation")
             .size_full()
@@ -1749,6 +1780,9 @@ impl Render for CloudConversation {
                                         ))
                                     }),
                             )
+                        })
+                        .when_some(setup_bar, |stack, bar| {
+                            stack.child(div().mx(px(24.)).mb(px(8.)).child(bar))
                         })
                         .when(composer_visible, |stack| stack.child(self.composer.clone())),
                 )

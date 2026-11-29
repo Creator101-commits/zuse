@@ -35,6 +35,10 @@ pub use machine::StartSetupChat;
 pub fn phase_label(phase: &str) -> &'static str {
     machine::phase_copy(phase)
 }
+/// Plain words for an image build's error code.
+pub fn build_error_copy(code: &str) -> &'static str {
+    machine::error_copy(code)
+}
 /// How far along a running image build is, by phase.
 pub fn phase_fraction(phase: &str) -> f32 {
     machine::build_fraction(phase)
