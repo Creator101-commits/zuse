@@ -6,6 +6,8 @@ mod boat_tests;
 pub mod boxd;
 mod boxd_contract;
 #[cfg(test)]
+mod boxd_size_tests;
+#[cfg(test)]
 mod boxd_tests;
 pub(crate) mod boxd_wire;
 pub mod contract;

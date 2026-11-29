@@ -30,28 +30,34 @@ impl Provider for Boxd {
         self.verify_artifact(request.artifact, request.artifact_binding)
             .await?;
         // Plans sell `default` (4 vCPU / 16 GB) and `large` (8 vCPU / 32 GB).
-        let (vcpu, memory_mib) = zuse_protocol::cloud_billing::plans::size_resources(request.size)
-            .ok_or(ProviderError::Rejected)?;
-        let machine = self
-            .create_from_snapshot(request.artifact, request.name, true)
-            .await?;
-        // A machine inherits its snapshot's size. Resize only when it differs,
-        // before the runtime starts; snapshots built at the plan size skip this.
-        let memory = u64::from(memory_mib) * 1_048_576;
-        let inherited = Boxd::inspect(self, &machine.id).await?;
-        let current = inherited.as_ref().map(|m| (m.vcpu, m.memory_bytes));
-        if current != Some((Some(vcpu), Some(memory))) {
-            let started = std::time::Instant::now();
-            self.resize(&machine.id, vcpu, memory).await?;
-            tracing::info!(
-                machine = %machine.id,
-                vcpu,
-                memory_mib,
-                duration_ms = started.elapsed().as_millis() as u64,
-                "Cloud machine resized to its plan size"
-            );
+        let (vcpu, memory) = plan_size(request.size)?;
+        // A restore is born at the size its snapshot was captured at, so the
+        // snapshot record decides whether to resize. GetVm right after a create
+        // reports the size Boxd has on file, not what the machine booted with.
+        let (snapshot, machine) = tokio::join!(
+            self.inspect_snapshot(request.artifact),
+            self.create_from_snapshot(request.artifact, request.name, true)
+        );
+        let machine = machine?;
+        let born_at_plan_size = matches!(
+            &snapshot,
+            Ok(Some(snapshot)) if snapshot.vcpu == vcpu && snapshot.memory_bytes == memory
+        );
+        if !born_at_plan_size {
+            // The machine exists now. A failure here must stay retryable and
+            // never read as a refused create, or its identity would be lost.
+            self.apply_plan_size(&machine.id, vcpu, memory)
+                .await
+                .map_err(|_| ProviderError::Unavailable)?;
         }
         Ok(machine)
+    }
+    fn applies_size(&self) -> bool {
+        true
+    }
+    async fn apply_size(&self, id: &str, size: &str) -> Result<(), ProviderError> {
+        let (vcpu, memory) = plan_size(size)?;
+        self.apply_plan_size(id, vcpu, memory).await
     }
     async fn sleep(&self, id: &str) -> Result<ProviderOperation, ProviderError> {
         self.hibernate(id).await?;
@@ -152,5 +158,65 @@ impl Provider for Boxd {
                 })
                 .collect(),
         ))
+    }
+}
+
+fn plan_size(size: &str) -> Result<(u32, u64), ProviderError> {
+    let (vcpu, memory_mib) =
+        zuse_protocol::cloud_billing::plans::size_resources(size).ok_or(ProviderError::Rejected)?;
+    Ok((vcpu, u64::from(memory_mib) * 1_048_576))
+}
+
+impl Boxd {
+    /// Resize, then re-read the machine until Boxd reports the plan size.
+    /// Never converging is a visible, retryable failure, not a silent 1 vCPU.
+    pub(crate) async fn apply_plan_size(
+        &self,
+        id: &str,
+        vcpu: u32,
+        memory: u64,
+    ) -> Result<(), ProviderError> {
+        let started = std::time::Instant::now();
+        let persisted = self.resize(id, vcpu, memory).await?;
+        let memory_mib = memory / 1_048_576;
+        if persisted.is_some_and(|persisted| persisted != (vcpu, memory)) {
+            tracing::warn!(
+                machine = %id,
+                vcpu,
+                memory_mib,
+                "Cloud machine resize kept a different size than its plan"
+            );
+            return Err(ProviderError::Unavailable);
+        }
+        let (checks, interval) = self.size_checks;
+        for check in 0..checks.max(1) {
+            if check > 0 {
+                tokio::time::sleep(interval).await;
+            }
+            // A failed read is not a verdict; keep checking within the bound.
+            if let Ok(Some(machine)) = Boxd::inspect(self, id).await
+                && machine.vcpu == Some(vcpu)
+                && machine.memory_bytes == Some(memory)
+            {
+                tracing::info!(
+                    machine = %id,
+                    vcpu,
+                    memory_mib,
+                    checks = check + 1,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "Cloud machine resized to its plan size"
+                );
+                return Ok(());
+            }
+        }
+        tracing::warn!(
+            machine = %id,
+            vcpu,
+            memory_mib,
+            checks,
+            duration_ms = started.elapsed().as_millis() as u64,
+            "Cloud machine did not reach its plan size after resizing"
+        );
+        Err(ProviderError::Unavailable)
     }
 }

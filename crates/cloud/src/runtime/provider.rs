@@ -245,7 +245,12 @@ impl AllocationProvider for RuntimeProvider {
             }
         }
         let (staged, command) = launch_command(launch, layout);
-        let command = format!("{verification}{command}");
+        let size_check = if self.provider.applies_size() {
+            guest_size_check(&self.size).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let command = format!("{verification}{size_check}{command}");
         self.startup_timings
             .measure(
                 "bootCredentialUpload",
@@ -263,6 +268,22 @@ impl AllocationProvider for RuntimeProvider {
         super::launch_report::record(machine, &result);
         if result.exit_code == 78 {
             return Err(ProviderError::Rejected);
+        }
+        if result.exit_code == BELOW_PLAN_SIZE {
+            // The provider's record cannot be trusted over the computer's own
+            // count: resize it and let the retried attempt launch at size.
+            tracing::warn!(
+                machine,
+                size = %self.size,
+                "Cloud machine runs below its plan size; resizing it before launch"
+            );
+            self.startup_timings
+                .measure(
+                    "planSizeRepair",
+                    self.provider.apply_size(machine, &self.size),
+                )
+                .await?;
+            return Err(ProviderError::Unavailable);
         }
         if result.exit_code != 0 {
             return Err(ProviderError::Unavailable);
@@ -401,6 +422,21 @@ impl AllocationProvider for RuntimeProvider {
         }
         serde_json::from_slice(&result.stdout).map_err(|_| ProviderError::InvalidResponse)
     }
+}
+/// Launch exit code when the computer's own CPU count or memory is below its plan.
+const BELOW_PLAN_SIZE: i32 = 79;
+/// Shell lines that refuse to launch (exit 79) when the computer itself sees
+/// fewer CPUs or less memory than its plan. Memory allows a quarter for what
+/// the kernel keeps; the next smaller size has half the memory.
+pub(super) fn guest_size_check(size: &str) -> Option<String> {
+    let (vcpu, memory_mib) = zuse_protocol::cloud_billing::plans::size_resources(size)?;
+    let least_kib = u64::from(memory_mib) * 1024 * 3 / 4;
+    Some(format!(
+        "cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 0)\n\
+         memory=$(awk '/^MemTotal:/ {{ print $2 }}' /proc/meminfo 2>/dev/null || echo 0)\n\
+         if [ \"${{cpus:-0}}\" -lt {vcpu} ] || [ \"${{memory:-0}}\" -lt {least_kib} ]; then \
+         echo \"runtime_below_plan_size cpus=$cpus memory_kib=$memory\" >&2; exit {BELOW_PLAN_SIZE}; fi\n"
+    ))
 }
 /// Shell lines that refuse to launch (exit 78) unless the bound runtime and
 /// manifest hashes match on the computer.

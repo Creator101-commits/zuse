@@ -370,6 +370,17 @@ async fn lifecycle(run: &mut Run<'_>, target: &Target, options: &Options, starte
     run.trait_("nodeVersion", fresh["nodeVersion"].clone());
     run.trait_("sshAvailable", fresh["sshd"].clone());
     run.trait_("cpus", fresh["cpus"].clone());
+    // Providers that resize after create must hand over the plan's CPUs, as
+    // the computer itself counts them (2026-11-29: one run stayed at 1).
+    if run.provider.applies_size() {
+        let planned = zuse_protocol::cloud_billing::plans::size_resources("default")
+            .map_or(0, |(vcpu, _)| u64::from(vcpu));
+        run.check(
+            "planSizeCpus",
+            fresh["cpus"].as_u64().is_some_and(|cpus| cpus >= planned),
+            json!({"cpus":fresh["cpus"],"planned":planned}),
+        );
+    }
     // A trait, not a check: bases without the in-place runtime update helper
     // remain certifiable (they use "Update computer" instead).
     run.trait_(
