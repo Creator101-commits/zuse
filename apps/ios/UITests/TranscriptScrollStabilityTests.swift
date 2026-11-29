@@ -6,7 +6,7 @@ final class TranscriptScrollStabilityTests: XCTestCase {
     let app = XCUIApplication()
     app.launchArguments = ["--native-preview", "--conversation-preview", "--streaming-preview"]
     app.launch()
-    let transcript = app.collectionViews["chat-transcript"]
+    let transcript = app.scrollViews["chat-transcript"]
     XCTAssertTrue(transcript.waitForExistence(timeout: 20))
     // Scroll well away from the latest message, to the start of the conversation.
     for _ in 0..<4 {

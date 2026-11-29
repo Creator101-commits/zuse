@@ -7,8 +7,10 @@ import ZuseCore
 #endif
 
 #if os(iOS)
-  /// UIKit owns recycling and scroll position; SwiftUI only renders visible message cells.
-  struct TranscriptView: UIViewControllerRepresentable {
+  /// The conversation, newest at the bottom. SwiftUI lays rows out one after another at their
+  /// real height, so they can't overlap or jump while they measure. The list follows new content
+  /// only while the reader is at the latest message; scrolled back, what they read stays put.
+  struct TranscriptView: View {
     let messages: [ChatMessage]
     let sessionID: String
     let rpc: RPCClient?
@@ -18,382 +20,138 @@ import ZuseCore
     var respond: ((ChatMessage, String) async throws -> Void)?
     /// Opens the computer's working changes from a turn's changes card.
     var openChanges: (() -> Void)?
-    func makeUIViewController(context: Context) -> TranscriptController { TranscriptController() }
-    func updateUIViewController(_ controller: TranscriptController, context: Context) {
-      controller.setBottomInset(bottomInset)
-      controller.respond = respond
-      controller.setOpenChanges(openChanges)
-      controller.setConnection(rpc)
-      controller.update(messages, sessionID: sessionID, running: running)
+
+    var body: some View {
+      TranscriptScroll(
+        items: ChatTimeline.project(messages, running: running), rpc: rpc,
+        bottomInset: bottomInset, respond: respond, openChanges: openChanges
+      )
+      // Each chat keeps its own scroll state and opens at its latest message.
+      .id(sessionID)
     }
   }
 
-  @MainActor final class TranscriptController: UIViewController, UICollectionViewDelegate {
-    var respond: ((ChatMessage, String) async throws -> Void)?
-    private var rpc: RPCClient?
-    private var connectionChanged = false
-    private var openChanges: (() -> Void)?
-    func setConnection(_ value: RPCClient?) {
-      if rpc !== value {
-        rpc = value
-        connectionChanged = true
-      }
+  /// One message row. It compares only its content, so an update re-renders the rows that
+  /// changed (a streaming reply) rather than every visible row.
+  private struct TranscriptRow: View, @MainActor Equatable {
+    let item: TimelineItem
+    let rpc: RPCClient?
+    let respond: ((ChatMessage, String) async throws -> Void)?
+    let openChanges: (() -> Void)?
+    static func == (lhs: Self, rhs: Self) -> Bool {
+      lhs.item == rhs.item && lhs.rpc === rhs.rpc
+        && (lhs.respond == nil) == (rhs.respond == nil)
+        && (lhs.openChanges == nil) == (rhs.openChanges == nil)
     }
-    /// Cells capture the action when configured, so gaining or losing it reconfigures them.
-    func setOpenChanges(_ value: (() -> Void)?) {
-      if (openChanges == nil) != (value == nil) { connectionChanged = true }
-      openChanges = value
+    var body: some View {
+      TimelineItemView(
+        item: item, rpc: rpc, respond: respond, resize: TranscriptScroll.resizeInPlace,
+        openChanges: openChanges)
     }
-    private var collection: UICollectionView!
-    private var dataSource: UICollectionViewDiffableDataSource<Int, String>!
-    private var rows: [String: TimelineItem] = [:]
-    private var sessionID = ""
-    private var applying = false
-    private var queued: ([ChatMessage], String, Bool)?
-    override func viewDidLoad() {
-      super.viewDidLoad()
-      let size = NSCollectionLayoutSize(
-        widthDimension: .fractionalWidth(1), heightDimension: .estimated(60))
-      let item = NSCollectionLayoutItem(layoutSize: size)
-      let group = NSCollectionLayoutGroup.vertical(layoutSize: size, subitems: [item])
-      let section = NSCollectionLayoutSection(group: group)
-      collection = UICollectionView(
-        frame: .zero,
-        collectionViewLayout: UICollectionViewCompositionalLayout(section: section))
-      collection.selfSizingInvalidation = .enabledIncludingConstraints
-      collection.accessibilityIdentifier = "chat-transcript"
-      view.backgroundColor = AppTheme.background
-      collection.backgroundColor = .clear
-      collection.keyboardDismissMode = .interactive
-      collection.delegate = self
-      collection.allowsSelection = false
-      collection.alwaysBounceVertical = true
-      // Hidden until its first layout settles: rows measured mid-transition overlap for a few
-      // frames before they find their heights.
-      collection.alpha = 0
-      collection.translatesAutoresizingMaskIntoConstraints = false
-      view.addSubview(collection)
-      NSLayoutConstraint.activate([
-        collection.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-        collection.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-        collection.topAnchor.constraint(equalTo: view.topAnchor),
-        collection.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-      ])
-      let registration = UICollectionView.CellRegistration<UICollectionViewCell, String> {
-        [weak self] cell, _, id in
-        guard let row = self?.rows[id] else { return }
-        cell.contentConfiguration = UIHostingConfiguration {
-          TimelineItemView(
-            item: row, rpc: self?.rpc, respond: self?.respond,
-            resize: { [weak self] change in self?.resizeDisclosure(change) },
-            openChanges: self?.openChanges == nil ? nil : { [weak self] in self?.openChanges?() }
-          )
-          .id(row.id)
-        }.margins(
-          .all, 0
-        ).minSize(width: 0, height: 0)
-        cell.backgroundConfiguration = .clear()
-      }
-      dataSource = UICollectionViewDiffableDataSource<Int, String>(collectionView: collection) {
-        view, index, id in
-        view.dequeueConfiguredReusableCell(using: registration, for: index, item: id)
-      }
-    }
-    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-      view.window?.endEditing(true)
-      userScrolled = true
-    }
-    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-      if !decelerate { scrollingEnded() }
-    }
-    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { scrollingEnded() }
-    /// Work held back while a finger or momentum was moving the list.
-    private func scrollingEnded() {
-      guard deferredViewportRemeasure else { return }
-      deferredViewportRemeasure = false
-      remeasure(.visible)
-    }
-    /// The list moves only for the person scrolling it: updates and re-measuring never rewrite
-    /// the position under a finger or during momentum.
-    private var scrolling: Bool { collection.isDragging || collection.isDecelerating }
-    /// Until the person scrolls a chat, it stays pinned to its latest message.
-    private var userScrolled = false
-    private var deferredViewportRemeasure = false
-    private var revealed = false
-    /// Set once the page finished appearing: before that its size is still settling (the push,
-    /// the tab bar hiding), so the first reveal waits for the full re-measure after it.
-    private var appeared = false
-    private var revealTask: DispatchWorkItem?
-    /// Shows the transcript once its rows have their real heights.
-    private func reveal() {
-      revealTask?.cancel()
-      revealTask = nil
-      guard !revealed else { return }
-      revealed = true
-      UIView.animate(withDuration: 0.15) { self.collection.alpha = 1 }
-    }
-    /// Reveals after the layout has had a pass to settle, or at the latest after `limit`.
-    private func revealSoon(limit: TimeInterval = 0.6) {
-      guard !revealed else { return }
-      guard appeared else {
-        // The re-measure after appearing reveals it; this only covers a page that never does.
-        revealTask?.cancel()
-        let fallback = DispatchWorkItem { [weak self] in self?.reveal() }
-        revealTask = fallback
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: fallback)
-        return
-      }
-      DispatchQueue.main.async { [weak self] in
-        guard let self else { return }
-        UIView.performWithoutAnimation { self.collection.layoutIfNeeded() }
-        DispatchQueue.main.async { [weak self] in
-          guard let self, self.view.window != nil, self.measuredWidth > 0 else { return }
-          self.reveal()
-        }
-      }
-      revealTask?.cancel()
-      let fallback = DispatchWorkItem { [weak self] in self?.reveal() }
-      revealTask = fallback
-      DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: fallback)
-    }
-    private var previousViewportHeight: CGFloat = 0
-    private var measuredWidth: CGFloat = 0
-    /// Re-measuring waits for a snapshot in flight, then runs once it lands.
-    private enum Remeasure: Int, Comparable {
-      case none, visible, all
-      static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
-    }
-    private var pendingRemeasure = Remeasure.none
-    override func viewDidAppear(_ animated: Bool) {
-      super.viewDidAppear(animated)
-      appeared = true
-      // Rows laid out while the chat was hidden (under another page, or while a split view
-      // column was resizing) carry heights for another width.
-      remeasure(.all)
-    }
-    /// Self-sized hosting cells keep the height they had at the width they were measured at, and
-    /// the layout stacks rows by those heights. After the column changes width every row has to
-    /// measure again, or rows overlap; after the viewport changes height, the visible rows do.
-    private func remeasure(_ scope: Remeasure) {
-      guard dataSource != nil, scope != .none else { return }
-      ZuseTrace.log(
-        "transcript",
-        "remeasure \(scope) dragging=\(collection.isDragging) decel=\(collection.isDecelerating)")
-      if applying {
-        pendingRemeasure = max(pendingRemeasure, scope)
-        return
-      }
-      let snapshot = dataSource.snapshot()
-      guard !snapshot.itemIdentifiers.isEmpty else { return }
-      let position = savePosition()
-      applying = true
-      let done: () -> Void = { [weak self] in
-        guard let self else { return }
-        UIView.performWithoutAnimation {
-          self.collection.collectionViewLayout.invalidateLayout()
-          self.collection.layoutIfNeeded()
-        }
-        restore(position)
-        if scope == .all { reveal() }
-        finishApply()
-      }
-      UIView.performWithoutAnimation {
-        if scope == .all {
-          // A new width changes every row's height: measure them all again.
-          dataSource.applySnapshotUsingReloadData(snapshot, completion: done)
-        } else {
-          // A new viewport (the tab bar hiding, the keyboard) can change how visible rows lay
-          // out, so they measure again.
-          var reconfigured = snapshot
-          reconfigured.reconfigureItems(
-            collection.indexPathsForVisibleItems.compactMap { dataSource.itemIdentifier(for: $0) })
-          dataSource.apply(reconfigured, animatingDifferences: false, completion: done)
-        }
-      }
-    }
-    private struct Position {
-      let atBottom: Bool
-      let anchorID: String?
-      let offset: CGFloat?
-    }
-    private var isAtBottom: Bool {
-      collection.contentSize.height - collection.bounds.maxY
-        + collection.adjustedContentInset.bottom < 100
-    }
-    private func savePosition() -> Position {
-      let anchor = collection.indexPathsForVisibleItems.sorted().first
-      return Position(
-        atBottom: isAtBottom,
-        anchorID: anchor.flatMap { dataSource.itemIdentifier(for: $0) },
-        offset: anchor.flatMap { collection.layoutAttributesForItem(at: $0)?.frame.minY }.map {
-          $0 - collection.contentOffset.y
-        })
-    }
-    private func restore(_ position: Position) {
-      if scrolling { return }
-      if position.atBottom || !userScrolled, !TranscriptPreviewFlags.startAtTop {
-        scrollToLatest(sessionID: sessionID, remainingPasses: 2)
-      } else if let id = position.anchorID, let offset = position.offset,
-        let path = dataSource.indexPath(for: id),
-        let attributes = collection.layoutAttributesForItem(at: path)
-      {
-        let before = collection.contentOffset.y
-        collection.contentOffset.y = attributes.frame.minY - offset
-        ZuseTrace.log(
-          "transcript",
-          "restore offset \(Int(before))→\(Int(collection.contentOffset.y)) dragging=\(collection.isDragging)"
-        )
-      }
-    }
-    /// Ends a snapshot apply, then runs whatever waited for it.
-    private func finishApply() {
-      applying = false
-      if let queued {
-        self.queued = nil
-        update(queued.0, sessionID: queued.1, running: queued.2)
-      }
-      if !applying, pendingRemeasure != .none {
-        let scope = pendingRemeasure
-        pendingRemeasure = .none
-        remeasure(scope)
-      }
-    }
-    override func viewDidLayoutSubviews() {
-      super.viewDidLayoutSubviews()
-      let height = collection.bounds.height
-      defer { previousViewportHeight = height }
-      // Rows measured while the chat was off screen or mid-transition can carry another width.
-      if abs(collection.bounds.width - measuredWidth) > 1, collection.bounds.width > 0 {
-        let first = measuredWidth == 0
-        measuredWidth = collection.bounds.width
-        if !first { remeasure(.all) }
-      }
-      guard previousViewportHeight > 0, abs(height - previousViewportHeight) > 1 else { return }
-      ZuseTrace.log(
-        "transcript",
-        "viewport \(Int(previousViewportHeight))→\(Int(height)) dragging=\(collection.isDragging) decel=\(collection.isDecelerating)"
-      )
-      // A new viewport (the tab bar hiding, the keyboard) can leave self-sized rows at stale
-      // positions; re-measuring the visible rows puts them back in place, once scrolling stops.
-      guard !scrolling else {
-        deferredViewportRemeasure = true
-        return
-      }
-      remeasure(.visible)
-      let previousDistance =
-        collection.contentSize.height - collection.contentOffset.y
-        - previousViewportHeight + collection.adjustedContentInset.bottom
-      if previousDistance < 100 {
-        scrollToLatest(sessionID: sessionID, remainingPasses: 0)
-      }
-    }
-    func setBottomInset(_ height: CGFloat) {
-      loadViewIfNeeded()
-      guard abs(collection.contentInset.bottom - height) > 0.5 else { return }
-      ZuseTrace.log(
-        "transcript",
-        "bottom inset \(Int(collection.contentInset.bottom))→\(Int(height)) dragging=\(collection.isDragging)"
-      )
-      let atBottom =
-        collection.contentSize.height - collection.bounds.maxY
-        + collection.adjustedContentInset.bottom < 40
-      collection.contentInset.bottom = height
-      collection.verticalScrollIndicatorInsets.bottom = height
-      if atBottom && !collection.isDragging && !collection.isDecelerating {
-        let y = max(
-          -collection.adjustedContentInset.top,
-          collection.contentSize.height - collection.bounds.height
-            + collection.adjustedContentInset.bottom)
-        collection.setContentOffset(CGPoint(x: 0, y: y), animated: false)
-      }
-    }
-    private func resizeDisclosure(_ change: () -> Void) {
-      // The collection owns cell geometry. Avoid competing SwiftUI and UIKit height animations.
-      UIView.performWithoutAnimation {
-        change()
-        collection.collectionViewLayout.invalidateLayout()
-        collection.layoutIfNeeded()
-      }
-      DispatchQueue.main.async { [weak self] in
-        guard let self else { return }
-        UIView.performWithoutAnimation {
-          self.collection.collectionViewLayout.invalidateLayout()
-          self.collection.layoutIfNeeded()
-        }
-      }
-    }
-    func update(_ messages: [ChatMessage], sessionID: String, running: Bool) {
-      loadViewIfNeeded()
-      if applying {
-        queued = (messages, sessionID, running)
-        return
-      }
-      let changedSession = self.sessionID != sessionID
-      if changedSession {
-        userScrolled = false
-        if revealed, !dataSource.snapshot().itemIdentifiers.isEmpty {
-          revealed = false
-          collection.alpha = 0
-        }
-      }
-      let prior = dataSource.snapshot().itemIdentifiers
-      let presented = ChatTimeline.project(messages, running: running)
-      let incoming = presented.map(\.id)
-      let changed = presented.filter { connectionChanged || rows[$0.id] != $0 }.map(\.id)
-      connectionChanged = false
-      guard changedSession || incoming != prior || !changed.isEmpty else { return }
-      ZuseTrace.log(
-        "transcript",
-        "update rows=\(incoming.count) changed=\(changed.count) newSession=\(changedSession) dragging=\(collection.isDragging)"
-      )
-      let atBottom =
-        collection.contentSize.height - collection.bounds.maxY
-        + collection.adjustedContentInset.bottom < 100
-      let anchor = collection.indexPathsForVisibleItems.sorted().first
-      let anchorID = anchor.flatMap { dataSource.itemIdentifier(for: $0) }
-      let offset = anchor.flatMap { collection.layoutAttributesForItem(at: $0)?.frame.minY }.map {
-        $0 - collection.contentOffset.y
-      }
-      self.sessionID = sessionID
-      rows = Dictionary(uniqueKeysWithValues: presented.map { ($0.id, $0) })
-      var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
-      snapshot.appendSections([0])
-      snapshot.appendItems(incoming)
-      let existing = Set(prior)
-      snapshot.reconfigureItems(changed.filter { existing.contains($0) })
-      applying = true
-      UIView.performWithoutAnimation {
-        dataSource.apply(snapshot, animatingDifferences: false) { [weak self] in
-          guard let self else { return }
-          UIView.performWithoutAnimation { self.collection.layoutIfNeeded() }
-          let pinned = changedSession || atBottom || !userScrolled
-          if scrolling {
-            // A streaming reply grows below what is being read; nothing visible moves.
-            ZuseTrace.log("transcript", "update while scrolling: position left alone")
-          } else if pinned, !incoming.isEmpty, !TranscriptPreviewFlags.startAtTop {
-            scrollToLatest(sessionID: sessionID, remainingPasses: 3)
-          } else if let anchorID, let offset, let path = dataSource.indexPath(for: anchorID),
-            let attributes = collection.layoutAttributesForItem(at: path)
-          {
-            collection.contentOffset.y = attributes.frame.minY - offset
+  }
+
+  private struct TranscriptScroll: View {
+    let items: [TimelineItem]
+    let rpc: RPCClient?
+    let bottomInset: CGFloat
+    let respond: ((ChatMessage, String) async throws -> Void)?
+    let openChanges: (() -> Void)?
+    @State private var position = ScrollPosition(
+      edge: TranscriptPreviewFlags.startAtTop ? .top : .bottom)
+    /// Whether new content scrolls into view: true at the latest message, false once the reader
+    /// takes hold of the list, and true again when they let go at the bottom.
+    @State private var following = !TranscriptPreviewFlags.startAtTop
+    /// Hidden while the page settles on appearing, then faded in.
+    @State private var settled = false
+    @State private var geometryChanges = 0
+
+    var body: some View {
+      ScrollView {
+        LazyVStack(spacing: 0) {
+          ForEach(items) { item in
+            TranscriptRow(item: item, rpc: rpc, respond: respond, openChanges: openChanges)
+              .equatable()
           }
-          if incoming.isEmpty { reveal() } else { revealSoon() }
-          finishApply()
         }
+        .scrollTargetLayout()
+      }
+      .scrollPosition($position)
+      .defaultScrollAnchor(
+        TranscriptPreviewFlags.startAtTop ? .top : .bottom, for: .initialOffset
+      )
+      // Following, every size change (a streamed line, a new row measuring, the composer)
+      // keeps the latest message at the bottom; scrolled back, the top stays where it is, so
+      // what is being read doesn't move.
+      .defaultScrollAnchor(following ? .bottom : .top, for: .sizeChanges)
+      .contentMargins(.bottom, bottomInset, for: .scrollContent)
+      // Scrolling back to read puts the keyboard away at once, as it did before.
+      .scrollDismissesKeyboard(.immediately)
+      .onScrollGeometryChange(for: [Int].self) { geometry in
+        // Watched only while opening: once shown, scrolling must not redraw the list.
+        settled
+          ? []
+          : [
+            Int(geometry.contentSize.height), Int(geometry.contentOffset.y),
+            Int(geometry.containerSize.height), Int(geometry.contentInsets.bottom),
+          ]
+      } action: { _, _ in
+        // Opening, the composer measures itself, the tab bar leaves and rows load for the
+        // first time, each moving the list; it shows once that has stopped.
+        if !settled { geometryChanges += 1 }
+      }
+      .onScrollPhaseChange { old, phase, context in
+        if phase == .interacting {
+          following = false
+        } else if phase == .idle, old == .interacting || old == .decelerating {
+          // Only the reader's own scrolling decides; the scroll view's settling never does.
+          following = Self.isAtLatest(context.geometry)
+        }
+      }
+      // While following, new content and a resized composer bring the end into view exactly.
+      .onChange(of: items.last) { followLatest() }
+      .onChange(of: bottomInset) { followLatest() }
+      .accessibilityIdentifier("chat-transcript")
+      .opacity(settled ? 1 : 0)
+      .task {
+        // Shown once the geometry has been still for 200 ms, and after 1.5 s at the latest.
+        let opened = ContinuousClock.now
+        var seen = -1
+        while !settled, ContinuousClock.now - opened < .milliseconds(1500) {
+          if seen == geometryChanges, ContinuousClock.now - opened > .milliseconds(200) { break }
+          seen = geometryChanges
+          try? await Task.sleep(for: .milliseconds(200))
+        }
+        followLatest()
+        withAnimation(.easeOut(duration: 0.15)) { settled = true }
       }
     }
-    private func scrollToLatest(sessionID: String, remainingPasses: Int) {
-      guard self.sessionID == sessionID, let last = dataSource.snapshot().itemIdentifiers.last,
-        let path = dataSource.indexPath(for: last), !collection.isDragging,
-        !collection.isDecelerating
-      else { return }
-      collection.layoutIfNeeded()
-      collection.scrollToItem(at: path, at: .bottom, animated: false)
-      if remainingPasses > 0 {
-        DispatchQueue.main.async { [weak self] in
-          self?.scrollToLatest(sessionID: sessionID, remainingPasses: remainingPasses - 1)
-        }
+
+    private func followLatest() {
+      guard following, !TranscriptPreviewFlags.startAtTop else { return }
+      scrollToEnd()
+      // A row that just appeared is placed by an estimate; once it has measured (the next
+      // layout pass, and shortly after for text that lays out late), the end is set again.
+      Task { @MainActor in
+        await Task.yield()
+        if following { scrollToEnd() }
+        try? await Task.sleep(for: .milliseconds(50))
+        if following { scrollToEnd() }
       }
+    }
+    private func scrollToEnd() {
+      var quiet = Transaction()
+      quiet.disablesAnimations = true
+      withTransaction(quiet) { position.scrollTo(edge: .bottom) }
+    }
+    /// Within a short distance of the end counts as reading the latest message.
+    private static func isAtLatest(_ geometry: ScrollGeometry) -> Bool {
+      geometry.visibleRect.maxY >= geometry.contentSize.height - 60
+    }
+    /// A row opening or closing a disclosure changes height in place, without animation.
+    static let resizeInPlace: RowResize = { change in
+      var quiet = Transaction()
+      quiet.disablesAnimations = true
+      withTransaction(quiet, change)
     }
   }
 
