@@ -154,7 +154,9 @@
           ]), sessionID: session.id)
       } else {
         // Every other chat preview goes through the same path as a connected computer.
-        let running = arguments.contains("--running-preview")
+        let streaming = arguments.contains("--streaming-preview")
+        ZuseTrace.log("preview", "arguments \(arguments.dropFirst().joined(separator: " "))")
+        let running = arguments.contains("--running-preview") || streaming
         var fold = CanonicalTranscript()
         try fold.apply(
           .object(["reset": .array(PreviewConversation.entries(running: running))]))
@@ -167,6 +169,26 @@
               "chatId": .string(session.id), "status": .string("working"),
               "updatedAt": .string(Date().formatted(.iso8601)),
             ]), sessionID: session.id)
+        }
+        if streaming {
+          // The running reply grows every 300 ms, like a live turn, to exercise scrolling
+          // while rows change height.
+          let sessionID = session.id
+          Task { [weak self] in
+            var words = ""
+            for step in 1...200 {
+              try? await Task.sleep(for: .milliseconds(300))
+              words += (step % 7 == 0 ? "\n\n" : "") + "streamed word \(step) "
+              var fold = CanonicalTranscript()
+              try? fold.apply(
+                .object([
+                  "reset": .array(PreviewConversation.entries(running: true, streamed: words))
+                ]))
+              guard let self, self.selectedSession?.id == sessionID else { return }
+              self.transcript.replaceCanonical(
+                fold.messages(sessionID: sessionID), interactions: fold.interactions)
+            }
+          }
         }
       }
       connectionState = "Preview · offline"

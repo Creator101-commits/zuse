@@ -68,6 +68,9 @@ import ZuseCore
       collection.delegate = self
       collection.allowsSelection = false
       collection.alwaysBounceVertical = true
+      // Hidden until its first layout settles: rows measured mid-transition overlap for a few
+      // frames before they find their heights.
+      collection.alpha = 0
       collection.translatesAutoresizingMaskIntoConstraints = false
       view.addSubview(collection)
       NSLayoutConstraint.activate([
@@ -98,6 +101,60 @@ import ZuseCore
     }
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
       view.window?.endEditing(true)
+      userScrolled = true
+    }
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+      if !decelerate { scrollingEnded() }
+    }
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { scrollingEnded() }
+    /// Work held back while a finger or momentum was moving the list.
+    private func scrollingEnded() {
+      guard deferredViewportRemeasure else { return }
+      deferredViewportRemeasure = false
+      remeasure(.visible)
+    }
+    /// The list moves only for the person scrolling it: updates and re-measuring never rewrite
+    /// the position under a finger or during momentum.
+    private var scrolling: Bool { collection.isDragging || collection.isDecelerating }
+    /// Until the person scrolls a chat, it stays pinned to its latest message.
+    private var userScrolled = false
+    private var deferredViewportRemeasure = false
+    private var revealed = false
+    /// Set once the page finished appearing: before that its size is still settling (the push,
+    /// the tab bar hiding), so the first reveal waits for the full re-measure after it.
+    private var appeared = false
+    private var revealTask: DispatchWorkItem?
+    /// Shows the transcript once its rows have their real heights.
+    private func reveal() {
+      revealTask?.cancel()
+      revealTask = nil
+      guard !revealed else { return }
+      revealed = true
+      UIView.animate(withDuration: 0.15) { self.collection.alpha = 1 }
+    }
+    /// Reveals after the layout has had a pass to settle, or at the latest after `limit`.
+    private func revealSoon(limit: TimeInterval = 0.6) {
+      guard !revealed else { return }
+      guard appeared else {
+        // The re-measure after appearing reveals it; this only covers a page that never does.
+        revealTask?.cancel()
+        let fallback = DispatchWorkItem { [weak self] in self?.reveal() }
+        revealTask = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: fallback)
+        return
+      }
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        UIView.performWithoutAnimation { self.collection.layoutIfNeeded() }
+        DispatchQueue.main.async { [weak self] in
+          guard let self, self.view.window != nil, self.measuredWidth > 0 else { return }
+          self.reveal()
+        }
+      }
+      revealTask?.cancel()
+      let fallback = DispatchWorkItem { [weak self] in self?.reveal() }
+      revealTask = fallback
+      DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: fallback)
     }
     private var previousViewportHeight: CGFloat = 0
     private var measuredWidth: CGFloat = 0
@@ -109,6 +166,7 @@ import ZuseCore
     private var pendingRemeasure = Remeasure.none
     override func viewDidAppear(_ animated: Bool) {
       super.viewDidAppear(animated)
+      appeared = true
       // Rows laid out while the chat was hidden (under another page, or while a split view
       // column was resizing) carry heights for another width.
       remeasure(.all)
@@ -118,6 +176,9 @@ import ZuseCore
     /// measure again, or rows overlap; after the viewport changes height, the visible rows do.
     private func remeasure(_ scope: Remeasure) {
       guard dataSource != nil, scope != .none else { return }
+      ZuseTrace.log(
+        "transcript",
+        "remeasure \(scope) dragging=\(collection.isDragging) decel=\(collection.isDecelerating)")
       if applying {
         pendingRemeasure = max(pendingRemeasure, scope)
         return
@@ -128,18 +189,24 @@ import ZuseCore
       applying = true
       let done: () -> Void = { [weak self] in
         guard let self else { return }
-        collection.collectionViewLayout.invalidateLayout()
-        collection.layoutIfNeeded()
+        UIView.performWithoutAnimation {
+          self.collection.collectionViewLayout.invalidateLayout()
+          self.collection.layoutIfNeeded()
+        }
         restore(position)
+        if scope == .all { reveal() }
         finishApply()
       }
-      if scope == .all {
-        dataSource.applySnapshotUsingReloadData(snapshot, completion: done)
-      } else {
-        var reconfigured = snapshot
-        reconfigured.reconfigureItems(
-          collection.indexPathsForVisibleItems.compactMap { dataSource.itemIdentifier(for: $0) })
-        dataSource.apply(reconfigured, animatingDifferences: false, completion: done)
+      UIView.performWithoutAnimation {
+        if scope == .all {
+          // A new width changes every row's height: measure them all again.
+          dataSource.applySnapshotUsingReloadData(snapshot, completion: done)
+        } else {
+          // A new viewport height changes no row's height, only where rows sit: lay them out
+          // again with the heights they have. Re-rendering their content here made rows
+          // overlap for a few frames while it re-measured.
+          done()
+        }
       }
     }
     private struct Position {
@@ -161,13 +228,19 @@ import ZuseCore
         })
     }
     private func restore(_ position: Position) {
-      if position.atBottom, !TranscriptPreviewFlags.startAtTop {
+      if scrolling { return }
+      if position.atBottom || !userScrolled, !TranscriptPreviewFlags.startAtTop {
         scrollToLatest(sessionID: sessionID, remainingPasses: 2)
       } else if let id = position.anchorID, let offset = position.offset,
         let path = dataSource.indexPath(for: id),
         let attributes = collection.layoutAttributesForItem(at: path)
       {
+        let before = collection.contentOffset.y
         collection.contentOffset.y = attributes.frame.minY - offset
+        ZuseTrace.log(
+          "transcript",
+          "restore offset \(Int(before))→\(Int(collection.contentOffset.y)) dragging=\(collection.isDragging)"
+        )
       }
     }
     /// Ends a snapshot apply, then runs whatever waited for it.
@@ -194,10 +267,17 @@ import ZuseCore
         if !first { remeasure(.all) }
       }
       guard previousViewportHeight > 0, abs(height - previousViewportHeight) > 1 else { return }
+      ZuseTrace.log(
+        "transcript",
+        "viewport \(Int(previousViewportHeight))→\(Int(height)) dragging=\(collection.isDragging) decel=\(collection.isDecelerating)"
+      )
       // A new viewport (the tab bar hiding, the keyboard) can leave self-sized rows at stale
-      // positions; re-measuring the visible rows puts them back in place.
+      // positions; re-measuring the visible rows puts them back in place, once scrolling stops.
+      guard !scrolling else {
+        deferredViewportRemeasure = true
+        return
+      }
       remeasure(.visible)
-      guard !collection.isDragging, !collection.isDecelerating else { return }
       let previousDistance =
         collection.contentSize.height - collection.contentOffset.y
         - previousViewportHeight + collection.adjustedContentInset.bottom
@@ -208,6 +288,10 @@ import ZuseCore
     func setBottomInset(_ height: CGFloat) {
       loadViewIfNeeded()
       guard abs(collection.contentInset.bottom - height) > 0.5 else { return }
+      ZuseTrace.log(
+        "transcript",
+        "bottom inset \(Int(collection.contentInset.bottom))→\(Int(height)) dragging=\(collection.isDragging)"
+      )
       let atBottom =
         collection.contentSize.height - collection.bounds.maxY
         + collection.adjustedContentInset.bottom < 40
@@ -243,12 +327,23 @@ import ZuseCore
         return
       }
       let changedSession = self.sessionID != sessionID
+      if changedSession {
+        userScrolled = false
+        if revealed, !dataSource.snapshot().itemIdentifiers.isEmpty {
+          revealed = false
+          collection.alpha = 0
+        }
+      }
       let prior = dataSource.snapshot().itemIdentifiers
       let presented = ChatTimeline.project(messages, running: running)
       let incoming = presented.map(\.id)
       let changed = presented.filter { connectionChanged || rows[$0.id] != $0 }.map(\.id)
       connectionChanged = false
       guard changedSession || incoming != prior || !changed.isEmpty else { return }
+      ZuseTrace.log(
+        "transcript",
+        "update rows=\(incoming.count) changed=\(changed.count) newSession=\(changedSession) dragging=\(collection.isDragging)"
+      )
       let atBottom =
         collection.contentSize.height - collection.bounds.maxY
         + collection.adjustedContentInset.bottom < 100
@@ -265,17 +360,24 @@ import ZuseCore
       let existing = Set(prior)
       snapshot.reconfigureItems(changed.filter { existing.contains($0) })
       applying = true
-      dataSource.apply(snapshot, animatingDifferences: false) { [weak self] in
-        guard let self else { return }
-        collection.layoutIfNeeded()
-        if changedSession || atBottom, !incoming.isEmpty, !TranscriptPreviewFlags.startAtTop {
-          scrollToLatest(sessionID: sessionID, remainingPasses: 3)
-        } else if let anchorID, let offset, let path = dataSource.indexPath(for: anchorID),
-          let attributes = collection.layoutAttributesForItem(at: path)
-        {
-          collection.contentOffset.y = attributes.frame.minY - offset
+      UIView.performWithoutAnimation {
+        dataSource.apply(snapshot, animatingDifferences: false) { [weak self] in
+          guard let self else { return }
+          UIView.performWithoutAnimation { self.collection.layoutIfNeeded() }
+          let pinned = changedSession || atBottom || !userScrolled
+          if scrolling {
+            // A streaming reply grows below what is being read; nothing visible moves.
+            ZuseTrace.log("transcript", "update while scrolling: position left alone")
+          } else if pinned, !incoming.isEmpty, !TranscriptPreviewFlags.startAtTop {
+            scrollToLatest(sessionID: sessionID, remainingPasses: 3)
+          } else if let anchorID, let offset, let path = dataSource.indexPath(for: anchorID),
+            let attributes = collection.layoutAttributesForItem(at: path)
+          {
+            collection.contentOffset.y = attributes.frame.minY - offset
+          }
+          if incoming.isEmpty { reveal() } else { revealSoon() }
+          finishApply()
         }
-        finishApply()
       }
     }
     private func scrollToLatest(sessionID: String, remainingPasses: Int) {

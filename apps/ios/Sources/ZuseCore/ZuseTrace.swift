@@ -7,6 +7,11 @@ import Foundation
 public enum ZuseTrace {
   #if DEBUG
     private static let start = ContinuousClock.now
+    nonisolated(unsafe) private static let traceFile: FileHandle? = {
+      let url = FileManager.default.temporaryDirectory.appendingPathComponent("zusetrace.log")
+      FileManager.default.createFile(atPath: url.path, contents: nil)
+      return try? FileHandle(forWritingTo: url)
+    }()
   #endif
 
   public static func log(_ area: String, _ message: @autoclosure () -> String) {
@@ -17,6 +22,11 @@ public enum ZuseTrace {
       let line = "ZUSETRACE \(String(format: "%9.3f", seconds)) [\(area)] \(message())\n"
       // One unbuffered write per line: stdout is not a terminal under the device console.
       FileHandle.standardOutput.write(Data(line.utf8))
+      // Also kept in a file, for runs whose output isn't captured (UI tests).
+      if let handle = traceFile {
+        handle.seekToEndOfFile()
+        handle.write(Data(line.utf8))
+      }
     #endif
   }
 
