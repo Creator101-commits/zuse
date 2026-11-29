@@ -44,7 +44,26 @@ pub struct PairingCard {
     epoch: u64,
     load: Option<Task<()>>,
     action: Option<Task<()>>,
+    /// Looks for Tailscale coming up after the user starts setting it up.
+    tailscale_watch: Option<Task<()>>,
+    /// Devices on the tailnet waiting for this computer to allow them.
+    requests: Vec<Value>,
+    /// Other Zuse computers on the tailnet; null until the first look.
+    tailnet_hosts: Value,
+    /// This computer asking another one on the tailnet to connect.
+    ask: Option<Ask>,
+    ask_task: Option<Task<()>>,
+    /// Keeps requests and the tailnet list fresh while Settings is open.
+    watch: Option<Task<()>>,
     _state: Subscription,
+}
+
+#[derive(Clone, Default)]
+struct Ask {
+    address: String,
+    id: Option<String>,
+    code: Option<String>,
+    error: Option<String>,
 }
 impl PairingCard {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
@@ -63,6 +82,11 @@ impl PairingCard {
             this.epoch = this.epoch.wrapping_add(1);
             this.load = None;
             this.action = None;
+            this.tailscale_watch = None;
+            this.ask = None;
+            this.ask_task = None;
+            this.requests.clear();
+            this.tailnet_hosts = Value::Null;
             this.invitation = None;
             this.dialog = None;
             this.peers.clear();
@@ -76,6 +100,7 @@ impl PairingCard {
             this.busy = false;
             this.error = None;
             this.refresh(cx);
+            this.start_watch(cx);
             cx.notify();
         });
         let listen = cx.new(|cx| ComposerInput::new("127.0.0.1:27656", cx));
@@ -117,9 +142,16 @@ impl PairingCard {
             epoch: 0,
             load: None,
             action: None,
+            tailscale_watch: None,
+            requests: vec![],
+            tailnet_hosts: Value::Null,
+            ask: None,
+            ask_task: None,
+            watch: None,
             _state: observe,
         };
         card.refresh(cx);
+        card.start_watch(cx);
         card
     }
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -188,8 +220,10 @@ impl PairingCard {
                         if method==methods::CREATE_PAIRING {
                             card.code_peer=value["peer"]["id"].as_str().map(str::to_owned);
                             card.code_created=Some(std::time::Instant::now());
+                            let alternates:Vec<String>=value["alternates"].as_array().into_iter().flatten().filter_map(|o|o.as_str().map(str::to_owned)).collect();
                             card.invitation=value["fragment"].as_str().and_then(|fragment|zuse_remote::Invitation::parse_fragment(fragment).ok())
-                                .and_then(|invitation|value["origin"].as_str().and_then(|origin|zuse_remote::PairedTarget::for_route(origin,invitation).ok()));
+                                .and_then(|invitation|value["origin"].as_str().and_then(|origin|zuse_remote::PairedTarget::for_route(origin,invitation).ok()))
+                                .map(|target|target.with_alternates(alternates));
                             card.browser_link=value["browserOrigin"].as_str().filter(|origin|value["origin"].as_str()!=Some(*origin)).zip(value["fragment"].as_str()).map(|(origin,fragment)|format!("{origin}/{fragment}"));
                             if card.invitation.is_none(){card.error=Some("The code was created, but no address can reach this computer yet. Turn on access first.".into());}
                         }else if matches!(method, methods::REVOKE_PAIRING | methods::START_DIRECT_ACCESS | methods::STOP_DIRECT_ACCESS | methods::START_RELAY_ACCESS | methods::STOP_RELAY_ACCESS | methods::RESUME_RELAY_ACCESS | methods::SET_RELAY_AUTO_START){card.invitation=None;}
@@ -210,6 +244,207 @@ impl PairingCard {
         };
         let params = json!({"listen":self.listen.read(cx).text().trim(),"publicOrigin":optional(&self.origin),"tlsCert":optional(&self.certificate),"tlsKey":optional(&self.key)});
         self.request(methods::START_BROWSER_ACCESS, params, cx);
+    }
+    /// Polls waiting requests every few seconds and the tailnet now and then.
+    fn start_watch(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            self.watch = None;
+            return;
+        };
+        let epoch = self.epoch;
+        self.watch = Some(cx.spawn(async move |this, cx| {
+            let mut tick = 0u32;
+            loop {
+                let requests = engine
+                    .client()
+                    .call(methods::LIST_PAIR_REQUESTS, json!({}))
+                    .await;
+                let hosts = if tick % 10 == 0 {
+                    Some(
+                        engine
+                            .client()
+                            .call(methods::DISCOVER_TAILNET_HOSTS, json!({}))
+                            .await,
+                    )
+                } else {
+                    None
+                };
+                let alive = this
+                    .update(cx, |card, cx| {
+                        if card.epoch != epoch {
+                            return false;
+                        }
+                        // Older hosts have neither; leave the sections empty.
+                        if let Ok(Value::Array(list)) = requests {
+                            if list.len() != card.requests.len() {
+                                cx.notify();
+                            }
+                            card.requests = list;
+                        }
+                        if let Some(Ok(hosts)) = hosts {
+                            card.tailnet_hosts = hosts;
+                            cx.notify();
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                tick = tick.wrapping_add(1);
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(3))
+                    .await;
+            }
+        }));
+    }
+    fn answer_request(&mut self, id: String, allow: bool, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        self.requests
+            .retain(|request| request["id"].as_str() != Some(id.as_str()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    methods::ANSWER_PAIR_REQUEST,
+                    json!({"id": id, "allow": allow}),
+                )
+                .await;
+            let _ = this.update(cx, |card, cx| {
+                match result {
+                    Ok(Value::Array(list)) => card.requests = list,
+                    Ok(_) => {}
+                    Err(error) => card.error = Some(error.to_string()),
+                }
+                card.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// Asks another Zuse computer on the tailnet to let this one connect, then
+    /// opens it once allowed.
+    fn ask_host(&mut self, address: String, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        self.ask = Some(Ask {
+            address: address.clone(),
+            ..Default::default()
+        });
+        cx.notify();
+        self.ask_task = Some(cx.spawn(async move |this, cx| {
+            let fail = |this: &gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp, error: String| {
+                let _ = this.update(cx, |card, cx| {
+                    if let Some(ask) = &mut card.ask {
+                        ask.error = Some(error);
+                        ask.id = None;
+                    }
+                    cx.notify();
+                });
+            };
+            let reply = match engine
+                .client()
+                .call(methods::ASK_TAILNET_HOST, json!({"address": address}))
+                .await
+            {
+                Ok(reply) => reply,
+                Err(error) => return fail(&this, cx, error.to_string()),
+            };
+            let mut link = reply["link"].as_str().map(str::to_owned);
+            let id = reply["id"].as_str().unwrap_or_default().to_owned();
+            let _ = this.update(cx, |card, cx| {
+                if let Some(ask) = &mut card.ask {
+                    ask.id = Some(id.clone());
+                    ask.code = reply["code"].as_str().map(str::to_owned);
+                }
+                cx.notify();
+            });
+            // The other computer's owner has five minutes to answer.
+            let mut polls = 0;
+            while link.is_none() && polls < 150 {
+                polls += 1;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let status = match engine
+                    .client()
+                    .call(methods::TAILNET_ASK_STATUS, json!({"id": id}))
+                    .await
+                {
+                    Ok(status) => status,
+                    Err(_) => continue,
+                };
+                match status["status"].as_str() {
+                    Some("approved") => link = status["link"].as_str().map(str::to_owned),
+                    Some("pending") => {}
+                    Some("denied") => {
+                        return fail(&this, cx, "The other computer declined.".into());
+                    }
+                    _ => return fail(&this, cx, "The request expired. Try again.".into()),
+                }
+            }
+            let Some(target) =
+                link.and_then(|link| zuse_remote::PairedTarget::parse_link(&link).ok())
+            else {
+                return fail(
+                    &this,
+                    cx,
+                    "No answer from the other computer. Try again.".into(),
+                );
+            };
+            let _ = this.update(cx, |card, cx| {
+                card.ask = None;
+                cx.emit(OpenPaired(target));
+                cx.notify();
+            });
+        }));
+    }
+    fn cancel_ask(&mut self, cx: &mut Context<Self>) {
+        self.ask_task = None;
+        let id = self.ask.take().and_then(|ask| ask.id);
+        if let (Some(id), Some(engine)) = (id, self.engine.clone()) {
+            cx.spawn(async move |_, _| {
+                let _ = engine
+                    .client()
+                    .call(methods::CANCEL_TAILNET_ASK, json!({"id": id}))
+                    .await;
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+    /// Opens a Tailscale setup page, then refreshes until Tailscale is up so the row
+    /// moves on without the user leaving and coming back.
+    fn set_up_tailscale(&mut self, url: Option<String>, cx: &mut Context<Self>) {
+        if let Some(url) = url {
+            cx.open_url(&url);
+        }
+        self.tailscale_watch = Some(cx.spawn(async move |this, cx| {
+            // Installing and signing in can take a while; stop after ten minutes.
+            for _ in 0..200 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(3))
+                    .await;
+                let waiting = this
+                    .update(cx, |card, cx| {
+                        let up = card.direct_status["tailscaleState"] == "running";
+                        if !up {
+                            card.refresh(cx);
+                        }
+                        !up
+                    })
+                    .unwrap_or(false);
+                if !waiting {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
     }
     /// A fresh code for the next device. Devices are named after the day they joined; the
     /// list shows when each one connected, which is what tells them apart.
@@ -257,6 +492,10 @@ impl PairingCard {
         cx.notify();
     }
 }
+/// A computer this one was allowed to connect to; the page opens it in a window.
+pub(super) struct OpenPaired(pub zuse_remote::PairedTarget);
+impl EventEmitter<OpenPaired> for PairingCard {}
+
 #[derive(Clone)]
 enum Dialog {
     Network,
@@ -272,8 +511,12 @@ pub(super) struct PairingParts {
     pub add_computer: AnyElement,
     /// The quiet link that shows or hides the advanced settings.
     pub advanced_toggle: AnyElement,
-    /// Browser access and Tailscale HTTPS, when the advanced settings are open.
+    /// Browser access with your own address and certificate, when the advanced settings are open.
     pub advanced: Option<AnyElement>,
+    /// Devices on the tailnet asking to connect, when any are.
+    pub requests: Option<AnyElement>,
+    /// Other Zuse computers on the tailnet, when Tailscale is running.
+    pub tailnet: Option<AnyElement>,
     pub dialog: Option<AnyElement>,
 }
 
@@ -396,6 +639,16 @@ fn qr_code(link: &str, side: f32) -> AnyElement {
         )
         .into_any_element()
 }
+
+const TAILSCALE_DOWNLOAD: &str = "https://tailscale.com/download";
+const TAILSCALE_MACHINES: &str = "https://login.tailscale.com/admin/machines";
+const TAILSCALE_DNS: &str = "https://login.tailscale.com/admin/dns";
+const TAILSCALE_MAC_APP: &str = "file:///Applications/Tailscale.app";
+/// Starts the service and signs in. `--operator` lets Zuse publish Tailscale HTTPS
+/// without root later.
+const TAILSCALE_LINUX_START: &str =
+    "sudo systemctl enable --now tailscaled && sudo tailscale up --operator=$USER";
+const TAILSCALE_LINUX_UP: &str = "sudo tailscale up --operator=$USER";
 
 /// A small filled dot; a soft ring around it when live.
 /// The leading column of a Remote access row, wide enough for a glyph or the status dot.
@@ -627,7 +880,8 @@ impl PairingCard {
             } else {
                 (
                     methods::START_DIRECT_ACCESS,
-                    json!({"lan": lan, "tailnet": tailnet, "tailscaleServe": direct_serve && tailnet}),
+                    // Tailscale HTTPS comes on with the tailnet, so browsers can open it too.
+                    json!({"lan": lan, "tailnet": tailnet, "tailscaleServe": tailnet && (direct_serve || !tailnet_on)}),
                 )
             }
         };
@@ -673,34 +927,192 @@ impl PairingCard {
                 this.request(method, params, cx)
             })),
         );
+        let tailscale_state = self.direct_status["tailscaleState"].as_str();
+        let tailscale_running = tailscale_available || tailscale_state == Some("running");
+        let login_url = self.direct_status["tailscaleLoginUrl"]
+            .as_str()
+            .map(str::to_owned);
+        let host_os = self.direct_status["hostOs"].as_str().unwrap_or("");
+        // What the user does next to get Tailscale going on this computer.
+        enum Next {
+            Open(&'static str, Option<String>),
+            Copy(&'static str, &'static str),
+        }
+        let (setup_hint, next): (&str, Option<Next>) = match tailscale_state {
+            _ if tailscale_running => ("", None),
+            Some("missing") => (
+                "Install Tailscale here and on your phone, signed in to the same account.",
+                Some(Next::Open("Get Tailscale", Some(TAILSCALE_DOWNLOAD.into()))),
+            ),
+            Some("needsApproval") => (
+                "Approve this computer in your Tailscale admin console.",
+                Some(Next::Open("Approve", Some(TAILSCALE_MACHINES.into()))),
+            ),
+            Some("signedOut") if login_url.is_some() => (
+                "Tailscale is waiting for you to sign in.",
+                Some(Next::Open("Sign in", login_url.clone())),
+            ),
+            Some(state) => {
+                let signed_out = state == "signedOut";
+                match host_os {
+                    "macos" => (
+                        if signed_out {
+                            "Open Tailscale from the menu bar and sign in."
+                        } else {
+                            "Tailscale is installed. Open it and sign in."
+                        },
+                        Some(Next::Open("Open Tailscale", Some(TAILSCALE_MAC_APP.into()))),
+                    ),
+                    "linux" => (
+                        if signed_out {
+                            "Run the copied command in a terminal and sign in."
+                        } else {
+                            "Tailscale is installed but not running. Run the copied command in a terminal."
+                        },
+                        Some(Next::Copy(
+                            "Copy command",
+                            if signed_out {
+                                TAILSCALE_LINUX_UP
+                            } else {
+                                TAILSCALE_LINUX_START
+                            },
+                        )),
+                    ),
+                    _ => (
+                        "Open Tailscale from the Start menu or system tray and sign in.",
+                        None,
+                    ),
+                }
+            }
+            // Older hosts only say whether Tailscale is up.
+            None => (
+                "Start Tailscale or Headscale on this computer to use it.",
+                None,
+            ),
+        };
         let tailscale = way(
             "globe",
             "Tailscale",
-            if tailnet_on {
+            if tailnet_on && tailscale_running {
                 address("tailnet")
-                    .map(|a| format!("On · {a}"))
+                    .map(|a| {
+                        format!("On · {a} · Your phone needs Tailscale too, on the same account.")
+                    })
                     .unwrap_or_else(|| "On · waiting for Tailscale".into())
-            } else if tailscale_available {
+            } else if tailnet_on {
+                format!("On · waiting for Tailscale. {setup_hint}")
+            } else if tailscale_running {
                 "Your tailnet, at home or away. Headscale works too.".into()
             } else {
-                "Start Tailscale or Headscale on this computer to use it.".into()
+                setup_hint.to_owned()
             },
         )
-        .child(
-            switch(
-                "native-route-tailnet",
-                tailnet_on,
-                "Allow connections over Tailscale",
-                !busy && (tailscale_available || tailnet_on),
+        .when_some(next, |row, next| {
+            let (label, button) = match next {
+                Next::Open(label, url) => (
+                    label,
+                    row_button(
+                        &theme,
+                        widgets::ActionTone::Outlined,
+                        "native-tailscale-setup",
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_up_tailscale(url.clone(), cx)),
+                    ),
+                ),
+                Next::Copy(label, command) => (
+                    label,
+                    row_button(
+                        &theme,
+                        widgets::ActionTone::Outlined,
+                        "native-tailscale-setup",
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()));
+                        this.set_up_tailscale(None, cx)
+                    })),
+                ),
+            };
+            row.child(
+                button
+                    .aria_label(label)
+                    .when(self.tailscale_watch.is_some(), |b| {
+                        b.child(if label == "Copy command" {
+                            "Copied · waiting…"
+                        } else {
+                            "Waiting…"
+                        })
+                    })
+                    .when(self.tailscale_watch.is_none(), |b| b.child(label)),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !tailscale_available && !tailnet_on {
-                    return;
-                }
-                let (method, params) = choose(lan_on, !tailnet_on);
-                this.request(method, params, cx)
-            })),
-        );
+        })
+        .when(tailscale_running || tailnet_on, |row| {
+            row.child(
+                switch(
+                    "native-route-tailnet",
+                    tailnet_on,
+                    "Allow connections over Tailscale",
+                    !busy,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let (method, params) = choose(lan_on, !tailnet_on);
+                    this.request(method, params, cx)
+                })),
+            )
+        });
+        // Once the tailnet is on: where a phone browser opens Zuse, and who may connect unasked.
+        let tailnet_live = tailnet_on && tailscale_running;
+        let trusted_browser = self.direct_status["browserOrigin"]
+            .as_str()
+            .filter(|origin| {
+                origin.starts_with("https://") && self.direct_status["browserSelfSigned"] != true
+            })
+            .map(str::to_owned);
+        let serve_problem = self.direct_status["tailscaleServeProblem"]
+            .as_str()
+            .map(str::to_owned);
+        let browser_row = tailnet_live.then(|| {
+            let row = way(
+                "monitor",
+                "Open in a browser",
+                match (&trusted_browser, &serve_problem) {
+                    (Some(origin), _) => format!("{origin} · from any device on your tailnet"),
+                    (None, Some(problem)) => problem.clone(),
+                    (None, None) => "Getting a certificate from Tailscale…".into(),
+                },
+            );
+            match (trusted_browser.clone(), serve_problem.is_some()) {
+                (Some(origin), _) => row.child(
+                    row_button(
+                        &theme,
+                        widgets::ActionTone::Outlined,
+                        "native-copy-tailnet-browser",
+                    )
+                    .child("Copy")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(origin.clone()))
+                    }),
+                ),
+                (None, true) => row.child(
+                    row_button(
+                        &theme,
+                        widgets::ActionTone::Outlined,
+                        "native-tailscale-https-setup",
+                    )
+                    .child("Turn on HTTPS")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.open_url(TAILSCALE_DNS);
+                        // Turning the tailnet on again retries the certificate.
+                        this.request(
+                            methods::START_DIRECT_ACCESS,
+                            json!({"tailscaleServe": true}),
+                            cx,
+                        );
+                    })),
+                ),
+                _ => row,
+            }
+        });
         let relay = way(
             "cloud",
             "Zuse Relay",
@@ -739,6 +1151,7 @@ impl PairingCard {
             .child(status)
             .child(wifi)
             .child(tailscale)
+            .children(browser_row)
             .children(account.map(|row| {
                 div()
                     .border_t_1()
@@ -858,39 +1271,39 @@ impl PairingCard {
                             &theme,
                             "Browser access",
                             &if browser_running {
-                                format!("On · {}", self.status["origin"].as_str().unwrap_or("running"))
+                                format!(
+                                    "On · {}",
+                                    self.status["origin"].as_str().unwrap_or("running")
+                                )
                             } else {
-                                "Serve the Zuse web app at an address and certificate you choose.".to_owned()
+                                "Serve the Zuse web app at an address and certificate you choose."
+                                    .to_owned()
                             },
                         ))
                         .child(
-                            r::small_button("start-browser-access", if busy { "Updating…" } else if browser_running { "Turn off" } else { "Set up" })
-                                .when(busy || browser_running && !managed, |b| b.opacity(0.5).cursor_default())
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                            r::small_button(
+                                "start-browser-access",
+                                if busy {
+                                    "Updating…"
+                                } else if browser_running {
+                                    "Turn off"
+                                } else {
+                                    "Set up"
+                                },
+                            )
+                            .when(busy || browser_running && !managed, |b| {
+                                b.opacity(0.5).cursor_default()
+                            })
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     if busy || browser_running && !managed {
                                         return;
                                     }
                                     this.open_dialog(Dialog::Network, window, cx);
-                                })),
+                                },
+                            )),
                         ),
                 )
-                .when(direct_running && tailscale_available, |v| {
-                    v.child(
-                        widgets::card_row(&theme, false)
-                            .child(details(&theme, "Tailscale HTTPS", "Also publish on your tailnet with a trusted certificate, so browsers can use it."))
-                            .child(
-                                widgets::toggle_switch(&theme, direct_serve, "native-tailscale-serve")
-                                    .id("native-tailscale-serve")
-                                    .role(Role::Switch)
-                                    .aria_label("Publish over Tailscale HTTPS")
-                                    .aria_toggled(if direct_serve { gpui::Toggled::True } else { gpui::Toggled::False })
-                                    .tab_index(0)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.request(methods::START_DIRECT_ACCESS, json!({"tailscaleServe": !direct_serve}), cx)
-                                    })),
-                            ),
-                    )
-                })
                 .into_any_element()
         });
 
@@ -972,12 +1385,124 @@ impl PairingCard {
                 })
             })
             .into_any_element();
+        // ---- Devices on the tailnet asking to connect ----
+        let requests = (!self.requests.is_empty()).then(|| {
+            widgets::section_card(&theme)
+                .mt_0()
+                .children(self.requests.iter().enumerate().map(|(index, request)| {
+                    let id = request["id"].as_str().unwrap_or_default().to_owned();
+                    let deny_id = id.clone();
+                    let phone = matches!(request["platform"].as_str(), Some("ios" | "android"));
+                    widgets::card_row(&theme, index == 0)
+                        .flex_nowrap()
+                        .child(row_glyph(
+                            &theme,
+                            if phone { "smartphone" } else { "laptop" },
+                        ))
+                        .child(widgets::row_copy(
+                            &theme,
+                            &crate::pair_alert::request_title(request),
+                            &crate::pair_alert::request_detail(request),
+                        ))
+                        .child(
+                            row_button(
+                                &theme,
+                                widgets::ActionTone::Quiet,
+                                ("native-deny-request", index),
+                            )
+                            .child("Deny")
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.answer_request(deny_id.clone(), false, cx)
+                                },
+                            )),
+                        )
+                        .child(
+                            row_button(
+                                &theme,
+                                widgets::ActionTone::Solid,
+                                ("native-allow-request", index),
+                            )
+                            .child("Allow")
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| this.answer_request(id.clone(), true, cx),
+                            )),
+                        )
+                        .into_any_element()
+                }))
+                .into_any_element()
+        });
+
+        // ---- Other Zuse computers on the tailnet ----
+        let hosts: Vec<Value> = self.tailnet_hosts["hosts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let tailnet = (self.tailnet_hosts["tailscale"] == "running").then(|| {
+            let ask = self.ask.clone();
+            let card = widgets::section_card(&theme).mt_0();
+            if hosts.is_empty() {
+                return card
+                    .child(widgets::card_row(&theme, true).child(
+                        div()
+                            .text_size(crate::typography::text_xs())
+                            .text_color(theme.text_muted)
+                            .child("No other computers with Zuse on your tailnet yet. Turn on Tailscale in Zuse on them and they show up here."),
+                    ))
+                    .into_any_element();
+            }
+            card.children(hosts.iter().enumerate().map(|(index, host)| {
+                let address = host["address"].as_str().unwrap_or_default().to_owned();
+                let name = host["name"].as_str().unwrap_or("Computer").to_owned();
+                let place = host["dnsName"].as_str().unwrap_or(&address).to_owned();
+                let mine = ask.as_ref().filter(|ask| ask.address == address);
+                let description = match mine {
+                    Some(Ask { error: Some(error), .. }) => error.clone(),
+                    Some(Ask { code: Some(code), .. }) => {
+                        format!("Allow this computer on {name}. The code there should say {code}.")
+                    }
+                    Some(_) => "Asking…".to_owned(),
+                    None => place,
+                };
+                let row = widgets::card_row(&theme, index == 0)
+                    .flex_nowrap()
+                    .child(row_glyph(&theme, "monitor"))
+                    .child(widgets::row_copy(&theme, &name, &description));
+                let waiting = mine.is_some_and(|ask| ask.error.is_none());
+                if waiting {
+                    row.child(
+                        row_button(&theme, widgets::ActionTone::Quiet, ("native-cancel-ask", index))
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_ask(cx))),
+                    )
+                } else {
+                    row.child(
+                        row_button(&theme, widgets::ActionTone::Outlined, ("native-ask-host", index))
+                            .child(if mine.is_some() { "Try again" } else { "Connect" })
+                            .when(ask.as_ref().is_some_and(|a| a.error.is_none()), |b| {
+                                b.opacity(0.5).cursor_default()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.ask.as_ref().is_some_and(|a| a.error.is_none()) {
+                                    return;
+                                }
+                                this.ask_host(address.clone(), cx)
+                            })),
+                    )
+                }
+                .into_any_element()
+            }))
+            .into_any_element()
+        });
+
         PairingParts {
             hero,
             device_rows,
             add_computer,
             advanced_toggle,
             advanced,
+            requests,
+            tailnet,
             dialog,
         }
     }
@@ -989,6 +1514,11 @@ impl PairingCard {
             .invitation
             .as_ref()
             .and_then(|target| target.export_link().ok());
+        // Opens straight in Zuse on a computer that has it installed.
+        let app_link = self
+            .invitation
+            .as_ref()
+            .and_then(crate::links::pair_app_link);
         let paired = self.paired_code().map(|peer| peer.label.clone());
         let remaining = self
             .code_created
@@ -996,6 +1526,9 @@ impl PairingCard {
         let expired = remaining == Some(0);
         let tab = self.pair_tab;
         let muted = theme.text_muted;
+        let tailnet_ready = self.direct_status["running"] == true
+            && self.direct_status["tailnet"] != false
+            && self.direct_status["tailscaleAvailable"] == true;
 
         // Text tabs with a thin underline on the active one.
         let tab_item = |index: usize, label: &'static str, cx: &mut Context<Self>| {
@@ -1061,6 +1594,15 @@ impl PairingCard {
                     .flex()
                     .items_center()
                     .gap(px(14.))
+                    .when_some(app_link.filter(|_| tab == 1 && !expired), |v, link| {
+                        v.child(
+                            text_action("native-copy-app-invitation", "Copy Zuse link").on_click(
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(link.clone()))
+                                },
+                            ),
+                        )
+                    })
                     .when_some(copy, |v, link| {
                         v.child(text_action("native-copy-invitation", "Copy link").on_click(
                             move |_, _, cx| {
@@ -1139,6 +1681,15 @@ impl PairingCard {
                         .text_center()
                         .child("Open Zuse on your phone, tap Add computer, and scan."),
                 )
+                .when(tailnet_ready, |v| {
+                    v.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .text_center()
+                            .child("To use it away from home, sign in to Tailscale on your phone with the same account."),
+                    )
+                })
                 .child(footer_row)
                 .into_any_element()
         } else {
@@ -1146,7 +1697,7 @@ impl PairingCard {
                 .flex()
                 .flex_col()
                 .gap(px(14.))
-                .child(div().text_size(px(13.)).text_color(theme.text).child("On the other computer, open Remote access, choose Add computer, and paste this link."))
+                .child(div().text_size(px(13.)).text_color(theme.text).child("On the other computer, open the Zuse link, or open Remote access, choose Add computer, and paste the link."))
                 .child(
                     div()
                         .h(px(36.))

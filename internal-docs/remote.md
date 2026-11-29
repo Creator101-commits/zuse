@@ -184,3 +184,27 @@ The app listener has no owner token, cookie session or `/api/rpc`: a browser rea
 `CreatePairing` returns `browserOrigin` and `browserSelfSigned` beside `origin`. A public HTTPS origin serves both kinds of client. Otherwise `origin` is the paired-app route and `browserOrigin` is the best browser route: Tailscale HTTPS first, then the generated certificate.
 
 After a paired connection succeeds, the browser saves that link in `zuse.paired-computers.v1` in local storage, keeping the 16 most recent. A tab with no link and no owner session reopens the latest one. Links are saved only once they have worked, so a bad link never becomes the default. Settings → Devices lists them with Open and Forget, and revoking the pairing on the host ends access regardless of what the browser holds. Each origin has its own list. Add computer connects within the same tab for trusted HTTPS origins, and opens private-network links in their own page so the browser can show its certificate prompt.
+
+### Links with several addresses
+
+`CreatePairing` also returns `alternates` (every direct LAN and tailnet address of the host) and `link`, the full app link. The link keeps one main address and carries the others after the code as `&via=<base64url JSON array>`, at most four. Clients put every address in the route table as invitation routes, so one code pairs at home over Wi-Fi and away over Tailscale. Hosts drop invalid or public plain-HTTP entries, and a damaged list costs only the extra addresses. Older clients cannot read links that carry `&via=`; links without alternates are unchanged.
+
+`zuse://pair?link=<invitation>` opens an invitation in the desktop app (after a confirmation prompt) and in the iOS app. The pair dialog's Computer tab copies either form.
+
+### Tailscale setup and HTTPS
+
+`DirectAccessStatus` reports `tailscaleState` (`missing`, `stopped`, `signedOut`, `needsApproval`, `running`), `tailscaleLoginUrl`, `tailscaleName` and `hostOs`, and Settings offers the next step for each: download, open the app, sign in, approve, or a copied `tailscale up --operator=$USER` on Linux. The command is looked up beyond `PATH` (the macOS app bundle, Homebrew, `/usr/bin`, snap, Program Files). While Tailscale is not running, status re-checks on every call, and once it comes up the tailnet routes are advertised at once.
+
+Turning the tailnet on turns Tailscale HTTPS on with it. Zuse claims port 443 when nothing else uses it on that machine (or when Zuse claimed it before, remembered as `servePort`), otherwise 27658. A failure is `tailscaleServeProblem`, a hint pointing at the tailnet's HTTPS certificate setting, not an error: paired apps work without it.
+
+### Connecting over a tailnet without a code
+
+The main direct listener also serves, to tailnet peers only:
+
+- `GET /.well-known/zuse/host` → `{v, service: "zuse", name, deviceId, requests}`, for discovery.
+- `POST /api/pair-requests` `{name, platform}` → `202 {id, secret, code, status, link?}`. Other peers get 403; more than eight waiting requests get 429. One open request per peer address.
+- `GET /api/pair-requests/{id}` with `Authorization: Bearer <secret>` → `pending`, `approved` with the link (returned once), `denied`, or 404 `expired` after five minutes. `DELETE` withdraws.
+
+The tailnet authenticates and encrypts the traffic, so the link may cross plain HTTP there; a LAN peer can never ask. Being on the tailnet is not permission: nothing is allowed automatically. The desktop app polls `ListPairRequests` every two seconds and shows each request as a card over every screen with Allow and Deny, plus a desktop notification (clicking it opens Settings → Devices, which lists them too). Each request carries the asking device's Tailscale login from `tailscale whois` and whether it is this machine's own account (tagged machines have none), so the owner sees who is asking, and the six-digit code to compare with the one on the asking device. An allowed request creates a pairing labelled `<name> · Tailscale` whose link puts the tailnet address first.
+
+Desktop hosts list other Zuse computers on the tailnet (`DiscoverTailnetHosts`: online `tailscale status` peers that answer the host endpoint on the default port) under "On your tailnet", and `AskTailnetHost`, `TailnetAskStatus` and `CancelTailnetAsk` drive the request from the asking side. iOS cannot list tailnet peers, so Add computer offers "Connect over Tailscale" by name or 100.x address against the same endpoints. `zuse pair --tailscale` turns on the tailnet and Tailscale HTTPS before printing the code.

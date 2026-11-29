@@ -32,6 +32,8 @@ enum Command {
         app: bool,
         #[arg(long, conflicts_with = "app")]
         json: bool,
+        #[arg(long)]
+        tailscale: bool,
     },
     Login,
     Logout,
@@ -99,7 +101,17 @@ pub fn main(arguments: Vec<OsString>, l10n: &Localizer) -> anyhow::Result<()> {
             crate::init_logging(crate::Logging::Stdio);
             return crate::mcp();
         }
-        Some(Command::Pair { label, app, json }) => remote::Action::Pair { label, app, json },
+        Some(Command::Pair {
+            label,
+            app,
+            json,
+            tailscale,
+        }) => remote::Action::Pair {
+            label,
+            app,
+            json,
+            tailscale,
+        },
         Some(Command::Login) => remote::Action::SignIn,
         Some(Command::Logout) => remote::Action::SignOut,
         Some(Command::Link { name }) => remote::Action::Link { name },
@@ -194,6 +206,7 @@ mod tests {
                 label: None,
                 app: true,
                 json: false,
+                tailscale: false,
             })
         ));
     }

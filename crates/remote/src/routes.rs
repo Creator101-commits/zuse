@@ -203,6 +203,21 @@ impl RouteTable {
             rest_until: 0,
         }
     }
+    /// Another address from the pairing link. Like the first, it is never forgotten.
+    pub fn invite(&mut self, route: Route) {
+        if normalized_route_origin(&route.origin).ok().as_deref() != Some(route.origin.as_str()) {
+            return;
+        }
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.route.origin == route.origin)
+        {
+            entry.learned = false;
+        } else if self.entries.len() < MAX_ROUTES {
+            self.entries.push(Entry::new(route, false));
+        }
+    }
     pub fn restore(&mut self, saved: SavedRoutes) {
         self.best_by_network = saved.best_by_network;
         self.best_by_network.truncate_to(MAX_NETWORKS);

@@ -1196,6 +1196,7 @@ pub(crate) struct TranscriptTextChanged {
 
 impl gpui::EventEmitter<TranscriptTextChanged> for AppState {}
 impl gpui::EventEmitter<crate::links::GithubConfirmLink> for AppState {}
+impl gpui::EventEmitter<crate::links::PairDeepLink> for AppState {}
 
 /// The status a thread row shows when its conversations disagree: whichever
 /// asks more of the user (input, then live work, then a failure, then an
@@ -4258,6 +4259,15 @@ impl AppState {
     }
 
     pub fn open_deep_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        if url::Url::parse(url).is_ok_and(|u| u.scheme() == "zuse" && u.host_str() == Some("pair"))
+        {
+            match crate::links::parse_pair_link(url) {
+                Some(link) => cx.emit(link),
+                None => self.deep_link_notice = Some("This connection link is not valid".into()),
+            }
+            cx.notify();
+            return;
+        }
         // GitHub confirmations go to whichever Settings page started that
         // operation; nobody listening, or a foreign operation, drops it.
         if crate::links::is_github_link(url) {

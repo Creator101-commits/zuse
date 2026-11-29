@@ -17,6 +17,8 @@ pub(crate) enum Action {
         app: bool,
         /// One JSON object on stdout, for the apps pairing over SSH.
         json: bool,
+        /// Turn on the tailnet and Tailscale HTTPS before making the code.
+        tailscale: bool,
     },
     /// Only `zuse-server login`; `zuse link` signs in as it links.
     SignIn,
@@ -37,7 +39,22 @@ pub(crate) async fn run(action: Action, port: u16, l10n: &Localizer) -> anyhow::
 
 async fn execute(client: &RpcClient, action: Action, l10n: &Localizer) -> anyhow::Result<()> {
     match action {
-        Action::Pair { label, app, json } => invite(client, label, app, json, l10n).await,
+        Action::Pair {
+            label,
+            app,
+            json,
+            tailscale,
+        } => {
+            if tailscale {
+                client
+                    .call(
+                        methods::START_DIRECT_ACCESS,
+                        json!({"tailnet": true, "tailscaleServe": true}),
+                    )
+                    .await?;
+            }
+            invite(client, label, app, json, l10n).await
+        }
         Action::SignIn => sign_in(client, l10n).await,
         Action::SignOut => {
             client
@@ -141,7 +158,12 @@ impl Links {
         let local_only = origin.is_none_or(|origin| classify_origin(origin) == RouteKind::Loopback);
         // A loopback address is secure enough for a browser on this computer.
         let browser = link("browserOrigin").or_else(|| link("origin").filter(|_| local_only));
-        let app = link("origin").filter(|app| Some(app) != browser.as_ref());
+        // Newer hosts send the full link, with every address of the computer in it.
+        let app = reply["link"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| link("origin"))
+            .filter(|app| Some(app) != browser.as_ref());
         Some(Self {
             browser,
             app,

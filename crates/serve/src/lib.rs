@@ -26,6 +26,7 @@ pub mod hosted;
 const SOCKET_OUTPUT_CAPACITY: usize = 8;
 const SOCKET_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 pub mod managed;
+pub mod pair_requests;
 mod paired;
 mod paired_session;
 pub mod relay;
@@ -44,6 +45,7 @@ pub struct BrowserServer {
     service: Arc<dyn RpcService>,
     pairings: Option<(zuse_remote::authority::Authority, String)>,
     managed: Option<Arc<dyn managed::Authority>>,
+    pair_requests: Option<Arc<dyn pair_requests::PairRequests>>,
     paired_slots: Arc<tokio::sync::Semaphore>,
     paired_sessions: Arc<PairedSessions>,
     owns_sessions: bool,
@@ -82,6 +84,7 @@ impl BrowserServer {
             service,
             pairings: None,
             managed: None,
+            pair_requests: None,
             paired_slots: Arc::new(tokio::sync::Semaphore::new(64)),
             paired_sessions: Arc::default(),
             owns_sessions: true,
@@ -128,6 +131,12 @@ impl BrowserServer {
         device_id: impl Into<String>,
     ) -> Self {
         self.pairings = Some((authority, device_id.into()));
+        self
+    }
+
+    /// Let devices on this host's networks ask to connect without a code.
+    pub fn with_pair_requests(mut self, requests: Arc<dyn pair_requests::PairRequests>) -> Self {
+        self.pair_requests = Some(requests);
         self
     }
 
@@ -292,6 +301,15 @@ impl BrowserServer {
             shutdown.cancel();
         };
         let mut router = Router::new().route("/api/paired-rpc/{pair_id}", get(paired::upgrade));
+        if self.pair_requests.is_some() {
+            router = router
+                .route("/.well-known/zuse/host", get(pair_requests::host))
+                .route("/api/pair-requests", post(pair_requests::request))
+                .route(
+                    "/api/pair-requests/{id}",
+                    get(pair_requests::status).delete(pair_requests::withdraw),
+                );
+        }
         let serves_app = assets.is_some();
         if let Some(assets) = assets {
             router = router
@@ -306,15 +324,18 @@ impl BrowserServer {
             Some(tls) => {
                 axum::serve(
                     PrivatePeers(tls::Listener::new(listener, tls), allow),
-                    router,
+                    router.into_make_service_with_connect_info::<PeerAddress>(),
                 )
                 .with_graceful_shutdown(signal)
                 .await?
             }
             None => {
-                axum::serve(PrivatePeers(listener.tap_io(no_delay), allow), router)
-                    .with_graceful_shutdown(signal)
-                    .await?
+                axum::serve(
+                    PrivatePeers(listener.tap_io(no_delay), allow),
+                    router.into_make_service_with_connect_info::<PeerAddress>(),
+                )
+                .with_graceful_shutdown(signal)
+                .await?
             }
         }
         connections.close();
@@ -427,6 +448,19 @@ where
     }
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
         self.0.local_addr()
+    }
+}
+
+/// The address of the peer behind a request on a private listener.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeerAddress(pub std::net::SocketAddr);
+impl<L> axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, PrivatePeers<L>>>
+    for PeerAddress
+where
+    L: axum::serve::Listener<Addr = std::net::SocketAddr>,
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, PrivatePeers<L>>) -> Self {
+        Self(*stream.remote_addr())
     }
 }
 

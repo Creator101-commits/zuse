@@ -74,6 +74,37 @@ pub fn parse_zuse_conversation_link(url: &str) -> Result<ConversationDeepLink, &
     })
 }
 
+/// `zuse://pair?link=<invitation>`: a computer's invitation, opened in the app
+/// from a browser, chat or another app. The app confirms before connecting.
+#[derive(Debug, Clone)]
+pub struct PairDeepLink(pub zuse_remote::PairedTarget);
+
+pub fn parse_pair_link(url: &str) -> Option<PairDeepLink> {
+    let url = url::Url::parse(url).ok()?;
+    if url.scheme() != "zuse"
+        || url.host_str() != Some("pair")
+        || !url.username().is_empty()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let link = url
+        .query_pairs()
+        .find(|(key, _)| key == "link")
+        .map(|(_, value)| value.into_owned())?;
+    zuse_remote::PairedTarget::parse_link(&link)
+        .ok()
+        .map(PairDeepLink)
+}
+
+/// The `zuse://pair` form of an invitation, for opening it in the app.
+pub fn pair_app_link(target: &zuse_remote::PairedTarget) -> Option<String> {
+    let link = target.export_link().ok()?;
+    let mut url = url::Url::parse("zuse://pair").ok()?;
+    url.query_pairs_mut().append_pair("link", &link);
+    Some(url.into())
+}
+
 /// `zuse://github/confirm?operation=…&code=…`: the GitHub connect page handing
 /// its one-time code back to the app. Settings submits it only for the
 /// operation it started itself, so a link from someone else's connect does
@@ -251,6 +282,18 @@ mod tests {
             expected
         );
         assert!(is_github_link("zuse://github/anything"));
+        let target = zuse_remote::PairedTarget::for_route(
+            "http://192.168.1.4:27657",
+            zuse_remote::Invitation::generate().unwrap(),
+        )
+        .unwrap()
+        .with_alternates(["http://100.100.1.1:27657"]);
+        let app = pair_app_link(&target).unwrap();
+        let opened = parse_pair_link(&app).unwrap().0;
+        assert_eq!(opened.origin(), "http://192.168.1.4:27657");
+        assert_eq!(opened.alternates(), ["http://100.100.1.1:27657"]);
+        assert!(parse_pair_link("zuse://pair?link=https://evil.example/").is_none());
+        assert!(parse_pair_link("zuse://github/pair?link=x").is_none());
         assert!(!is_github_link("zuse://open/chat/1?workspace=w"));
     }
 

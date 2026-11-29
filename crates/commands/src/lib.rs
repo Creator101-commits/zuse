@@ -43,8 +43,18 @@ pub fn run(global: Global, command: Command, l10n: &Localizer) -> anyhow::Result
                 .run()
                 .await
         }),
-        Command::Pair { label, app, json } => block_on(remote::run(
-            remote::Action::Pair { label, app, json },
+        Command::Pair {
+            label,
+            app,
+            json,
+            tailscale,
+        } => block_on(remote::run(
+            remote::Action::Pair {
+                label,
+                app,
+                json,
+                tailscale,
+            },
             port,
             l10n,
         )),

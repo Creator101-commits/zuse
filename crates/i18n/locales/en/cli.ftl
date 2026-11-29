@@ -68,6 +68,7 @@ cli-pair_label = Name shown in Connected devices
 
 cli-pair_app = Show the QR code for the Zuse app instead of a browser
 cli-pair_json = Print the links as JSON, for scripts and the Zuse apps
+cli-pair_tailscale = Turn on Tailscale and Tailscale HTTPS first, so the link works from anywhere on your tailnet
 
 cli-login = Sign in to your Zuse account
 

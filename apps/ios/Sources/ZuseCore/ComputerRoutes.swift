@@ -136,7 +136,7 @@ public struct InvitationLink: Sendable, Equatable {
   public static func extract(from text: String) -> String? {
     guard
       let expression = try? NSRegularExpression(
-        pattern: #"https?://[^\s"'<>]+#pair=[A-Za-z0-9_\-]+"#)
+        pattern: #"https?://[^\s"'<>]+#pair=[A-Za-z0-9_\-]+(?:&via=[A-Za-z0-9_\-]+)?"#)
     else { return nil }
     let range = NSRange(text.startIndex..<text.endIndex, in: text)
     guard let match = expression.matches(in: text, range: range).last,

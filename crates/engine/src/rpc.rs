@@ -2696,6 +2696,71 @@ impl EngineRpc {
         let failed = |error: crate::EngineError| RpcError::Failed(error.to_string());
         if matches!(
             method,
+            methods::LIST_PAIR_REQUESTS
+                | methods::ANSWER_PAIR_REQUEST
+                | methods::DISCOVER_TAILNET_HOSTS
+                | methods::ASK_TAILNET_HOST
+                | methods::TAILNET_ASK_STATUS
+                | methods::CANCEL_TAILNET_ASK
+        ) {
+            let access = self
+                .direct_access
+                .clone()
+                .ok_or_else(|| RpcError::Failed("Network access is unavailable".into()))?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Answer {
+                id: String,
+                allow: bool,
+            }
+            #[derive(Deserialize)]
+            struct Ask {
+                address: String,
+            }
+            #[derive(Deserialize)]
+            struct Asked {
+                id: String,
+            }
+            return match method {
+                methods::LIST_PAIR_REQUESTS => RpcReply::value(&access.waiting_requests()),
+                methods::ANSWER_PAIR_REQUEST => {
+                    let answer: Answer = parse_params(params)?;
+                    access
+                        .answer(&answer.id, answer.allow)
+                        .await
+                        .map_err(RpcError::Failed)?;
+                    RpcReply::value(&access.waiting_requests())
+                }
+                methods::DISCOVER_TAILNET_HOSTS => {
+                    RpcReply::value(&access.discover_tailnet().await)
+                }
+                methods::ASK_TAILNET_HOST => {
+                    let ask: Ask = parse_params(params)?;
+                    RpcReply::value(
+                        &access
+                            .ask_to_connect(&ask.address)
+                            .await
+                            .map_err(RpcError::Failed)?,
+                    )
+                }
+                methods::CANCEL_TAILNET_ASK => {
+                    let asked: Asked = parse_params(params)?;
+                    access.cancel_ask(&asked.id).await;
+                    RpcReply::value(&serde_json::json!({"status": "withdrawn"}))
+                }
+                _ => {
+                    let asked: Asked = parse_params(params)?;
+                    RpcReply::value(
+                        &access
+                            .asked_status(&asked.id)
+                            .await
+                            .map_err(RpcError::Failed)?,
+                    )
+                }
+            };
+        }
+        if matches!(
+            method,
             methods::DIRECT_ACCESS_STATUS
                 | methods::START_DIRECT_ACCESS
                 | methods::STOP_DIRECT_ACCESS
@@ -2912,9 +2977,23 @@ impl EngineRpc {
                         },
                         _ => (None, false),
                     };
+                    // Every direct address rides along, so one code works at home and away.
+                    let alternates = match &self.direct_access {
+                        Some(direct) => direct.pairing_routes().await,
+                        None => vec![],
+                    };
+                    let link = origin.as_deref().and_then(|origin| {
+                        zuse_remote::PairedTarget::for_route(origin, invitation.clone())
+                            .ok()?
+                            .with_alternates(&alternates)
+                            .export_link()
+                            .ok()
+                    });
                     RpcReply::value(&serde_json::json!({
                         "peer":peer,
                         "fragment":fragment,
+                        "link":link,
+                        "alternates":alternates,
                         "origin":origin,
                         "browserOrigin":browser_origin,
                         "browserSelfSigned":browser_self_signed,

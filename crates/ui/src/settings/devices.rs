@@ -104,6 +104,23 @@ impl DevicesPage {
         );
         let managed_paint = cx.observe(&managed, |_, _, cx| cx.notify());
         let pairing_paint = cx.observe(&pairing, |_, _, cx| cx.notify());
+        // A tailnet computer that allowed this one opens like any paired computer.
+        cx.subscribe(
+            &pairing,
+            |_: &mut Self, _, opened: &crate::settings::pairing::OpenPaired, cx| {
+                let target = opened.0.clone();
+                if let Some(window) = cx.active_window() {
+                    let _ = window.update(cx, move |_, window, cx| {
+                        crate::open_remote_workspace(
+                            crate::state::RemoteTarget::Paired(target),
+                            window,
+                            cx,
+                        )
+                    });
+                }
+            },
+        )
+        .detach();
         Self {
             _managed: managed_events,
             _managed_paint: managed_paint,
@@ -524,10 +541,16 @@ impl Render for DevicesPage {
                                     };
                                     widgets::section_stack()
                                         .child(widgets::group(&theme, "This computer", "").child(pairing.hero))
+                                        .when_some(pairing.requests, |v, requests| {
+                                            v.child(widgets::group(&theme, "Asking to connect", "").child(requests))
+                                        })
                                         .child(
                                             widgets::group_with_action(&theme, "Devices", "", Some(pairing.add_computer))
                                                 .child(devices),
                                         )
+                                        .when_some(pairing.tailnet, |v, tailnet| {
+                                            v.child(widgets::group(&theme, "On your tailnet", "").child(tailnet))
+                                        })
                                         .child(div().flex().flex_col().gap(px(12.))
                                             .child(pairing.advanced_toggle)
                                             .when(advanced_open, |v| v
