@@ -37,6 +37,7 @@ import ZuseCore
     didSet {
       guard connectionState != oldValue else { return }
       if connectionState == "Connected" {
+        cloudOpenIntent = nil
         startLiveness()
       } else if connectionState != "Synchronizing…" {
         livenessTask?.cancel()
@@ -176,6 +177,8 @@ import ZuseCore
     let name: String?
   }
   private var parked: ParkedComputer?
+  /// The cloud workspace you asked to open: its retries keep waking it until it connects.
+  private var cloudOpenIntent: String?
   private var parkingComputer = false
   private var parkedLivenessTask: Task<Void, Never>?
   /// The computer chats the list shows: your computer's, also while a cloud chat is open.
@@ -596,6 +599,7 @@ import ZuseCore
       }
       ZuseTrace.log("cloud", "open \(workspaceID) session=\(sessionID)")
       requestedSessionID = sessionID
+      cloudOpenIntent = workspaceID
       startConnection(.cloud(workspaceID), sessionID: sessionID)
     } catch {
       ZuseTrace.log("cloud", "open \(workspaceID) refused: \(error)")
@@ -604,6 +608,12 @@ import ZuseCore
   }
   func openCloud(_ chat: CloudChat) {
     openCloud(workspaceID: chat.workspaceId, sessionID: chat.sessionID)
+    // The chat goes on screen at once with what the list knows and its cached messages; it
+    // fills in as its cloud computer wakes and connects, instead of leaving you on the list.
+    guard requestedSessionID == chat.sessionID, selectedSession == nil else { return }
+    selectedSession = SessionRow(
+      id: chat.sessionID, projectId: chat.projectId, title: chat.title, providerId: "",
+      model: "", worktreeId: nil)
   }
   func openEnvironment(_ environment: RemoteEnvironment) {
     startConnection(.environment(environment.id), sessionID: nil)
@@ -1303,8 +1313,9 @@ import ZuseCore
     if let session = selectedSession { drafts[session.id] = draft }
     // A cloud chat you asked to open keeps waking across retries; a reconnect of one you were
     // already in never wakes a computer that went to sleep.
-    startConnection(
-      source, sessionID: sessionID, preserving: true, wakePausedCloud: requestedSessionID != nil)
+    var wakes = false
+    if case .cloud(let id) = source { wakes = cloudOpenIntent == id }
+    startConnection(source, sessionID: sessionID, preserving: true, wakePausedCloud: wakes)
   }
   func loadOlder() async {
     guard !paging, let before = transcript.olderSequence, let session = selectedSession, let rpc
