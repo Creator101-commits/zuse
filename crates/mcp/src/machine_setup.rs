@@ -39,7 +39,7 @@ pub fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: TEST,
-            description: "Run a setup script on this setup computer with bash -euo pipefail, as the image build would, and wait for it. Returns the exit code, whether it timed out, and the end of its combined output (secrets redacted). Changes it makes stay on this computer only; the image changes only when the user applies a proposal.",
+            description: "Run a setup script on this setup computer with bash -euo pipefail, as the image build would, and wait for it. Returns the exit code, whether it timed out, the end of its combined output (secrets redacted) and a warning for each agent folder (~/.codex, ~/.claude...) left in a state agents refuse. Changes it makes stay on this computer only; the image changes only when the user applies a proposal.",
             input_schema: json!({"type":"object","additionalProperties":false,"required":["setup_script"],"properties":{
                 "setup_script":{"type":"string","maxLength":65536,"description":"The complete script you plan to propose."},
                 "timeout_seconds":{"type":"integer","minimum":1,"maximum":MAX_TEST_TIMEOUT_SECS,"default":DEFAULT_TEST_TIMEOUT_SECS}
@@ -144,8 +144,108 @@ impl Drop for Cleanup {
 /// `umask 022`, so what a test leaves in `~/.codex` matches the image.
 const SCRIPT_SHELL: &str = "exec 2>&1; umask 022; exec bash -euo pipefail \"$0\"";
 
-/// Run `script` here and report how it went.
+/// Agent profiles under the home directory. Codex refuses to start on a
+/// profile it doesn't own, that another user can write or that is reached
+/// through a link; the others share the rule. Mirrors `AGENT_PROFILES` and
+/// `profile_problem` in infra/cloud/user-image-guest.py, which checks every
+/// image after its build.
+#[cfg_attr(not(unix), allow(dead_code))]
+const AGENT_PROFILES: [&str; 7] = [
+    ".codex",
+    ".claude",
+    ".agents",
+    ".grok",
+    ".cursor",
+    ".gemini",
+    ".config/grok",
+];
+
+/// Home, the folders above each profile, then each profile, as labels.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn profile_labels() -> Vec<String> {
+    let mut labels = vec!["~".to_owned()];
+    for name in AGENT_PROFILES {
+        let parts: Vec<&str> = name.split('/').collect();
+        for depth in 1..=parts.len() {
+            labels.push(format!("~/{}", parts[..depth].join("/")));
+        }
+    }
+    labels
+}
+
+/// Every agent profile (or folder above one) under `home` that agents would
+/// refuse, as a sentence. Missing ones are fine.
+#[cfg(unix)]
+fn profile_warnings(home: &std::path::Path, uid: u32) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut warnings = Vec::new();
+    // Like the build's `no_symlink`: the folders above home are not links.
+    for ancestor in home.ancestors().skip(1) {
+        if std::fs::symlink_metadata(ancestor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            warnings.push(format!(
+                "WARNING: {} is a link. Agents refuse a profile reached through a link.",
+                ancestor.display()
+            ));
+        }
+    }
+    for label in profile_labels() {
+        let path = match label.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => home.to_path_buf(),
+        };
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                warnings.push(format!(
+                    "WARNING: {label} could not be checked. Agents need to reach and read it."
+                ));
+                continue;
+            }
+        };
+        let problem = if meta.file_type().is_symlink() {
+            "is a link. Agents refuse a profile reached through a link"
+        } else if !meta.is_dir() {
+            "is a file. Agents need it to be a folder"
+        } else if meta.uid() != uid {
+            "is owned by another user. Agents need it owned by this user"
+        } else if meta.mode() & 0o022 != 0 {
+            "is writable by group or others. Agents refuse a profile other users can change"
+        } else {
+            continue;
+        };
+        warnings.push(format!("WARNING: {label} {problem}."));
+    }
+    warnings
+}
+
+#[cfg(not(unix))]
+fn profile_warnings(_home: &std::path::Path, _uid: u32) -> Vec<String> {
+    Vec::new()
+}
+
+fn current_uid() -> u32 {
+    #[cfg(unix)]
+    // SAFETY: geteuid(2) has no preconditions and touches no memory.
+    return unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    return 0;
+}
+
+/// Run `script` here and report how it went, with any agent profile the
+/// run left in a state agents refuse.
 pub async fn test_script(script: &str, timeout_seconds: Option<u64>) -> anyhow::Result<Value> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| home.is_absolute());
+    run_script(script, timeout_seconds, home.as_deref()).await
+}
+
+async fn run_script(
+    script: &str,
+    timeout_seconds: Option<u64>,
+    home: Option<&std::path::Path>,
+) -> anyhow::Result<Value> {
     anyhow::ensure!(!script.trim().is_empty(), "setup_script is empty");
     anyhow::ensure!(
         script.len() <= 64 * 1024 && !script.contains('\0'),
@@ -216,8 +316,21 @@ pub async fn test_script(script: &str, timeout_seconds: Option<u64>) -> anyhow::
             output.drain(..=at);
         }
     }
-    let (output, cut) = tail(&redact(&output));
+    let (mut output, cut) = tail(&redact(&output));
     let truncated = cut || dropped;
+    // After the output, so a long log never hides them.
+    let warnings = home
+        .map(|home| profile_warnings(home, current_uid()))
+        .unwrap_or_default();
+    if !warnings.is_empty() {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&warnings.join("\n"));
+        output.push_str(
+            "\nWARNING: Agents refuse to start with these folders. Change the script so agent folders stay real folders owned by this user with no group or other write.",
+        );
+    }
     Ok(json!({
         "exitCode": exit_code,
         "succeeded": exit_code == Some(0),
@@ -225,6 +338,7 @@ pub async fn test_script(script: &str, timeout_seconds: Option<u64>) -> anyhow::
         "seconds": started.elapsed().as_secs(),
         "output": output,
         "outputTruncated": truncated,
+        "agentFolderWarnings": warnings,
     }))
 }
 
@@ -232,14 +346,136 @@ pub async fn test_script(script: &str, timeout_seconds: Option<u64>) -> anyhow::
 mod tests {
     use super::*;
 
+    /// A run without the agent folder check, so the host's own profiles
+    /// never change what these tests see.
+    async fn try_script(script: &str, timeout_seconds: Option<u64>) -> anyhow::Result<Value> {
+        run_script(script, timeout_seconds, None).await
+    }
+
+    fn temp_home() -> std::path::PathBuf {
+        let home =
+            std::env::temp_dir().join(format!("zuse-home-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&home).unwrap();
+        // Private like a real home, whatever umask the test process has.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        // The system temp folder may itself sit behind a link (macOS).
+        std::fs::canonicalize(&home).unwrap()
+    }
+
+    #[test]
+    fn the_folder_check_covers_the_same_profiles_as_the_image_build() {
+        let guest = include_str!("../../../infra/cloud/user-image-guest.py");
+        let quoted = AGENT_PROFILES
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            guest.contains(&format!("AGENT_PROFILES = ({quoted})")),
+            "keep AGENT_PROFILES in step with user-image-guest.py"
+        );
+        assert_eq!(
+            profile_labels(),
+            [
+                "~",
+                "~/.codex",
+                "~/.claude",
+                "~/.agents",
+                "~/.grok",
+                "~/.cursor",
+                "~/.gemini",
+                "~/.config",
+                "~/.config/grok"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_test_run_warns_about_agent_folders_agents_would_refuse() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home();
+        let clean = run_script(
+            &format!("mkdir -p {}/.codex/skills", home.display()),
+            Some(30),
+            Some(&home),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clean["agentFolderWarnings"], json!([]));
+        assert_eq!(clean["output"], "");
+        // The incident: a script that made ~/.codex under umask 002.
+        let script = format!(
+            "echo installing\numask 002\nmkdir -p {0}/.claude\nmkdir -p {0}/.codex\nchmod 775 {0}/.codex\nln -s {0}/.claude {0}/.agents",
+            home.display()
+        );
+        let run = run_script(&script, Some(30), Some(&home)).await.unwrap();
+        assert_eq!(run["succeeded"], true);
+        assert_eq!(
+            run["agentFolderWarnings"],
+            json!([
+                "WARNING: ~/.codex is writable by group or others. Agents refuse a profile other users can change.",
+                "WARNING: ~/.claude is writable by group or others. Agents refuse a profile other users can change.",
+                "WARNING: ~/.agents is a link. Agents refuse a profile reached through a link."
+            ])
+        );
+        let output = run["output"].as_str().unwrap();
+        assert!(output.starts_with("installing\nWARNING: ~/.codex is writable"));
+        assert!(output.ends_with("no group or other write."));
+        std::fs::set_permissions(home.join(".codex"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_folder_that_cannot_be_checked_is_reported_and_links_above_home_too() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home();
+        let uid = current_uid();
+        std::fs::create_dir_all(home.join(".config/grok")).unwrap();
+        std::fs::set_permissions(
+            home.join(".config/grok"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::set_permissions(home.join(".config"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        // A privileged test process reads past permissions; only check
+        // where the folder is really out of reach.
+        if std::fs::symlink_metadata(home.join(".config/grok")).is_err() {
+            assert_eq!(
+                profile_warnings(&home, uid),
+                ["WARNING: ~/.config/grok could not be checked. Agents need to reach and read it."]
+            );
+        }
+        std::fs::set_permissions(home.join(".config"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        assert!(profile_warnings(&home, uid).is_empty());
+        let link = home.join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        assert_eq!(
+            profile_warnings(&link.join("inner"), uid),
+            [format!(
+                "WARNING: {} is a link. Agents refuse a profile reached through a link.",
+                link.display()
+            )]
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     #[tokio::test]
     async fn a_test_run_reports_exit_code_and_redacted_output_in_order() {
-        let ok = test_script("echo one\necho two >&2\n", Some(30))
+        let ok = try_script("echo one\necho two >&2\n", Some(30))
             .await
             .unwrap();
         assert_eq!(ok["succeeded"], true);
         assert_eq!(ok["output"], "one\ntwo");
-        let failed = test_script(
+        let failed = try_script(
             "echo NPM_TOKEN=abcdefghijklmnopqrstuvwxyz\nfalse\necho never\n",
             Some(30),
         )
@@ -247,7 +483,7 @@ mod tests {
         .unwrap();
         assert_eq!(failed["exitCode"], 1);
         assert_eq!(failed["output"], "[redacted]", "pipefail stops at false");
-        let unset = test_script("echo \"$NOT_SET_ANYWHERE\"", Some(30))
+        let unset = try_script("echo \"$NOT_SET_ANYWHERE\"", Some(30))
             .await
             .unwrap();
         assert_eq!(unset["succeeded"], false, "-u catches unset variables");
@@ -256,14 +492,14 @@ mod tests {
     #[tokio::test]
     async fn a_test_run_uses_the_image_builds_umask() {
         assert!(SCRIPT_SHELL.contains("umask 022; exec bash"));
-        let run = test_script("umask", Some(30)).await.unwrap();
+        let run = try_script("umask", Some(30)).await.unwrap();
         assert_eq!(run["succeeded"], true);
         assert_eq!(run["output"], "0022");
     }
 
     #[tokio::test]
     async fn a_test_run_stops_at_its_deadline() {
-        let slow = test_script("echo installing\nsleep 30", Some(1))
+        let slow = try_script("echo installing\nsleep 30", Some(1))
             .await
             .unwrap();
         assert_eq!(slow["timedOut"], true);
@@ -272,13 +508,13 @@ mod tests {
             "what it printed before the deadline"
         );
         assert!(slow["seconds"].as_u64().unwrap() < 10);
-        assert!(test_script("true", Some(0)).await.is_err());
-        assert!(test_script("  ", None).await.is_err());
+        assert!(try_script("true", Some(0)).await.is_err());
+        assert!(try_script("  ", None).await.is_err());
     }
 
     #[tokio::test]
     async fn a_chatty_script_keeps_only_its_end() {
-        let chatty = test_script("seq 1 1500000 | sed s/.*/x/\necho done", Some(60))
+        let chatty = try_script("seq 1 1500000 | sed s/.*/x/\necho done", Some(60))
             .await
             .unwrap();
         assert_eq!(chatty["succeeded"], true);
@@ -292,7 +528,7 @@ mod tests {
         let marker =
             std::env::temp_dir().join(format!("zuse-late-{}", uuid::Uuid::new_v4().simple()));
         let script = format!("(sleep 2; touch {}) &\nsleep 30", marker.display());
-        let run = tokio::spawn(async move { test_script(&script, Some(60)).await });
+        let run = tokio::spawn(async move { try_script(&script, Some(60)).await });
         tokio::time::sleep(Duration::from_millis(500)).await;
         run.abort();
         let _ = run.await;
