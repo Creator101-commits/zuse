@@ -53,6 +53,7 @@ tracing.workspace = true
 tower-http = { workspace = true, features = ["cors"] }
 uuid.workspace = true
 zuse-protocol.workspace = true
+zuse-usage.workspace = true
 zeroize = "1"
 
 [dev-dependencies]

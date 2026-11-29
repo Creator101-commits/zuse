@@ -19,6 +19,7 @@ use subtle::ConstantTimeEq;
 
 pub(crate) mod activity;
 mod admission_batch;
+mod agent_usage;
 pub mod allocation;
 mod allocation_scope;
 pub mod assets;

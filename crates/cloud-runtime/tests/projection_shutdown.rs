@@ -143,10 +143,16 @@ async fn cold_finish_publishes_new_tool_reference_before_its_chunk_when_old_head
     let publisher = Publisher::open(&database, &key).unwrap();
     let boot = boot();
     let handle = core.doc_host.open_local("session").unwrap();
-    publisher.capture(&core, &boot, &[handle.clone()]).unwrap();
+    publisher
+        .capture(&core, &boot, &[handle.clone()], false)
+        .await
+        .unwrap();
     let reference = append_tool(&core, &handle);
     // A previous durable head is still pending while the new tool completes.
-    publisher.capture(&core, &boot, &[handle.clone()]).unwrap();
+    publisher
+        .capture(&core, &boot, &[handle.clone()], false)
+        .await
+        .unwrap();
     let published = Arc::new(Mutex::new(Published::default()));
     let server = Server {
         key,
@@ -205,7 +211,12 @@ async fn committed_head_recovers_failed_tool_capture_without_holding_a_sqlite_wr
     assert!(!zuse_cloud_runtime::tool_output::guest::pending(&database).unwrap());
     let db = rusqlite::Connection::open(&database).unwrap();
     db.execute_batch("CREATE TRIGGER reject_tool_capture BEFORE INSERT ON zuse_cloud_tool_output_outbox BEGIN SELECT RAISE(ABORT,'fixture_capture_failure'); END;").unwrap();
-    assert!(publisher.capture(&core, &boot, &[handle.clone()]).is_err());
+    assert!(
+        publisher
+            .capture(&core, &boot, &[handle.clone()], false)
+            .await
+            .is_err()
+    );
     let (version, pending_head): (i64, bool) = db.query_row(
         "SELECT version,uploads IS NOT NULL FROM zuse_cloud_projection_outbox WHERE session_id='session'",
         [], |r| Ok((r.get(0)?, r.get(1)?)),
@@ -236,7 +247,8 @@ async fn committed_head_recovers_failed_tool_capture_without_holding_a_sqlite_wr
     // Reopening models a process loss after head persistence but before chunks.
     let reopened = Publisher::open(&database, &key).unwrap();
     reopened
-        .capture(&core, &boot, &[handle])
+        .capture(&core, &boot, &[handle], false)
+        .await
         .expect("unchanged fingerprint must reconcile missing chunks after releasing its writer");
     let version_after: i64 = db
         .query_row(

@@ -36,6 +36,13 @@ pub trait CredentialResolver: Send + Sync {
 }
 
 impl Credential {
+    fn funding(&self) -> zuse_protocol::usage::FundingSource {
+        match self {
+            Self::ApiKey(_) => zuse_protocol::usage::FundingSource::ApiKey,
+            Self::ChatGpt { .. } => zuse_protocol::usage::FundingSource::Subscription,
+        }
+    }
+
     fn login_params(&self) -> Value {
         match self {
             Self::ApiKey(key) => json!({"type":"apiKey", "apiKey":key.as_str()}),
@@ -70,7 +77,7 @@ fn failure() -> HarnessError {
 pub(super) async fn login(
     client: &RpcClient,
     resolver: &dyn CredentialResolver,
-) -> Result<(), HarnessError> {
+) -> Result<zuse_protocol::usage::FundingSource, HarnessError> {
     tokio::time::timeout(std::time::Duration::from_secs(45), async {
         let credential = resolver.resolve(false, None).await.map_err(|_| failure())?;
         // App-server errors may contain request contents. Never forward those errors.
@@ -78,7 +85,7 @@ pub(super) async fn login(
             .request("account/login/start", credential.login_params())
             .await
             .map_err(|_| failure())?;
-        Ok(())
+        Ok(credential.funding())
     })
     .await
     .map_err(|_| failure())?
@@ -87,14 +94,14 @@ pub(super) async fn login(
 pub(super) async fn login_before_turn(
     client: &RpcClient,
     resolver: &dyn CredentialResolver,
-) -> Result<(), HarnessError> {
+) -> Result<zuse_protocol::usage::FundingSource, HarnessError> {
     tokio::time::timeout(std::time::Duration::from_secs(45), async {
         let credential = resolver.before_turn().await.map_err(|_| failure())?;
         client
             .request("account/login/start", credential.login_params())
             .await
             .map_err(|_| failure())?;
-        Ok(())
+        Ok(credential.funding())
     })
     .await
     .map_err(|_| failure())?
