@@ -500,3 +500,10 @@ button.cmp-pill-body { cursor: pointer; }
 .cmp-model-list-card .cmp-kbd, .cmp-model-list-card .cmp-rail-live { display: none; }
 .cmp-model-list-card .cmp-models-group-name { font-size: 11px; color: var(--text-muted); font-weight: 400; }
 .cmp-model-list-card .cmp-models-group-head { padding-top: 6px; }
+
+/* Saved accounts have their own provider tabs. */
+.cmp-account-mark { position: relative; display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; width: 18px; height: 18px; }
+.cmp-account-badge { position: absolute; right: 0; bottom: 0; display: inline-flex; align-items: center; justify-content: center; min-width: 12px; height: 12px; padding: 0 2px; border: 1px solid var(--card-border); border-radius: 5px; background: var(--float); color: var(--text); font-size: 8px; font-weight: 600; line-height: 1; }
+.cmp-rail-tab .cmp-account-badge { right: 1px; bottom: 2px; }
+.cmp-account-mark .cmp-account-badge { right: -4px; bottom: -2px; min-width: 10px; height: 10px; font-size: 7px; }
+.cmp-row-account { display: inline-flex; align-items: center; justify-content: center; min-width: 15px; padding: 1px 3px; border: 1px solid var(--card-border); border-radius: 4px; color: var(--text-muted); font-size: 9px; }

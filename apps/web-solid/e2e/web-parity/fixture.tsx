@@ -2,14 +2,14 @@ import type { Zapper } from "@/core/zapper-types";
 import { setTab, setInspectorOpen } from "@/features/zappers/state";
 import { App } from "@/shell/App";
 import { view, setView } from "@/core/view";
-import { catalog, defaults, setCatalog } from "@/features/composer/catalog";
+import { catalog, defaults, resolve, setCatalog, type ChatAccount } from "@/features/composer/catalog";
 import { ModelSelect } from "@/ui/ModelSelect";
 import "@/shell/shell.css";
 import "@/shell/theme";
 import { render } from "@solidjs/web";
 import { createSignal, flush, Show } from "solid-js";
 import { setHostedBrowser } from "@/core/auth";
-import { setState } from "@/core/store";
+import { state, setState } from "@/core/store";
 import { rpc } from "@/core/connection";
 import { M } from "@/core/methods";
 import { WebOnboarding } from "@/features/connection/WebOnboarding";
@@ -36,6 +36,7 @@ const sampleZapper: Zapper = {
 };
 const codexModels = [{id:"gpt-5.3-codex",label:"GPT-5.3 Codex",reasoningLevels:["low","medium","high","xhigh"]},{id:"gpt-5.2",label:"GPT-5.2"}];
 const claudeModels = [{id:"claude-opus-4-6",label:"Opus 4.6",reasoningLevels:["low","medium","high"],options:[{id:"contextWindow",label:"Context window",defaultChoice:"200k",choices:[{id:"200k",label:"200K"},{id:"1m",label:"1M"}]},{id:"speed",label:"Fast mode",defaultChoice:"normal",choices:[{id:"normal",label:"Normal"},{id:"fast",label:"Fast"}]}]},{id:"claude-sonnet-4-6",label:"Sonnet 4.6"}];
+let pickerAccounts: ChatAccount[] = [];
 const requests: { method: string; params: unknown }[] = [];
 const message = { id: "reply", role: "assistant", deviceId: "remote", createdAt: 0, status: "complete", parts: [{ kind: "text", id: "text", text: "Subagent streamed reply" }] };
 Object.assign(rpc, {
@@ -51,6 +52,12 @@ Object.assign(rpc, {
       next.revision++;
       Object.assign(sampleZapper,next);
       return next;
+    }
+    if (method === M.LIST_AGENT_ACCOUNTS) return { accounts: pickerAccounts, warnings: [] };
+    if (method === M.MUTATE && (params as {op?:string}).op === "setChatConfig") {
+      const change = params as {chatId:string;config:NonNullable<(typeof state.chats)[string]["config"]>};
+      setState(draft => { draft.chats[change.chatId]!.config = change.config; });
+      return {};
     }
     if (method === M.LIST_MODELS) return (params as {harness:string}).harness === "claude-code" ? claudeModels : codexModels;
     if (method === M.FETCH_TOOL_BLOB) { if (snapshot) return { text: JSON.stringify([message]) }; throw new Error("live doc"); }
@@ -130,7 +137,12 @@ function Fixture() {
     configureZapper: () => {setView(draft=>{draft.route={kind:"newZapper",zapperId:"captain"};});flush();},
     panels: () => { setView(draft => { draft.rightPanel="files"; }); flush(); },
     newChatPicker: () => { setView(draft => { draft.selectedChatId=null; draft.route={kind:"chat"}; draft.draftProjectPath="/workspace/zuse"; draft.rightPanel=null; }); flush(); },
-    pickerState: () => ({ draft: catalog.draft, defaults: defaults(), explicit: view.preferences.defaultModel }),
+    pickerAccounts: (accounts: ChatAccount[]) => { pickerAccounts = accounts; },
+    pickerChat: (id: string) => {
+      setState(draft => { draft.chats[id] ??= {id, deviceId:"remote", archived:false, createdAt:"", config:{harness:"codex",model:"gpt-5.3-codex",sandbox:"auto"}}; });
+      setView(draft => { draft.selectedChatId=id; }); flush();
+    },
+    pickerState: () => ({ resolved: resolve(), draft: catalog.draft, defaults: defaults(), explicit: view.preferences.defaultModel }),
     hide: () => { setActive(false); flush(); },
     reconnect: () => { setState(draft => { draft.epoch++; }); flush(); },
     snapshot: () => { snapshot = true; setActive(true); flush(); },

@@ -345,6 +345,7 @@ pub struct WorkspaceView {
     picker_catalog: zuse_protocol::presentation::PickerCatalog,
     model_host: model_catalog::ModelHost,
     picker_scope: Option<String>,
+    picker_account_scope: Option<String>,
     model_search: Entity<input::TextInput>,
     picker_active: Option<zuse_protocol::presentation::ModelSelection>,
     picker_menu: model_picker::view::MenuState,
@@ -391,6 +392,8 @@ pub struct WorkspaceView {
     files_scroll: UniformListScrollHandle,
     directory_append: bool,
     accounts: Value,
+    picker_accounts: Value,
+    picker_accounts_request: Option<u64>,
     cloud_account: Value,
     account_action_error: Option<String>,
     account_card: Entity<account_settings::AccountCard>,
@@ -929,6 +932,7 @@ impl WorkspaceView {
             picker_catalog: Default::default(),
             model_host: Default::default(),
             picker_scope: None,
+            picker_account_scope: None,
             model_search,
             picker_active: None,
             picker_menu: Default::default(),
@@ -975,6 +979,8 @@ impl WorkspaceView {
             files_scroll: UniformListScrollHandle::new(),
             directory_append: false,
             accounts: Value::Null,
+            picker_accounts: Value::Null,
+            picker_accounts_request: None,
             cloud_account: Value::Null,
             account_action_error: None,
             account_card,
@@ -1683,6 +1689,25 @@ impl WorkspaceView {
                     self.call(methods::LIST_REPOS, json!({}));
                 }
 
+                methods::LIST_AGENT_ACCOUNTS if self.picker_accounts_request == Some(id) => {
+                    self.picker_accounts = value.clone();
+                    self.picker_accounts_request = None;
+                    if self.picker_account_scope.is_none() {
+                        let provider = self.picker_current_provider();
+                        self.picker_account_scope = self.picker_accounts["accounts"]
+                            .as_array()
+                            .and_then(|accounts| {
+                                accounts.iter().find(|a| {
+                                    a["harness"] == provider
+                                        && a["active"] == true
+                                        && a["switchable"] != false
+                                })
+                            })
+                            .and_then(|a| a["id"].as_str())
+                            .map(str::to_owned);
+                    }
+                    self.invalidate_picker_menu();
+                }
                 methods::LIST_AGENT_ACCOUNTS => {
                     self.accounts = value.clone();
                     self.provider_logins

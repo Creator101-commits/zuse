@@ -175,6 +175,7 @@ impl WorkspaceView {
             self.picker_menu.generation.get(),
             query,
             self.picker_scope,
+            self.picker_account_scope,
             current,
             providers,
             self.picker_in_settings()
@@ -195,7 +196,19 @@ impl WorkspaceView {
         let mut items = vec![];
         let mut height = 10.;
         if !entries.is_empty() {
-            let label = if grouped {
+            let scoped_account = self
+                .picker_account_scope
+                .as_ref()
+                .and_then(|id| {
+                    self.picker_accounts["accounts"]
+                        .as_array()?
+                        .iter()
+                        .find(|a| a["id"] == *id)
+                })
+                .and_then(|a| a["displayName"].as_str().or_else(|| a["email"].as_str()));
+            let label = if let Some(account) = scoped_account.filter(|_| query.is_empty()) {
+                account.to_owned()
+            } else if grouped {
                 "MODELS".into()
             } else {
                 format!(
@@ -328,7 +341,25 @@ impl WorkspaceView {
                     }
                 }));
                 let active = self.picker_active.as_ref() == Some(&selection);
-                let selected = self.picker_current_provider() == entry.provider
+                let account_selected = self.picker_account_scope.as_ref().is_none_or(|id| {
+                    self.model_options
+                        .get("zuseAgentAccount")
+                        .and_then(Value::as_str)
+                        .map_or_else(
+                            || {
+                                self.picker_accounts["accounts"].as_array().is_some_and(
+                                    |accounts| {
+                                        accounts
+                                            .iter()
+                                            .any(|a| a["id"] == *id && a["active"] == true)
+                                    },
+                                )
+                            },
+                            |selected| selected == id,
+                        )
+                });
+                let selected = account_selected
+                    && self.picker_current_provider() == entry.provider
                     && self.picker_selected_model(&entry.provider).as_deref()
                         == Some(&entry.model.id);
                 let choice = selection.clone();
@@ -395,6 +426,7 @@ impl WorkspaceView {
         }
     }
     fn scope_model_picker(&mut self, scope: Option<String>, cx: &mut Context<Self>) {
+        self.picker_account_scope = None;
         self.picker_scope = scope;
         self.picker_active = None;
         self.refresh_picker_placeholder(cx);
@@ -451,38 +483,106 @@ impl WorkspaceView {
                 }))
                 .on_click(cx.listener(|this, _, _, cx| this.scope_model_picker(None, cx))),
             );
-        for (index, p) in providers.into_iter().enumerate() {
+        let mut tab_index = 0usize;
+        for p in providers {
             let provider = p["id"].as_str().unwrap_or_default().to_owned();
-            let live = self
-                .active_picker_catalog()
-                .providers
-                .get(&provider)
-                .is_some_and(|c| c.loaded && c.error.is_none());
             let name = p["name"].as_str().unwrap_or(&provider).to_owned();
-            let keyboard_provider = provider.clone();
-            rail = rail.child(
-                ui::provider_tab(
-                    ("model-provider", index),
-                    format!("{name} models"),
-                    self.picker_scope.as_deref() == Some(&provider),
-                    live,
-                    Some(
-                        icon(provider_icon(&provider))
-                            .size(px(16.))
-                            .into_any_element(),
-                    ),
+            let accounts = self.picker_accounts["accounts"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| {
+                    !self.picker_in_settings()
+                        && a["harness"] == provider
+                        && matches!(provider.as_str(), "codex" | "claude-code")
+                        && a["switchable"] != false
+                })
+                .collect::<Vec<_>>();
+            let multiple = accounts.len() > 1;
+            let entries = if accounts.is_empty() {
+                vec![Value::Null]
+            } else {
+                accounts
+            };
+            for account in entries {
+                let id = account["id"].as_str().map(str::to_owned);
+                let label = account["displayName"]
+                    .as_str()
+                    .or_else(|| account["email"].as_str())
+                    .unwrap_or(&name)
+                    .to_owned();
+                let title = if id.is_some() {
+                    format!("{name} · {label}")
+                } else {
+                    name.clone()
+                };
+                let selected = self.picker_scope.as_deref() == Some(&provider)
+                    && match &self.picker_account_scope {
+                        Some(scope) => id.as_ref() == Some(scope),
+                        None => id.is_none() || account["active"] == true,
+                    };
+                let badge = label
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                let mark = div()
+                    .relative()
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(provider_icon(&provider)).size(px(16.)))
+                    .when(multiple, |v| {
+                        v.child(
+                            div()
+                                .absolute()
+                                .right(px(-3.))
+                                .bottom(px(-3.))
+                                .min_w(px(11.))
+                                .h(px(11.))
+                                .rounded(px(4.))
+                                .bg(crate::settings_style::frame_bg())
+                                .text_size(px(8.))
+                                .text_color(rgb(TEXT))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(badge),
+                        )
+                    });
+                let keyboard_provider = provider.clone();
+                let click_provider = provider.clone();
+                let keyboard_id = id.clone();
+                let tab = ui::provider_tab(
+                    ("model-provider", tab_index),
+                    title,
+                    selected,
+                    false,
+                    Some(mark.into_any_element()),
                 )
-                .track_focus(&self.picker_menu.focus(format!("tab:{provider}"), cx))
+                .track_focus(&self.picker_menu.focus(
+                    format!("tab:{provider}:{}", id.as_deref().unwrap_or_default()),
+                    cx,
+                ))
                 .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
                     if matches!(e.keystroke.key.as_str(), "enter" | "space") {
                         cx.stop_propagation();
                         this.scope_model_picker(Some(keyboard_provider.clone()), cx);
+                        this.picker_account_scope = keyboard_id.clone();
+                        this.invalidate_picker_menu();
                     }
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.scope_model_picker(Some(provider.clone()), cx)
-                })),
-            );
+                    this.scope_model_picker(Some(click_provider.clone()), cx);
+                    this.picker_account_scope = id.clone();
+                    this.invalidate_picker_menu();
+                }));
+                rail = rail.child(tab);
+                tab_index += 1;
+            }
         }
         let mut errors = self
             .active_picker_catalog()

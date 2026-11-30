@@ -410,6 +410,13 @@ impl zuse_providers::credentials::CredentialResolver for ClaudeConnections {
         request: Option<&RunRequest>,
     ) -> Result<Option<zuse_providers::credentials::ChildEnvironment>, zuse_providers::HarnessError>
     {
+        if let Some(environment) = self
+            .0
+            .selected_environment(zuse_protocol::HarnessId::ClaudeCode, request)
+            .await?
+        {
+            return Ok(Some(environment));
+        }
         Ok(self.0.claude_launch_environment(request).await)
     }
     /// A switch restarts Claude through the run stamp, and a fallback launch
