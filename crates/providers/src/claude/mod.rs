@@ -1555,10 +1555,8 @@ fn handle_control_request(
     }
     if req.request.tool_name != "AskUserQuestion" {
         if plan {
-            let line = control_response_line(
-                &req.request_id,
-                serde_json::json!({"behavior":"deny","message":"This chat is in plan mode. Turn plan mode off before allowing this action."}),
-            );
+            let line =
+                control_response_line(&req.request_id, plan_mode_denial(&req.request.tool_name));
             let _ = stdin_tx.send(StdinMsg::Line(line));
         } else if auto_approve {
             let line = control_response_line(&req.request_id, allow_response(req.request.input));
@@ -1611,6 +1609,19 @@ fn handle_control_request(
         let line = control_response_line(&request_id, allow_response(updated));
         let _ = stdin_tx.send(StdinMsg::Line(line));
     });
+}
+
+/// What plan mode answers a permission request. Leaving plan mode is the
+/// user's call in Zuse: the finished turn's plan gets Approve / Keep planning
+/// in place of the composer, so the exit-plan tool is told to end the turn
+/// with the plan written out rather than to ask for plan mode to be turned off.
+fn plan_mode_denial(tool: &str) -> Value {
+    let message = if tool.eq_ignore_ascii_case("ExitPlanMode") {
+        "The user reviews plans in Zuse, which offers to approve this one once your turn ends. Write the complete plan as your final message and end your turn; do not call ExitPlanMode again."
+    } else {
+        "This chat is in plan mode. Turn plan mode off before allowing this action."
+    };
+    serde_json::json!({ "behavior": "deny", "message": message })
 }
 
 fn tool_approval_question(tool: &str, input: &Value) -> UserInputQuestion {
@@ -1804,6 +1815,23 @@ mod tests {
         assert_eq!(qs[1].header, "Alt");
         assert_eq!(qs[1].question, "Pick many");
         assert!(qs[1].multi_select);
+    }
+
+    #[test]
+    fn plan_mode_ends_the_turn_on_exit_plan_instead_of_asking_to_leave_plan_mode() {
+        let exit = plan_mode_denial("ExitPlanMode");
+        assert_eq!(exit["behavior"], "deny");
+        let message = exit["message"].as_str().unwrap();
+        assert!(message.contains("final message") && message.contains("end your turn"));
+        assert!(!message.contains("Turn plan mode off"));
+        let write = plan_mode_denial("Write");
+        assert_eq!(write["behavior"], "deny");
+        assert!(
+            write["message"]
+                .as_str()
+                .unwrap()
+                .contains("Turn plan mode off")
+        );
     }
 
     #[test]

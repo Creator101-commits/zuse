@@ -18,6 +18,7 @@ pub(crate) mod file_preview;
 mod permission_inspector;
 mod permission_prompt;
 mod permissions;
+mod plan_review;
 mod private_secrets;
 mod question_tray;
 mod skill_completion;
@@ -6708,6 +6709,9 @@ pub struct Composer {
     /// The computer-command approval while it replaces the composer.
     computer_focus: FocusHandle,
     focus_computer_approval: bool,
+    /// The plan review after a plan-mode turn, while it replaces the composer.
+    plan_review: plan_review::PlanReview,
+    plan_review_focus: FocusHandle,
     /// Tray notices opened to show their whole message.
     readable_notices: tray::ReadableNotices,
     /// New cloud chats still being created in tabs that are not in front,
@@ -7632,6 +7636,8 @@ impl Composer {
             computers: Default::default(),
             computer_focus: cx.focus_handle(),
             focus_computer_approval: false,
+            plan_review: Default::default(),
+            plan_review_focus: cx.focus_handle(),
             readable_notices: Default::default(),
             parked_launches: HashMap::new(),
             parked_launch_run: false,
@@ -13803,6 +13809,14 @@ impl Render for Composer {
             return container.child(motion::fade_quick(
                 "composer-computer-approval",
                 div().child(approval),
+            ));
+        }
+        // A plan-mode turn's plan waits for Approve or Keep planning in the
+        // composer's place, like any other approval.
+        if let Some(review) = self.render_plan_review(window, cx) {
+            return container.child(motion::fade_quick(
+                "composer-plan-review",
+                div().child(review),
             ));
         }
 
