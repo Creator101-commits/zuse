@@ -119,7 +119,7 @@ impl Shell {
             })
     }
 
-    fn panel_choices(&self, menu: bool, cx: &App) -> Vec<PanelChoice> {
+    pub(super) fn panel_choices(&self, menu: bool, cx: &App) -> Vec<PanelChoice> {
         let key = self.panel_key(cx);
         let files_open = self
             .right_tabs

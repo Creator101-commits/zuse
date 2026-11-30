@@ -4335,10 +4335,9 @@ impl Shell {
                 RightSurface::PullRequest(id) => self
                     .chat_pull_request_title(*id, cx)
                     .map(|(title, detail)| (*surface, title, false, Some(detail))),
-                RightSurface::Files => self
-                    .files
-                    .contains_key(&key)
-                    .then(|| (*surface, SharedString::from("Files"), false, None)),
+                // The tab, not the tree, says Files is open: a tree dropped
+                // while its chat was out of view is rebuilt when it shows.
+                RightSurface::Files => Some((*surface, SharedString::from("Files"), false, None)),
                 RightSurface::Desktop => Some((*surface, "Desktop".into(), false, None)),
                 RightSurface::Picker => None,
             })
@@ -15048,7 +15047,9 @@ impl Shell {
         let content: AnyElement = if showing {
             match self.resolved_right_active(cx) {
                 RightSurface::Desktop => self.render_desktop_panel(window, cx),
-                RightSurface::Files => match self.files.get(&self.panel_key(cx)).cloned() {
+                // A tree dropped while its chat was out of view is rebuilt here,
+                // so a Files tab always shows its tree.
+                RightSurface::Files => match self.files_explorer(window, cx) {
                     Some(files) => {
                         if self.right_pane_open(cx) {
                             files.update(cx, |files, cx| {

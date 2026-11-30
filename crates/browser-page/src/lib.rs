@@ -1,11 +1,11 @@
 //! Self-contained browser pages for sign-in, integration, and checkout
-//! callbacks. Every page shares one look: a dithered backdrop behind a single
-//! printed artifact (a ticket for account sign-in, a stamp for an integration,
-//! a receipt for a payment) or a compact card when the browser still has a
-//! choice to make.
+//! callbacks. Every page shares one plain backdrop: a finished sign-in or
+//! integration shows a Zapper mascot that reacts to the result, a payment
+//! prints a receipt, and a compact card covers steps where the browser still
+//! has a choice to make.
 //!
 //! Pages carry no external resources except GitHub account avatars on card
-//! rows (see [`Row::avatar`]). The only scripts are the inline backdrop and
+//! rows (see [`Row::avatar`]). The only scripts are the inline mascot and
 //! form-feedback scripts, admitted by hash in [`content_security_policy`];
 //! serve every page with it.
 
@@ -13,18 +13,23 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zuse_protocol::presentation::zapper_mascots::{self as zapper, Cell, Mood, Temper};
+use zuse_protocol::zappers::ZapperAvatar;
 
 const BASE_CSS: &str = include_str!("../assets/base.css");
-const TICKET_CSS: &str = include_str!("../assets/ticket.css");
-const STAMP_CSS: &str = include_str!("../assets/stamp.css");
+const RESULT_CSS: &str = include_str!("../assets/result.css");
 const RECEIPT_CSS: &str = include_str!("../assets/receipt.css");
 const CARD_CSS: &str = include_str!("../assets/card.css");
-const DITHER_JS: &str = include_str!("../assets/dither.js");
+const MASCOT_JS: &str = include_str!("../assets/mascot.js");
 const SUBMIT_JS: &str = include_str!("../assets/submit.js");
 
 const SUCCESS_TONE: &str = "#caff00";
 const ERROR_TONE: &str = "#ff7a6b";
-const INK: &str = "#181713";
+/// Pebble: round and steady, with tall pill eyes.
+const MASCOT: &str = "bolt";
+/// The mascot's tile, in CSS pixels; `result.css` sizes the hero to match.
+/// Its pixel grid comes from `grid_for`, as for avatars in the app.
+const MASCOT_SIZE: f32 = 128.;
 const MESSAGE_MAX: usize = 220;
 const NAME_MAX: usize = 40;
 const VALUE_MAX: usize = 100;
@@ -80,7 +85,7 @@ pub fn content_security_policy() -> &'static str {
     CSP.get_or_init(|| {
         format!(
             "default-src 'none'; style-src 'unsafe-inline'; img-src {AVATAR_ORIGIN}; script-src {} {}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-            script_source(DITHER_JS),
+            script_source(MASCOT_JS),
             script_source(SUBMIT_JS),
         )
     })
@@ -109,30 +114,17 @@ impl Outcome {
     fn ok(self) -> bool {
         self == Outcome::Success
     }
-    fn tone(self) -> &'static str {
-        if self.ok() { SUCCESS_TONE } else { ERROR_TONE }
-    }
 }
 
-struct Stamp {
-    date: String,
-    issued: String,
-    reference: String,
-}
-
-fn stamp_now() -> Stamp {
+/// The current UTC time as `YYYY.MM.DD HH:MM`.
+fn issued_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
     let minute_of_day = secs.rem_euclid(86_400) / 60;
     let (hour, minute) = (minute_of_day / 60, minute_of_day % 60);
-    let date = format!("{year}.{month:02}.{day:02}");
-    Stamp {
-        issued: format!("{date} {hour:02}:{minute:02}"),
-        reference: format!("ZS-{year}{month:02}{day:02}-{hour:02}{minute:02}"),
-        date,
-    }
+    format!("{year}.{month:02}.{day:02} {hour:02}:{minute:02}")
 }
 
 /// Days since 1970-01-01 to a proleptic Gregorian date (H. Hinnant).
@@ -149,95 +141,149 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
-fn document(title: &str, styles: &str, body: &str, forms: bool) -> String {
-    document_with_head(title, styles, body, forms, "")
+fn document(title: &str, styles: &str, body: &str, script: Option<&str>) -> String {
+    document_with_head(title, styles, body, script, "")
 }
 
 /// [`document`] with extra `<head>` markup the caller already escaped.
-fn document_with_head(title: &str, styles: &str, body: &str, forms: bool, head: &str) -> String {
-    let submit = if forms {
-        format!("<script>{SUBMIT_JS}</script>")
-    } else {
-        String::new()
-    };
+/// `script` must be one of the hashed scripts in [`content_security_policy`].
+fn document_with_head(
+    title: &str,
+    styles: &str,
+    body: &str,
+    script: Option<&str>,
+    head: &str,
+) -> String {
+    let script = script
+        .map(|script| format!("<script>{script}</script>"))
+        .unwrap_or_default();
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <title>{} · Zuse</title>{head}<style>{BASE_CSS}{styles}</style></head>\
-         <body>{body}<script>{DITHER_JS}</script>{submit}</body></html>",
+         <body>{body}{script}</body></html>",
         escape(title)
     )
 }
 
-fn piece(width: &str, artwork: &str, note: &str) -> String {
+/// SVG path data covering every cell of `kind`, one rectangle per run in a
+/// row, matching `cellPath` in `mascot.js`.
+fn cell_path(cells: &[Option<Cell>], grid: usize, kind: Cell) -> String {
+    let mut out = String::new();
+    for y in 0..grid {
+        let row = &cells[y * grid..(y + 1) * grid];
+        let mut x = 0;
+        while x < grid {
+            if row[x] != Some(kind) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < grid && row[x] == Some(kind) {
+                x += 1;
+            }
+            out.push_str(&format!("M{start} {y}h{}v1h-{}z", x - start, x - start));
+        }
+    }
+    out
+}
+
+const CHECK: &str = "<svg viewBox=\"0 0 18 18\" fill=\"none\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M4 9.5l3.2 3L14 5.5\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>";
+const CROSS: &str = "<svg viewBox=\"0 0 18 18\" fill=\"none\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M5 5l8 8M13 5l-8 8\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\"/></svg>";
+
+/// The mascot for a result, drawn in its still pose so the page reads without
+/// script or with reduced motion; `mascot.js` animates it from there. Success
+/// smiles, then settles into looking around; failure looks worried.
+fn mascot(outcome: Outcome) -> String {
+    let (mood, mood_name, then, color) = if outcome.ok() {
+        (Mood::Done, "done", " data-then=\"awake\"", "lime")
+    } else {
+        (Mood::Blocked, "blocked", "", "coral")
+    };
+    let (mascot, color) = zapper::resolve(&ZapperAvatar {
+        mascot: MASCOT.into(),
+        color: color.into(),
+    });
+    let body = mascot.body;
+    let grid = zapper::grid_for(MASCOT_SIZE);
+    let cells = zapper::raster(mascot, grid, zapper::still_pose(mood));
+    let eyes: Vec<String> = body
+        .eyes
+        .iter()
+        .map(|eye| {
+            format!(
+                "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
+                eye.x, eye.y, eye.w, eye.h
+            )
+        })
+        .collect();
+    let temper = match body.temper {
+        Temper::Calm => "calm",
+        Temper::Normal => "normal",
+        Temper::Bright => "bright",
+        Temper::Sleepy => "sleepy",
+    };
+    let data = format!(
+        "{{\"id\":\"{}\",\"a\":{},\"b\":{},\"n\":{},\"taper\":{},\"dy\":{},\"temper\":\"{temper}\",\"eyes\":[{}]}}",
+        mascot.id,
+        body.a,
+        body.b,
+        body.n,
+        body.taper,
+        body.dy,
+        eyes.join(",")
+    );
     format!(
-        "<main class=\"stage\"><div class=\"piece\" style=\"--w:{width}\">{artwork}\
-         <div class=\"footer\" role=\"status\"><span>{note}</span><strong>Return to Zuse</strong></div>\
-         </div></main>"
+        "<div class=\"hero\"><svg class=\"mascot\" viewBox=\"0 0 {grid} {grid}\" width=\"{size}\" height=\"{size}\" \
+         shape-rendering=\"crispEdges\" data-mood=\"{mood_name}\"{then} data-mascot=\"{data}\" aria-hidden=\"true\">\
+         <path fill=\"#{body_color:06x}\" d=\"{body_path}\"/><path fill=\"#{eye_color:06x}\" d=\"{eye_path}\"/></svg>\
+         <span class=\"seal\">{seal}</span></div>",
+        size = MASCOT_SIZE,
+        data = escape(&data),
+        body_color = color.body,
+        body_path = cell_path(&cells, grid, Cell::Body),
+        eye_color = zapper::EYE,
+        eye_path = cell_path(&cells, grid, Cell::Eye),
+        seal = if outcome.ok() { CHECK } else { CROSS },
     )
 }
 
-const DITHER_ART: &str = "<i></i><i></i><i></i><i></i>";
+/// A finished flow: the mascot, a headline, the copy and a closing note.
+/// `headline` and `copy` must already be escaped.
+fn result(title: &str, outcome: Outcome, headline: &str, copy: &str) -> String {
+    let body = format!(
+        "<main class=\"stage result\">{}<h1>{headline}</h1><p class=\"copy\">{copy}</p>\
+         <p class=\"note\" role=\"status\">{}</p></main>",
+        mascot(outcome),
+        if outcome.ok() {
+            "Close this tab · Return to Zuse"
+        } else {
+            "Nothing changed · Return to Zuse"
+        },
+    );
+    document(title, RESULT_CSS, &body, Some(MASCOT_JS))
+}
 
-/// The Zuse account sign-in result, printed as an admission ticket.
-/// `message` replaces the default line under the headline.
+/// The Zuse account sign-in result. `message` replaces the default line
+/// under the headline.
 pub fn sign_in(outcome: Outcome, message: Option<&str>) -> String {
     let ok = outcome.ok();
-    let Stamp {
-        issued, reference, ..
-    } = stamp_now();
     let copy = match message.filter(|m| !m.trim().is_empty()) {
         Some(message) => clamp(message, MESSAGE_MAX),
         None if ok => "Your Zuse account is ready. You can close this tab.".into(),
         None => "The sign-in was cancelled or rejected. Return to Zuse and try again.".into(),
     };
-    let artwork = format!(
-        "<div class=\"ticket-shell\"><article class=\"ticket\" style=\"--paper:{tone};--ink:{INK}\" aria-label=\"Zuse sign-in ticket\">\
-         <div class=\"ticket-body halftone\">\
-         <div class=\"ticket-top\"><span>Zuse · Account</span><span>{admitted}</span></div>\
-         <div class=\"ticket-pattern dither-art\" aria-hidden=\"true\">{DITHER_ART}</div>\
-         <div><h1>{headline}</h1><p>{copy}</p></div>\
-         <dl class=\"ticket-facts\"><div><dt>Issued (UTC)</dt><dd>{issued}</dd></div>\
-         <div><dt>Status</dt><dd>{status}</dd></div></dl>\
-         </div>\
-         <div class=\"ticket-stub\"><div class=\"ticket-stub-row\">\
-         <div><span class=\"micro\">Admit</span><strong>{admit}</strong></div>\
-         <div><span class=\"micro\">Reference</span><span class=\"reference\">{reference}</span></div>\
-         </div><div class=\"barcode\" aria-hidden=\"true\"></div></div>\
-         </article></div>",
-        tone = outcome.tone(),
-        admitted = if ok { "Admitted" } else { "Void" },
-        headline = if ok {
-            "You’re<br>signed in"
-        } else {
-            "Sign-in<br>didn’t finish"
-        },
-        status = if ok { "Signed in" } else { "Not signed in" },
-        admit = if ok { "One" } else { "None" },
-    );
-    document(
-        if ok { "Signed in" } else { "Sign-in failed" },
-        TICKET_CSS,
-        &piece(
-            "18rem",
-            &artwork,
-            if ok {
-                "Close this tab"
-            } else {
-                "Nothing changed"
-            },
-        ),
-        false,
-    )
+    if ok {
+        result("Signed in", outcome, "You’re signed in", &copy)
+    } else {
+        result("Sign-in failed", outcome, "Sign-in didn’t finish", &copy)
+    }
 }
 
-/// An integration result (an agent subscription, a plugin, Slack), printed
-/// as a postage stamp. `message` replaces the default line under the name.
+/// An integration result (an agent subscription, a plugin, Slack). `message`
+/// replaces the default line under the headline.
 pub fn integration(name: &str, outcome: Outcome, message: Option<&str>) -> String {
     let ok = outcome.ok();
-    let Stamp {
-        date, reference, ..
-    } = stamp_now();
     let raw = match truncate(name, NAME_MAX) {
         n if n.is_empty() => "Plugin".to_string(),
         n => n,
@@ -248,38 +294,21 @@ pub fn integration(name: &str, outcome: Outcome, message: Option<&str>) -> Strin
         None if ok => format!("{name} is connected to Zuse. You can close this tab."),
         None => format!("{name} did not finish connecting. Return to Zuse and try again."),
     };
-    let artwork = format!(
-        "<div class=\"stamp-shell\"><article class=\"stamp\" style=\"--ink:{INK}\" aria-label=\"{name} integration stamp\">\
-         <div class=\"stamp-face halftone\" style=\"--paper:{tone}\">\
-         <div class=\"stamp-head\"><span class=\"micro\">Zuse · Integration</span><strong>{count}</strong></div>\
-         <div><h1>{name}</h1><p>{copy}</p></div>\
-         <div class=\"stamp-art dither-art\" aria-hidden=\"true\">{DITHER_ART}</div>\
-         <span class=\"micro\">{reference}</span>\
-         <div class=\"postmark\" aria-hidden=\"true\"><span>{mark}<br>{date}</span></div>\
-         </div></article></div>",
-        tone = outcome.tone(),
-        count = if ok { "01" } else { "00" },
-        mark = if ok { "Connected" } else { "Declined" },
-    );
-    let title = if ok {
-        format!("{raw} connected")
+    if ok {
+        result(
+            &format!("{raw} connected"),
+            outcome,
+            &format!("{name} connected"),
+            &copy,
+        )
     } else {
-        format!("{raw} not connected")
-    };
-    document(
-        &title,
-        STAMP_CSS,
-        &piece(
-            "15rem",
-            &artwork,
-            if ok {
-                "Close this tab"
-            } else {
-                "Nothing changed"
-            },
-        ),
-        false,
-    )
+        result(
+            &format!("{raw} not connected"),
+            outcome,
+            &format!("{name} didn’t connect"),
+            &copy,
+        )
+    }
 }
 
 /// Where a payment stands when the browser returns from checkout.
@@ -325,7 +354,7 @@ fn format_amount(amount: &Amount<'_>) -> String {
 }
 
 pub fn receipt(receipt: &Receipt<'_>) -> String {
-    let Stamp { issued, .. } = stamp_now();
+    let issued = issued_now();
     let failed = receipt.payment == Payment::Failed;
     let status = clamp(receipt.status, NAME_MAX);
     let indicator = match receipt.payment {
@@ -378,7 +407,7 @@ pub fn receipt(receipt: &Receipt<'_>) -> String {
         },
         RECEIPT_CSS,
         &body,
-        false,
+        None,
     )
 }
 
@@ -676,7 +705,13 @@ fn card_with_head(card: &Card<'_>, head: &str) -> String {
         title = escape(card.title),
         description = escape(card.description),
     );
-    document_with_head(card.title, CARD_CSS, &body, forms, head)
+    document_with_head(
+        card.title,
+        CARD_CSS,
+        &body,
+        forms.then_some(SUBMIT_JS),
+        head,
+    )
 }
 
 /// A plain Zuse notice for stray or invalid requests to a callback listener.
@@ -716,7 +751,7 @@ mod tests {
     #[test]
     fn policy_admits_exactly_the_inline_scripts() {
         let csp = content_security_policy();
-        assert!(csp.contains(&script_source(DITHER_JS)));
+        assert!(csp.contains(&script_source(MASCOT_JS)));
         assert!(csp.contains(&script_source(SUBMIT_JS)));
         assert!(csp.starts_with("default-src 'none'"));
         // The emitted script bodies must match the hashed text byte for byte.
@@ -734,10 +769,12 @@ mod tests {
             }],
             ..Card::notice("GitHub", "Choose", Tone::Waiting, "Choose", "d")
         });
-        assert!(page.contains(&format!("<script>{DITHER_JS}</script>")));
         assert!(page.contains(&format!("<script>{SUBMIT_JS}</script>")));
+        assert!(!page.contains(MASCOT_JS));
         assert!(page.contains("aria-label=\"Use team\""));
-        assert!(!sign_in(Outcome::Success, None).contains(SUBMIT_JS));
+        let signed_in = sign_in(Outcome::Success, None);
+        assert!(signed_in.contains(&format!("<script>{MASCOT_JS}</script>")));
+        assert!(!signed_in.contains(SUBMIT_JS));
     }
 
     #[test]
@@ -748,8 +785,8 @@ mod tests {
         assert!(page.contains(
             "<meta http-equiv=\"refresh\" content=\"0;url=zuse://github/confirm?operation=a&amp;code=B\">"
         ));
-        // No new script: the hashed backdrop script is still the only one.
-        assert_eq!(page.matches("<script>").count(), 1);
+        // No script at all: the refresh needs none.
+        assert_eq!(page.matches("<script>").count(), 0);
         assert_eq!(content_security_policy(), before);
         let scripts = before
             .split("; ")
@@ -844,6 +881,21 @@ mod tests {
             assert!(!page.contains("<img"));
             assert!(!page.contains("<script>x"));
         }
+    }
+
+    #[test]
+    fn results_draw_the_mascot_in_its_still_pose() {
+        let signed_in = sign_in(Outcome::Success, None);
+        assert!(signed_in.contains("data-mood=\"done\" data-then=\"awake\""));
+        assert!(signed_in.contains("<path fill=\"#c3e45a\" d=\"M"));
+        assert!(signed_in.contains("viewBox=\"0 0 44 44\" width=\"128\""));
+        assert!(signed_in.contains("<path fill=\"#18181c\" d=\"M"));
+        let failed = integration("Slack", Outcome::Failure, None);
+        assert!(
+            failed.contains("data-mood=\"blocked\" data-mascot=\"{&quot;id&quot;:&quot;bolt&quot;")
+        );
+        assert!(failed.contains("<path fill=\"#ef6b5f\" d=\"M"));
+        assert!(failed.contains("Slack didn’t connect"));
     }
 
     #[test]
