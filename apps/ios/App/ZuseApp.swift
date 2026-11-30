@@ -41,6 +41,9 @@ struct WorkspaceView: View {
   @Bindable var workspace: WorkspaceModel
   @State private var linkedInvitation: String?
   @State private var photo: PhotosPickerItem?
+  @State private var showPhotoPicker = false
+  @State private var photoTarget: UUID?
+  @State private var photoImport = UUID()
   @State private var showFilePicker = false
   @State private var attachmentTarget: UUID?
   @State private var connectionMethod: ConnectionMethod?
@@ -404,6 +407,10 @@ struct WorkspaceView: View {
       .fileImporter(
         isPresented: $showFilePicker, allowedContentTypes: [.item], onCompletion: importFile
       )
+      .photosPicker(
+        isPresented: $showPhotoPicker, selection: $photo, matching: .images,
+        preferredItemEncoding: .current
+      )
       .onChange(of: photo) { _, value in importPhoto(value) }
   }
   private var routedWorkspace: some View {
@@ -628,20 +635,54 @@ struct WorkspaceView: View {
   }
   private func importPhoto(_ value: PhotosPickerItem?) {
     guard let value else { return }
-    let target = workspace.sessionSelection
+    guard let target = photoTarget else {
+      photo = nil
+      return
+    }
+    let operation = photoImport
+    // Clear immediately so the same image can be chosen again, including after a failed import.
+    photo = nil
     Task {
       do {
-        if let data = try await value.loadTransferable(type: Data.self) {
-          guard target == workspace.sessionSelection else { return }
-          let type = value.supportedContentTypes.first ?? .image
-          await workspace.attach(
-            data, name: "Photo." + (type.preferredFilenameExtension ?? "jpg"),
-            mimeType: type.preferredMIMEType ?? "image/jpeg")
+        guard target == workspace.sessionSelection else { return }
+        guard let data = try await value.loadTransferable(type: Data.self), !data.isEmpty else {
+          throw ClientError("The selected photo could not be read. Please choose it again.")
         }
-      } catch { workspace.error = error.localizedDescription }
-      photo = nil
+        guard target == workspace.sessionSelection, operation == photoImport else { return }
+        guard
+          let type = value.supportedContentTypes.first(where: {
+            $0.conforms(to: .image) && $0.preferredMIMEType != nil
+              && $0.preferredFilenameExtension != nil
+          }), let fileExtension = type.preferredFilenameExtension,
+          let mimeType = type.preferredMIMEType
+        else { throw ClientError("The selected photo has an unsupported image format.") }
+        await workspace.attach(data, name: "Photo." + fileExtension, mimeType: mimeType)
+      } catch {
+        if target == workspace.sessionSelection, operation == photoImport {
+          workspace.error = error.localizedDescription
+        }
+      }
     }
   }
+  #if os(iOS)
+    private func pasteImages(_ providers: [NSItemProvider]) {
+      // Capture synchronously in the Paste action, before any provider starts loading.
+      let target = workspace.sessionSelection
+      Task {
+        for provider in providers {
+          guard target == workspace.sessionSelection else { return }
+          do {
+            let image = try await ComposerPastedImage.load(provider)
+            guard target == workspace.sessionSelection else { return }
+            await workspace.attach(image.data, name: image.name, mimeType: image.mimeType)
+          } catch {
+            guard target == workspace.sessionSelection else { return }
+            workspace.error = error.localizedDescription
+          }
+        }
+      }
+    }
+  #endif
 
   @ViewBuilder private var layout: some View {
     if usesRegularShell {
@@ -1258,10 +1299,7 @@ struct WorkspaceView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14).padding(.top, 10)
         }
-        TextField(composerPlaceholder, text: $workspace.draft, axis: .vertical)
-          .disabled(!workspace.composerEditable && workspace.connectionState != "Preview · offline")
-          .focused($composerFocused).accessibilityIdentifier("chat-composer")
-          .font(.system(size: 17)).lineLimit(1...(composerExpanded ? 6 : 1))
+        composerInput
           .padding(.leading, composerExpanded ? 14 : 46)
           .padding(.trailing, composerExpanded ? 14 : 186)
           .padding(.top, composerExpanded ? 12 : 12).padding(.bottom, composerExpanded ? 2 : 12)
@@ -1290,6 +1328,21 @@ struct WorkspaceView: View {
     }
     .frame(maxWidth: 720).frame(maxWidth: .infinity)
     .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 6)
+  }
+  @ViewBuilder private var composerInput: some View {
+    #if os(iOS)
+      ComposerInput(
+        text: $workspace.draft,
+        focused: Binding(get: { composerFocused }, set: { composerFocused = $0 }),
+        placeholder: composerPlaceholder,
+        editable: workspace.composerEditable || workspace.connectionState == "Preview · offline",
+        expanded: composerExpanded, pasteImages: pasteImages)
+    #else
+      TextField(composerPlaceholder, text: $workspace.draft, axis: .vertical)
+        .disabled(!workspace.composerEditable && workspace.connectionState != "Preview · offline")
+        .focused($composerFocused).accessibilityIdentifier("chat-composer")
+        .font(.system(size: 17)).lineLimit(1...(composerExpanded ? 6 : 1))
+    #endif
   }
   /// Brief reconnects stay silent; only lasting or user-actionable failures are shown.
   @ViewBuilder private var connectionNotice: some View {
@@ -1325,8 +1378,11 @@ struct WorkspaceView: View {
   }
   private var attachmentMenu: some View {
     Menu {
-      PhotosPicker(selection: $photo, matching: .images) {
-        Label("Photo library", systemImage: "photo")
+      Button("Photo library", systemImage: "photo") {
+        photo = nil
+        photoTarget = workspace.sessionSelection
+        photoImport = UUID()
+        showPhotoPicker = true
       }
       Button("Choose file", systemImage: "doc") {
         attachmentTarget = workspace.sessionSelection

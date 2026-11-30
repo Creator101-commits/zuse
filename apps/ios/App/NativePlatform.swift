@@ -590,3 +590,170 @@ struct ComposerHeightKey: PreferenceKey {
   static let defaultValue: CGFloat = 80
   static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
+
+#if os(iOS)
+  import UniformTypeIdentifiers
+
+  /// A plain-text editor whose explicit Paste action routes images to attachments.
+  struct ComposerInput: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var focused: Bool
+    let placeholder: String
+    let editable: Bool
+    let expanded: Bool
+    let pasteImages: ([NSItemProvider]) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> ComposerTextView {
+      let view = ComposerTextView(frame: .zero, textContainer: nil)
+      view.delegate = context.coordinator
+      view.backgroundColor = .clear
+      view.font = .systemFont(ofSize: 17)
+      view.textColor = .label
+      view.textContainerInset = .zero
+      view.textContainer.lineFragmentPadding = 0
+      view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      view.accessibilityIdentifier = "chat-composer"
+      return view
+    }
+
+    func updateUIView(_ view: ComposerTextView, context: Context) {
+      context.coordinator.parent = self
+      // Avoid replacing the selection or an in-progress marked-text composition.
+      if view.text != text { view.text = text }
+      view.isEditable = editable
+      view.isSelectable = editable
+      view.accessibilityLabel = placeholder
+      view.placeholder.text = placeholder
+      view.placeholder.isHidden = !text.isEmpty
+      view.onPasteImages = pasteImages
+      view.setNeedsLayout()
+      if view.isFirstResponder != (focused && editable) {
+        // Focus callbacks update SwiftUI state, so keep them outside a view update.
+        DispatchQueue.main.async { [weak view, weak coordinator = context.coordinator] in
+          guard let view, let parent = coordinator?.parent else { return }
+          if parent.focused && parent.editable {
+            if view.window != nil { view.becomeFirstResponder() }
+          } else {
+            view.resignFirstResponder()
+          }
+        }
+      }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerTextView, context: Context)
+      -> CGSize?
+    {
+      guard let width = proposal.width, width > 0 else { return nil }
+      let line = uiView.font?.lineHeight ?? 21
+      let maximum = ceil(line * (expanded ? 6 : 1))
+      let natural = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+      uiView.isScrollEnabled = natural.height > maximum
+      return CGSize(width: width, height: min(maximum, max(ceil(line), ceil(natural.height))))
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+      var parent: ComposerInput
+      init(_ parent: ComposerInput) { self.parent = parent }
+      func textViewDidChange(_ textView: UITextView) {
+        parent.text = textView.text
+        (textView as? ComposerTextView)?.placeholder.isHidden = !textView.text.isEmpty
+        textView.invalidateIntrinsicContentSize()
+      }
+      func textViewDidBeginEditing(_ textView: UITextView) {
+        if !parent.focused { parent.focused = true }
+      }
+      func textViewDidEndEditing(_ textView: UITextView) {
+        if parent.focused { parent.focused = false }
+      }
+    }
+  }
+
+  final class ComposerTextView: UITextView {
+    let placeholder = UILabel()
+    var onPasteImages: (([NSItemProvider]) -> Void)?
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+      super.init(frame: frame, textContainer: textContainer)
+      placeholder.font = .systemFont(ofSize: 17)
+      placeholder.textColor = .placeholderText
+      placeholder.isAccessibilityElement = false
+      placeholder.isUserInteractionEnabled = false
+      addSubview(placeholder)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      placeholder.frame = CGRect(x: 0, y: 0, width: bounds.width, height: font?.lineHeight ?? 21)
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+      // Do not inspect the pasteboard to offer Paste. Its contents are read only on invocation.
+      if action == #selector(paste(_:)) { return isEditable }
+      return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+      guard isEditable else { return }
+      let images = UIPasteboard.general.itemProviders.filter {
+        $0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+      }
+      guard !images.isEmpty else {
+        super.paste(sender)
+        return
+      }
+      // Never pass image representations to UITextView, where they become inline attachments.
+      onPasteImages?(images)
+    }
+  }
+
+  struct ComposerPastedImage {
+    let data: Data
+    let name: String
+    let mimeType: String
+
+    @MainActor static func load(_ provider: NSItemProvider) async throws -> ComposerPastedImage {
+      let type =
+        provider.registeredTypeIdentifiers.compactMap { UTType($0) }.first {
+          $0.conforms(to: .image) && $0.preferredMIMEType != nil
+            && $0.preferredFilenameExtension != nil
+        } ?? .image
+      let bytes: Data = try await withCheckedThrowingContinuation { continuation in
+        provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, error in
+          if let error {
+            continuation.resume(throwing: error)
+          } else if let data {
+            continuation.resume(returning: data)
+          } else {
+            continuation.resume(throwing: ClientError("The pasted image could not be read."))
+          }
+        }
+      }
+      guard !bytes.isEmpty, bytes.count <= Attachments.maximumBytes else {
+        throw ClientError("The pasted image is empty or larger than 100 MB.")
+      }
+      // Generic image providers have no file format; encode a known format before naming it.
+      let data: Data
+      let format: UTType
+      if type == .image {
+        guard let png = UIImage(data: bytes)?.pngData() else {
+          throw ClientError("The pasted image could not be read.")
+        }
+        data = png
+        format = .png
+      } else {
+        data = bytes
+        format = type
+      }
+      let base = ((provider.suggestedName ?? "Pasted image") as NSString).lastPathComponent
+      let stem = (base as NSString).deletingPathExtension
+      return ComposerPastedImage(
+        data: data,
+        name: (stem.isEmpty ? "Pasted image" : stem) + "."
+          + (format.preferredFilenameExtension ?? "png"),
+        mimeType: format.preferredMIMEType ?? "image/png")
+    }
+  }
+#endif
