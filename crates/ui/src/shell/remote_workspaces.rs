@@ -673,14 +673,7 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        let nav = if let Some(index) = self.active_remote_workspace {
-            self.remote_workspaces[index]
-                .shell
-                .clone()
-                .update(cx, |shell, cx| shell.render_sidebar_nav(theme, cx))
-        } else {
-            self.render_sidebar_nav(theme, cx)
-        };
+        let header = self.render_computer_sidebar_header(theme, cx);
         div()
             .w(px(
                 (self.sidebar_content_width() - self.workspace_gutter()).max(0.)
@@ -688,7 +681,7 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .child(nav)
+            .child(header)
             .child(
                 div()
                     .id("multi-computer-sidebar-list")
@@ -865,12 +858,6 @@ impl Shell {
             self.active_remote_workspace = Some(index);
             cx.notify();
             return;
-        }
-        // A newly connected computer should expose its projects directly.
-        if self.remote_workspaces.is_empty() {
-            self.settings.sidebar_organization = SidebarOrganization::ByProject;
-            self.settings.space_filter = None;
-            self.schedule_save(cx);
         }
         let mut boot = self.boot.clone();
         boot.target = Some(target);
@@ -1079,6 +1066,7 @@ impl Shell {
         for (index, label, collapsed, shell) in computers {
             let key = self.remote_workspaces[index].key.clone();
             let (label, status, items, moving) = shell.update(cx, |shell, cx| {
+                shell.pull_settings(cx);
                 let label = {
                     let state = shell.state.read(cx);
                     state
@@ -1118,14 +1106,7 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        let nav = if let Some(index) = self.active_remote_workspace {
-            self.remote_workspaces[index]
-                .shell
-                .clone()
-                .update(cx, |shell, cx| shell.render_sidebar_nav(theme, cx))
-        } else {
-            self.render_sidebar_nav(theme, cx)
-        };
+        let header = self.render_computer_sidebar_header(theme, cx);
         let list = div()
             .id("multi-computer-sidebar-list")
             .debug_selector(|| "multi-computer-sidebar-list".into())
@@ -1142,7 +1123,7 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .child(nav)
+            .child(header)
             .child(
                 crate::edge_fade::edge_faded(SIDEBAR_GLASS_FADE_BAND, true, true, list)
                     .fade_overflow_y(&self.sidebar_scroll),
@@ -1208,7 +1189,17 @@ mod tests {
                 local_composer.update(cx, |composer, cx| {
                     composer.suggest_prompt("Keep my local draft", cx)
                 });
+                shell.settings.sidebar_organization = SidebarOrganization::InOneList;
+                shell.settings.sidebar_sort = SidebarSort::Created;
+                shell.settings.space_filter = Some("keep-project".into());
+                shell.schedule_save(cx);
                 shell.open_remote_workspace(target.clone(), cx);
+                assert_eq!(
+                    shell.settings.sidebar_organization,
+                    SidebarOrganization::InOneList
+                );
+                assert_eq!(shell.settings.sidebar_sort, SidebarSort::Created);
+                assert_eq!(shell.settings.space_filter.as_deref(), Some("keep-project"));
                 assert_eq!(cx.windows().len(), 1);
                 assert_eq!(shell.remote_workspaces.len(), 1);
                 let remote = shell.remote_workspaces[0].shell.clone();
@@ -1227,6 +1218,36 @@ mod tests {
                 assert!(local_composer.read(cx).has_draft(cx));
                 assert!(remote.read(cx).composer.read(cx).has_draft(cx));
                 assert_eq!(cx.windows().len(), 1);
+
+                // Remote sync cannot validate a filter belonging to the owner.
+                remote.update(cx, |remote, cx| {
+                    remote.state.update(cx, |state, _| {
+                        state.spaces.clear();
+                        state.spaces_synced = true;
+                        state.no_project = false;
+                    });
+                    remote.on_state_changed(&remote.state.clone(), cx);
+                    assert_eq!(
+                        remote.settings.space_filter.as_deref(),
+                        Some("keep-project")
+                    );
+                });
+                assert_eq!(
+                    settings::current(cx).space_filter.as_deref(),
+                    Some("keep-project")
+                );
+                shell.pull_settings(cx);
+                assert_eq!(shell.settings.space_filter.as_deref(), Some("keep-project"));
+
+                // Deleting the owner's own filtered project still heals it.
+                shell.state.update(cx, |state, _| {
+                    state.spaces.clear();
+                    state.spaces_synced = true;
+                    state.no_project = false;
+                });
+                shell.on_state_changed(&shell.state.clone(), cx);
+                assert!(shell.settings.space_filter.is_none());
+                assert!(settings::current(cx).space_filter.is_none());
             })
             .unwrap();
     }
@@ -1395,12 +1416,32 @@ mod tests {
             .unwrap();
     }
 
+    fn seed_zapper_computer(shell: &mut Shell, name: &str, cx: &mut Context<Shell>) {
+        seed_computer(shell, name, cx);
+        shell.state.update(cx, |state, _| {
+            let (out, _) = tokio::sync::mpsc::channel(16);
+            let (_, inbound) = tokio::sync::mpsc::channel(16);
+            state.set_test_engine(
+                crate::state::EngineHandle::from_test_client(zuse_rpc::RpcClient::new(
+                    out, inbound,
+                ))
+                .with_test_capabilities(&[zuse_protocol::zappers::CAPABILITY]),
+            );
+        });
+    }
+
     #[gpui::test]
     fn one_sidebar_shows_every_computer_and_routes_chat_selection_to_its_owner(
         cx: &mut TestAppContext,
     ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
         let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| {
+            gpui_tokio::init_from_handle(cx, runtime.handle().clone());
             settings::init(settings::UiSettings::default(), dir.path(), cx);
             crate::history::init(
                 Default::default(),
@@ -1427,7 +1468,7 @@ mod tests {
             let root = cx.new(|cx| {
                 let state = cx.new(|_| AppState::new());
                 let mut shell = Shell::new(state, boot.clone(), cx);
-                seed_computer(&mut shell, "local", cx);
+                seed_zapper_computer(&mut shell, "local", cx);
                 shell
             });
             root.update(cx, |root, cx| {
@@ -1441,7 +1482,7 @@ mod tests {
                         shell.sidebar_owner = Some(owner);
                         shell.sidebar_pane = sidebar;
                         shell.sidebar_scroll = scroll;
-                        seed_computer(&mut shell, name, cx);
+                        seed_zapper_computer(&mut shell, name, cx);
                         shell
                     });
                     let observation = cx.observe(&shell, |_, _, cx| cx.notify());
@@ -1487,6 +1528,25 @@ mod tests {
         ] {
             assert!(cx.debug_bounds(selector).is_none());
         }
+        assert!(cx.debug_bounds("sidebar-zappers-label").is_some());
+        assert!(cx.debug_bounds("new-zapper").is_some());
+        assert!(cx.debug_bounds("sidebar-view-label").is_some());
+        let options = cx.debug_bounds("sidebar-view-options").unwrap().center();
+        cx.simulate_click(options, gpui::Modifiers::default());
+        redraw(cx);
+        assert!(cx.debug_bounds("sidebar-view-projects").is_some());
+        cx.simulate_click(options, gpui::Modifiers::default());
+        redraw(cx);
+        for selector in [
+            "shared-project:device:local:space:empty",
+            "shared-project:device:macbook:space:empty",
+            "shared-project:device:server:space:empty",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_none(),
+                "Empty project: {selector}"
+            );
+        }
         assert!(cx.debug_bounds("multi-computer-sidebar-list").is_some());
         assert!(cx.debug_bounds("computer-connection-list").is_none());
         assert!(cx.debug_bounds("select-computer-local").is_none());
@@ -1509,8 +1569,8 @@ mod tests {
             );
             let rows = root.render_active_rows(&Theme::default(), cx);
             assert!(
-                rows.rows.iter().any(|(key, _, _)| key == "g:project:empty"),
-                "Projects without chats must be visible"
+                rows.rows.iter().all(|(key, _, _)| key != "g:project:empty"),
+                "Projects without chats must stay hidden"
             );
             // Synced registries can already contain another computer's chats.
             // Each computer section must show only that computer's rows.
@@ -1724,6 +1784,35 @@ mod tests {
         assert!(cx.debug_bounds("multi-computer-sidebar-list").is_some());
         assert!(cx.debug_bounds("chat-local-chat").is_some());
         assert!(cx.debug_bounds("chat-server-chat").is_some());
+        // The same controls must survive the device and flat list layouts too.
+        for organization in [
+            SidebarOrganization::ByDevice,
+            SidebarOrganization::InOneList,
+        ] {
+            root.update(cx, |root, cx| {
+                root.settings.sidebar_organization = organization;
+                root.schedule_save(cx);
+                cx.notify();
+            });
+            redraw(cx);
+            assert!(cx.debug_bounds("sidebar-view-label").is_some());
+            assert!(cx.debug_bounds("sidebar-view-options").is_some());
+            assert!(cx.debug_bounds("sidebar-zappers-label").is_some());
+            root.read_with(cx, |root, cx| {
+                for workspace in &root.remote_workspaces {
+                    assert_eq!(
+                        workspace.shell.read(cx).settings.sidebar_organization,
+                        organization
+                    );
+                }
+            });
+        }
+        root.update(cx, |root, cx| {
+            root.settings.sidebar_organization = SidebarOrganization::ByProject;
+            root.schedule_save(cx);
+            cx.notify();
+        });
+        redraw(cx);
         let reveal_chat = |selector, cx: &mut gpui::VisualTestContext| {
             // The full shell has a shorter viewport than the sidebar-only host.
             // A debug selector also reports rows clipped below its scroll area.
@@ -1770,7 +1859,7 @@ mod tests {
                 let duplicate = cx.new(|cx| {
                     let state = cx.new(|_| AppState::new());
                     let mut shell = Shell::new(state, boot, cx);
-                    seed_computer(&mut shell, name, cx);
+                    seed_zapper_computer(&mut shell, name, cx);
                     shell
                 });
                 let observation = cx.observe(&duplicate, |_, _, cx| cx.notify());
