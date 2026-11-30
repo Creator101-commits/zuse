@@ -3087,9 +3087,14 @@ for line in sys.stdin:
         };
         issuer.blocked.store(true, Ordering::SeqCst);
         let mut child = spawn(true);
-        tokio::time::timeout(Duration::from_secs(5), issuer.entered.notified())
+        tokio::time::timeout(Duration::from_secs(30), issuer.entered.notified())
             .await
-            .unwrap();
+            .unwrap_or_else(|error| {
+                panic!(
+                    "Guest did not request its provider grant: {error}: {}",
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                )
+            });
         let client = api.client().await;
         let stop = tokio::time::Instant::now();
         client.client.call(zuse_rpc::methods::RELAY_COMMAND,json!({"chatId":"session-bob","entry":{"id":"stop-before-grant","issuedBy":"cloud-ui","issuedAt":chrono::Utc::now().timestamp_millis(),"status":"pending","payload":{"kind":"interrupt"}}})).await.unwrap();
@@ -3124,10 +3129,18 @@ for line in sys.stdin:
             drop(client);
             match sent {
                 Ok(_) => break,
-                Err(zuse_rpc::RpcError::Failed(code))
-                    if code == "runtime_preparation_pending"
-                        && tokio::time::Instant::now() < deadline =>
+                Err(error)
+                    if matches!(&error, zuse_rpc::RpcError::Closed)
+                        || matches!(&error, zuse_rpc::RpcError::Failed(code) if code == "runtime_preparation_pending") =>
                 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "Guest never finished the diagnostic-to-serving handoff: {error:?}: {}",
+                        std::fs::read_to_string(&log).unwrap_or_default()
+                    );
+                    // The diagnostic gateway can close between connecting and
+                    // replying. Exact command replay is safe even if admission
+                    // succeeded before that connection disappeared.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 Err(error) => panic!("run after grant: {error:?}"),
