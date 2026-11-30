@@ -1,4 +1,8 @@
 //! Ephemeral credentials supplied by the host, outside serialized run requests and history.
+
+/// Saved device account selected for this chat; never contains credentials.
+pub const ACCOUNT_OPTION: &str = "zuseAgentAccount";
+
 pub mod redaction;
 use crate::{HarnessError, process::Command};
 use async_trait::async_trait;
@@ -47,6 +51,7 @@ impl ChildEnvironment {
     pub fn apply(&self, command: &mut Command) {
         // Brokered processes must never fall back to another inherited account.
         command
+            .env_remove("ANTHROPIC_BASE_URL")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
             .env_remove("ANTHROPIC_AUTH_TOKEN")

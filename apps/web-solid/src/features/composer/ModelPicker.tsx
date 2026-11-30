@@ -11,15 +11,20 @@ import { Tooltip as KTooltip } from "@kobalte/core/tooltip";
 import { type JSX } from "@solidjs/web";
 import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from "solid-js";
 import { brandIcon, BrandMark } from "./assets";
-import { catalog, changeConfig, clampReasoning, defaults, effortOption, fastModeValues, harnessList, modelList, offeredHarnesses, reasoningLabel, resolve, revalidateCatalog, selectedChat, setCatalog, targetDeviceId, updateDefaults, type HarnessInfo, type Model, type ModelOption, type Resolved, } from "./catalog";
+import { ACCOUNT_OPTION, accountList, accountLabel, type ChatAccount, catalog, changeConfig, clampReasoning, defaults, effortOption, fastModeValues, harnessList, modelList, offeredHarnesses, reasoningLabel, resolve, revalidateCatalog, selectedChat, setCatalog, targetDeviceId, updateDefaults, type HarnessInfo, type Model, type ModelOption, type Resolved, } from "./catalog";
 import { focusComposer } from "./drafts";
 
 const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const harnessName = (h: HarnessInfo) => h.name || h.id;
+const accountName = (account: ChatAccount) => account.displayName?.trim() || account.email?.split("@")[0] || account.organization || "Account";
+const accountBadge = (account: ChatAccount) => accountName(account).split(/[\s._-]+/).filter(Boolean).slice(0, 2).map(part => part[0]!.toUpperCase()).join("");
+interface ProviderChoice { key: string; harness: HarnessInfo; account?: ChatAccount; name: string }
+const choiceKey = (harness: string, account?: ChatAccount) => account ? `${harness}|${account.id}` : harness;
+const rowKey = (row: Row) => choiceKey(row.harness.id, row.account);
 
 /** One model row; `selectedOnly` is the chat's model when the fresh catalog no longer lists it. */
-interface Row { harness: HarnessInfo; model: Model; selectedOnly?: boolean; favoriteSection?: boolean }
+interface Row { account?: ChatAccount; harness: HarnessInfo; model: Model; selectedOnly?: boolean; favoriteSection?: boolean }
 
 const [open, setOpen] = createSignal(false);
 let focusModelSearch = () => {};
@@ -81,17 +86,27 @@ export function toggleFastMode() {
 
 export function ModelPill() {
   const r = createMemo(resolve);
+  const selectedAccount = () => {
+    const list = accountList(targetDeviceId());
+    const id = r().options[ACCOUNT_OPTION];
+    const account = list.status === "ready" ? list.value.find(a => a.harness === r().harness && (id ? a.id === id : a.active)) : undefined;
+    return account;
+  };
+  const selectedAccountLabel = () => selectedAccount() ? accountLabel(selectedAccount()!) : r().options[ACCOUNT_OPTION] ? "Account unavailable" : undefined;
   const fast = () => !!fastOf(r())?.on;
   const label = () => r().modelLabel ?? r().harnessInfo?.name ?? (r().noAgents ? "No agents available" : undefined);
   return (
     <Popover open={open()} onOpenChange={next => { if (next) returnFocus = false; setOpen(next); }} placement="top-end" gutter={8}>
       <Popover.Trigger
         class="cmp-model"
-        aria-label={label() ? `Model: ${label()}${r().reasoning ? `, ${reasoningLabel(r().reasoning!)} reasoning` : ""}` : "Choose a model"}
-        title={`Switch model (${mac ? "⌥P" : "Alt+P"})`}
+        aria-label={label() ? `Model: ${label()}${selectedAccountLabel() ? `, ${selectedAccountLabel()}` : ""}${r().reasoning ? `, ${reasoningLabel(r().reasoning!)} reasoning` : ""}` : "Choose a model"}
+        title={`${selectedAccountLabel() ? `${selectedAccountLabel()} · ` : ""}Switch model (${mac ? "⌥P" : "Alt+P"})`}
       >
         <Show when={r().harness} fallback={<Show when={!r().noAgents}><Spinner label="Loading agents" /></Show>}>
-          <BrandMark harness={r().harness} size={12} />
+          <span class="cmp-account-mark">
+            <BrandMark harness={r().harness} size={12} />
+            <Show when={selectedAccount()}>{account => <span class="cmp-account-badge">{accountBadge(account())}</span>}</Show>
+          </span>
         </Show>
         <Show when={label()} fallback={<span class="cmp-ghost-bar skeleton" />}>
           <span class="cmp-model-label">{label()}</span>
@@ -155,7 +170,23 @@ function PickerBody(props: { close: () => void }) {
     const all = own ? [own, ...offered] : offered;
     return locked() ? all.filter((h) => h.id === current) : all;
   });
-  const [scope, setScope] = createSignal<string | null>(null);
+  const choices = createMemo<ProviderChoice[]>(() => {
+    const accounts = accountList(device());
+    return providers().flatMap(harness => {
+      const saved = accounts.status === "ready" && ["codex", "claude-code"].includes(harness.id)
+        ? accounts.value.filter(a => a.harness === harness.id && a.switchable !== false) : [];
+      return saved.length ? saved.map(account => ({ key: choiceKey(harness.id, account), harness, account, name: `${harnessName(harness)} · ${accountName(account)}` }))
+        : [{ key: harness.id, harness, name: harnessName(harness) }];
+    });
+  });
+  const [scope, setScope] = createSignal<string | null | undefined>(undefined);
+  const selectedScope = () => {
+    if (scope() !== undefined) return scope();
+    const own = choices().filter(choice => choice.harness.id === r().harness);
+    if (own.length < 2) return null;
+    return own.find(choice => choice.account?.id === r().options[ACCOUNT_OPTION])?.key
+      ?? own.find(choice => choice.account?.active)?.key ?? own[0]?.key ?? null;
+  };
   const [query, setQuery] = createSignal("");
   const [active, setActive] = createSignal(0);
   // The keyboard cursor only shows once the keyboard moves it; the pointer has its own hover wash.
@@ -163,44 +194,45 @@ function PickerBody(props: { close: () => void }) {
   let search: HTMLInputElement | undefined;
   let listEl: HTMLDivElement | undefined;
   const needle = () => query().trim().toLowerCase();
-  const grouped = () => scope() === null && !needle();
+  const grouped = () => selectedScope() === null && !needle();
   // All, unsearched, leads with the current agent; a tab shows one agent; a search spans the tab it runs on.
   const inScope = createMemo(() => {
-    const list = providers().filter((h) => scope() === null || h.id === scope());
+    const list = choices().filter(choice => needle() || selectedScope() === null || choice.key === selectedScope());
     if (!grouped()) return list;
-    const current = r().harness;
-    return [...list.filter((h) => h.id === current), ...list.filter((h) => h.id !== current)];
+    return [...list.filter(choice => choice.harness.id === r().harness), ...list.filter(choice => choice.harness.id !== r().harness)];
   });
-  const catalogs = createMemo(() => inScope().map((h) => ({ harness: h, models: modelList(device(), h.id) })));
+  const catalogs = createMemo(() => inScope().map(choice => ({ ...choice, models: modelList(device(), choice.harness.id) })));
   const rows = createMemo<Row[]>(() => {
     const q = needle();
     const match = (id: string, label: string) => !q || id.toLowerCase().includes(q) || label.toLowerCase().includes(q);
     const out: Row[] = [];
-    for (const { harness, models } of catalogs()) {
+    for (const { harness, account, name, models } of catalogs()) {
       if (models.status !== "ready") continue;
-      for (const model of models.value) if (match(model.id, model.label)) out.push({ harness, model });
+      const accountMatches = !!q && (name.toLowerCase().includes(q) || !!account && accountLabel(account).toLowerCase().includes(q));
+      for (const model of models.value) if (match(model.id, model.label) || accountMatches) out.push({ harness, account, model });
       const id = r().modelId;
-      if (harness.id === r().harness && id && !models.value.some((m) => m.id === id)) {
+      if (harness.id === r().harness && id && !models.value.some(m => m.id === id)) {
         const label = r().modelLabel ?? id;
-        if (match(id, label)) out.push({ harness, model: { id, label }, selectedOnly: true });
+        if (match(id, label) || accountMatches) out.push({ harness, account, model: { id, label }, selectedOnly: true });
       }
     }
-    if (grouped()) return [...out.filter(row => defaults().favorites.includes(`${row.harness.id}|${row.model.id}`)).map(row=>({...row,favoriteSection:true})),...out];
+    if (grouped()) return [...out.filter(row => defaults().favorites.includes(`${row.harness.id}|${row.model.id}`)).map(row => ({ ...row, favoriteSection: true })), ...out];
     return out;
   });
   const loading = () => list().status === "loading" || catalogs().some((c) => c.models.status === "loading");
   // A provider's failure belongs to its own tab; All keeps listing the healthy ones.
   const failed = () => {
-    if (scope() === null) return undefined;
+    if (selectedScope() === null) return undefined;
     const entry = catalogs().find((c) => c.models.status === "error");
     return entry && { harness: entry.harness, message: (entry.models as { message: string }).message };
   };
-  const isSelected = (row: Row) => row.harness.id === r().harness && row.model.id === r().modelId;
-  const isLive = (harness: string) => modelList(device(), harness).status === "ready";
+  const isSelected = (row: Row) => row.harness.id === r().harness && row.model.id === r().modelId && (row.account ? row.account.id === r().options[ACCOUNT_OPTION] || (!r().options[ACCOUNT_OPTION] && row.account.active) : !r().options[ACCOUNT_OPTION]);
   const label = () => {
     const n = rows().length;
     if (grouped()) return "MODELS";
-    return `${n} ${scope() === null ? (n === 1 ? "MATCH" : "MATCHES") : n === 1 ? "MODEL" : "MODELS"}`;
+    const choice = choices().find(choice => choice.key === selectedScope());
+    if (!needle() && choice?.account) return choice.name;
+    return `${n} ${selectedScope() === null ? (n === 1 ? "MATCH" : "MATCHES") : n === 1 ? "MODEL" : "MODELS"}`;
   };
 
   createEffect(rows, (list) => { void (setActive(Math.max(0, list.findIndex(isSelected)))); });
@@ -211,7 +243,7 @@ function PickerBody(props: { close: () => void }) {
   const pick = (row: Row | undefined) => {
     if (!row || row.selectedOnly) return;
     if (locked() && row.harness.id !== r().harness) return;
-    apply(row.harness.id !== r().harness ? { harness: row.harness.id, model: row.model.id } : { model: row.model.id });
+    apply({ harness: row.harness.id, model: row.model.id, accountId: row.account?.id ?? (row.harness.id === r().harness ? r().options[ACCOUNT_OPTION] ?? null : null) });
     returnFocus = true;
     props.close();
     requestAnimationFrame(focusComposer);
@@ -266,22 +298,24 @@ function PickerBody(props: { close: () => void }) {
       >
         <Show when={list().status === "loading" || providers().length} fallback={<NoAgents close={props.close} />}>
           <div class="cmp-models-rail" role="tablist" aria-label="Agents" aria-orientation="vertical">
-            <button type="button" role="tab" class="cmp-rail-tab" aria-label="All models" aria-selected={(scope() === null) ? "true" : "false"} onClick={() => chooseScope(null)}>
+            <button type="button" role="tab" class="cmp-rail-tab" aria-label="All models" aria-selected={(selectedScope() === null) ? "true" : "false"} onClick={() => chooseScope(null)}>
               All
             </button>
-            <For each={providers()}>
-              {(h) => (
+            <For each={choices()}>
+              {(choice) => (
                 <button
                   type="button"
                   role="tab"
                   class="cmp-rail-tab"
-                  aria-selected={(scope() === h.id) ? "true" : "false"}
-                  aria-label={`${harnessName(h)} models`}
-                  title={harnessName(h)}
-                  onClick={() => chooseScope(h.id)}
+                  aria-selected={(selectedScope() === choice.key) ? "true" : "false"}
+                  aria-label={`${choice.name} models`}
+                  title={choice.account ? `${choice.name} (${accountLabel(choice.account)})` : choice.name}
+                  onClick={() => chooseScope(choice.key)}
                 >
-                  <Icon name={brandIcon(h.id)} size={14} />
-                  <Show when={isLive(h.id)}><span class="cmp-rail-live" /></Show>
+                  <Icon name={brandIcon(choice.harness.id)} size={16} />
+                  <Show when={choice.account && choices().filter(other => other.harness.id === choice.harness.id).length > 1}>
+                    <span class="cmp-account-badge">{accountBadge(choice.account!)}</span>
+                  </Show>
                 </button>
               )}
             </For>
@@ -306,6 +340,9 @@ function PickerBody(props: { close: () => void }) {
                 />
               </label>
             </div>
+            <Show when={accountList(device()).status === "error"}>
+              <RetryNote message="Couldn't load accounts for this device." onRetry={() => accountList(device(), true)} />
+            </Show>
             <Show when={failed()}>
               {(f) => <RetryNote message={catalogNotice(f().message)} onRetry={() => modelList(device(), f().harness.id, true)} />}
             </Show>
@@ -317,8 +354,8 @@ function PickerBody(props: { close: () => void }) {
                 <Show when={!grouped()}><div class="cmp-models-label" aria-hidden="true">{label()}</div></Show>
                 <For each={rows()}>
                   {(row, index) => {
-                    const first = () => grouped() && (index() === 0 || (rows()[index() - 1]!.favoriteSection !== row.favoriteSection || (!row.favoriteSection && rows()[index() - 1]!.harness.id !== row.harness.id)));
-                    const last = () => index() === rows().length - 1 || (grouped() && (rows()[index() + 1]!.favoriteSection !== row.favoriteSection || (!row.favoriteSection && rows()[index() + 1]!.harness.id !== row.harness.id)));
+                    const first = () => grouped() && (index() === 0 || (rows()[index() - 1]!.favoriteSection !== row.favoriteSection || (!row.favoriteSection && rowKey(rows()[index() - 1]!) !== rowKey(row))));
+                    const last = () => index() === rows().length - 1 || (grouped() && (rows()[index() + 1]!.favoriteSection !== row.favoriteSection || (!row.favoriteSection && rowKey(rows()[index() + 1]!) !== rowKey(row))));
                     const isDefault = () => isDefaultModel(row.harness.id, row.model.id);
                     return (
                       <>
@@ -326,7 +363,7 @@ function PickerBody(props: { close: () => void }) {
                           <div class="cmp-models-group" role="presentation">
                             <div class="cmp-models-group-head">
                               <Icon name={row.favoriteSection ? "dither-bookmark" : brandIcon(row.harness.id)} size={14} />
-                              <span class="cmp-models-group-name">{row.favoriteSection ? "Favorites" : harnessName(row.harness)}</span>
+                              <span class="cmp-models-group-name">{row.favoriteSection ? "Favorites" : row.account ? `${harnessName(row.harness)} · ${accountName(row.account)}` : harnessName(row.harness)}</span>
 
                             </div>
                           </div>
@@ -350,6 +387,7 @@ function PickerBody(props: { close: () => void }) {
                           <span class="cmp-model-glyph"><Icon name={brandIcon(row.harness.id)} size={16} /></span>
                           <div class="cmp-model-text">
                             <span class="cmp-model-name">{row.model.label}</span>
+                            <Show when={row.account && (needle() || row.favoriteSection)}><span class="cmp-row-account" title={accountLabel(row.account!)}>{accountBadge(row.account!)}</span></Show>
 
                           </div>
                           <Show when={isDefault()}><span class="cmp-model-default">Default</span></Show>
@@ -541,7 +579,7 @@ function ModelDetail(props: { row: Row }) {
     const ladder = props.row.model.reasoningLevels?.length ? props.row.model.reasoningLevels : props.row.harness.reasoningLevels ?? [];
     return {...current,harness:props.row.harness.id,harnessInfo:props.row.harness,model:props.row.model,modelId:props.row.model.id,modelLabel:props.row.model.label,ladder,reasoning:clampReasoning(memory.reasoning[key] ?? memory.reasoning[props.row.harness.id],ladder),options:memory.options[key] ?? {}};
   });
-  const change: typeof apply = value => { const current=resolve(); apply({...value,...(current.harness !== props.row.harness.id ? {harness:props.row.harness.id} : {}),...(current.harness !== props.row.harness.id || current.modelId !== props.row.model.id ? {model:props.row.model.id} : {})}); };
+  const change: typeof apply = value => { const current=resolve(); apply({...value,...(props.row.account ? {accountId:props.row.account.id} : {}),...(current.harness !== props.row.harness.id ? {harness:props.row.harness.id} : {}),...(current.harness !== props.row.harness.id || current.modelId !== props.row.model.id ? {model:props.row.model.id} : {})}); };
   const effort = createMemo(() => effortOf(resolved(), change));
   const fast = createMemo(() => fastOf(resolved(), change));
   const context = createMemo(() => contextOf(props.row.model,resolved().options));
@@ -556,7 +594,7 @@ function ModelDetail(props: { row: Row }) {
     updateDefaults(draft => { delete draft.harness; delete draft.models[harness]; });
   };
   return <aside class="cmp-model-detail" aria-label="Model details">
-    <header class="cmp-detail-header"><Icon name={brandIcon(props.row.harness.id)} size={16} /><strong>{props.row.model.label}</strong><span>{harnessName(props.row.harness)}</span></header>
+    <header class="cmp-detail-header"><Icon name={brandIcon(props.row.harness.id)} size={16} /><strong>{props.row.model.label}</strong><span title={props.row.account ? accountLabel(props.row.account) : undefined}>{props.row.account ? accountName(props.row.account) : harnessName(props.row.harness)}</span></header>
     <div class="cmp-detail-body">
       <Show when={effort()}>{e => <><div class="cmp-detail-reasoning"><span>Reasoning</span><span>{e().labels[e().selected]}</span></div><EffortSlider effort={e()} /></>}</Show>
       <div class="cmp-detail-controls">

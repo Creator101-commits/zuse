@@ -195,7 +195,11 @@ fn system_prompt(request: &RunRequest) -> Option<&str> {
 }
 
 fn same_connection(live: &RunRequest, next: &RunRequest) -> bool {
-    live.model_options.get(CONNECTION_OPTION) == next.model_options.get(CONNECTION_OPTION)
+    live.model_options.get("zuseAgentAccountVersion")
+        == next.model_options.get("zuseAgentAccountVersion")
+        && live.model_options.get(crate::credentials::ACCOUNT_OPTION)
+            == next.model_options.get(crate::credentials::ACCOUNT_OPTION)
+        && live.model_options.get(CONNECTION_OPTION) == next.model_options.get(CONNECTION_OPTION)
 }
 
 /// The Claude Code harness. Construct with [`ClaudeHarness::new`]; tests point

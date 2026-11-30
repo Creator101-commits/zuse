@@ -446,9 +446,25 @@ impl EngineCore {
                 ) as Arc<dyn zuse_providers::Harness>)
             }),
         );
+        let codex_accounts = agent_accounts.clone();
+        registry.set_factory(
+            HarnessId::Codex,
+            Box::new(move || {
+                Ok(Arc::new(
+                    zuse_providers::CodexHarness::new().with_launch_environment(Arc::new(
+                        agent_accounts::selection::CodexAccounts(codex_accounts.clone()),
+                    )),
+                ) as Arc<dyn zuse_providers::Harness>)
+            }),
+        );
         let stamp_accounts = agent_accounts.clone();
         sessions.set_request_stamp(Arc::new(move |harness, request| {
-            if harness == HarnessId::ClaudeCode {
+            stamp_accounts.stamp_selected_account(harness, request);
+            if harness == HarnessId::ClaudeCode
+                && !request
+                    .model_options
+                    .contains_key(zuse_providers::credentials::ACCOUNT_OPTION)
+            {
                 request.model_options.insert(
                     zuse_providers::claude::CONNECTION_OPTION.into(),
                     stamp_accounts.claude_connection().into(),

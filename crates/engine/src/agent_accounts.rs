@@ -100,6 +100,7 @@ mod login_status;
 mod oauth;
 #[cfg(test)]
 mod provider_tests;
+pub(crate) mod selection;
 pub use connection::{ClaudeConnections, SetClaudeConnection};
 mod stores;
 mod usage;
@@ -1418,6 +1419,23 @@ impl AgentAccounts {
         let file = self.slots_dir(harness)?.join(format!("{account_id}.json"));
         if file.exists() {
             std::fs::remove_file(&file)?;
+        }
+        let home = self
+            .inner
+            .config
+            .root_dir()
+            .join("chat-homes")
+            .join(harness_slug(harness))
+            .join(account_id);
+        #[cfg(target_os = "macos")]
+        if harness == HarnessId::ClaudeCode {
+            let service = claude_keychain_service(Some(&home));
+            if keychain::has_item(&service).await {
+                keychain::write_credentials(&service, "{}").await?;
+            }
+        }
+        if home.exists() {
+            std::fs::remove_dir_all(home)?;
         }
         self.list_locked(false).await
     }

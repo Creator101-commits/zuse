@@ -6,6 +6,12 @@ import { state } from "@/core/store";
 import { setView, view } from "@/core/view";
 import { createEffect, createRoot, createStore, reconcile, untrack } from "solid-js";
 
+export const ACCOUNT_OPTION = "zuseAgentAccount";
+export interface ChatAccount { id: string; harness: string; email?: string | null; displayName?: string | null; organization?: string | null; active: boolean; switchable?: boolean }
+export const accountLabel = (account: ChatAccount) => {
+  const name = account.email || account.displayName || `Account ${account.id.slice(0, 6)}`;
+  return account.organization ? `${name} · ${account.organization}` : name;
+};
 export interface ModelOptionChoice { id: string; label: string }
 export interface ModelOption { id: string; label: string; choices: ModelOptionChoice[]; defaultChoice: string }
 export interface Model { id: string; label: string; description?: string | null; reasoningLevels?: string[]; options?: ModelOption[] }
@@ -43,6 +49,9 @@ export function updateDefaults(change: (draft: ComposerDefaults) => void) {
 
 /** What the new-chat canvas has picked so far; existing chats read their saved config instead. */
 export interface DraftConfig {
+  accountId?: string;
+  accountDeviceId?: string | null;
+  accountHarness?: string;
   harness?: string;
   model?: string;
   reasoning?: string;
@@ -58,11 +67,12 @@ interface CatalogState {
   /** Harness lists for devices other than the connected engine. */
   harnesses: Record<string, Loadable<HarnessInfo[]>>;
   models: Record<string, Loadable<Model[]>>;
+  accounts: Record<string, Loadable<ChatAccount[]>>;
   draft: DraftConfig;
   saving: Record<string, boolean>;
 }
 
-const [catalog, setCatalog] = createStore<CatalogState>({ harnesses: {}, models: {}, draft: { plan: false, noProject: false }, saving: {} });
+const [catalog, setCatalog] = createStore<CatalogState>({ harnesses: {}, models: {}, accounts: {}, draft: { plan: false, noProject: false }, saving: {} });
 export { catalog,setCatalog };
 
 const isLocal = (deviceId: string | null | undefined) => !deviceId || deviceId === state.localDeviceId;
@@ -71,14 +81,14 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 
 // Loads start outside the reading computation, once per key until the next connection.
 const requested = new Set<string>();
-function load<T>(domain: "harnesses" | "models", key: string, method: string, params: Record<string, unknown>, force = false) {
+function load<T>(domain: "harnesses" | "models" | "accounts", key: string, method: string, params: Record<string, unknown>, force = false) {
   if (state.connection.kind !== "connected" || (requested.has(`${domain}:${key}`) && !force)) return;
   requested.add(`${domain}:${key}`);
   // Revalidation keeps loaded rows on screen until the fresh list lands.
   const stale = untrack(() => catalog[domain][key]?.status === "ready");
   queueMicrotask(() => {
     if (!stale) setCatalog(draft => { draft[domain]![key] = { status: "loading" }; });
-    rpc.call<T[]>(method, params).then(
+    rpc.call<T[] | { accounts: T[] }>(method, params).then(reply => Array.isArray(reply) ? reply : reply.accounts).then(
       (rows) =>
         // Unchanged rows keep their identity so open lists and menus stay put.
         catalog[domain][key]?.status === "ready"
@@ -92,6 +102,7 @@ function load<T>(domain: "harnesses" | "models", key: string, method: string, pa
 createRoot(() => {
   createEffect(() => state.epoch, () => {
     requested.clear();
+    setCatalog(draft => { draft.accounts = {}; });
     (() => {
       setCatalog(draft => { { const next = {}; if (draft["harnesses"] == null) draft["harnesses"] = next; else reconcile(next)(draft["harnesses"]); } });
       setCatalog(draft => { { const next = {}; if (draft["models"] == null) draft["models"] = next; else reconcile(next)(draft["models"]); } });
@@ -106,6 +117,12 @@ export function harnessList(deviceId: string | null | undefined, force = false):
   }
   load<HarnessInfo>("harnesses", deviceId!, M.LIST_HARNESSES, targetParams(deviceId), force);
   return catalog.harnesses[deviceId!] ?? { status: "loading" };
+}
+
+export function accountList(deviceId: string | null | undefined, force = false): Loadable<ChatAccount[]> {
+  const key = isLocal(deviceId) ? "local" : deviceId!;
+  load<ChatAccount>("accounts", key, M.LIST_AGENT_ACCOUNTS, { forceUsage: false, ...targetParams(deviceId) }, force);
+  return catalog.accounts[key] ?? { status: "loading" };
 }
 
 export function modelList(deviceId: string | null | undefined, harness: string, force = false): Loadable<Model[]> {
@@ -154,7 +171,7 @@ export function offeredOptions(model: Model | undefined, picks: Record<string, u
   const out: Record<string, string> = {};
   for (const [id, value] of Object.entries(picks)) {
     if (typeof value !== "string") continue;
-    if (!model || model.options?.some((o) => o.id === id && o.choices.some((c) => c.id === value))) out[id] = value;
+    if (id === ACCOUNT_OPTION || !model || model.options?.some((o) => o.id === id && o.choices.some((c) => c.id === value))) out[id] = value;
   }
   return out;
 }
@@ -238,6 +255,7 @@ export function resolve(): Resolved {
     : catalog.draft.reasoning ?? (harness ? memory.reasoning[modelKey(harness, modelId)] ?? memory.reasoning[harness] : undefined);
   const reasoning = model ? clampReasoning(pickedReasoning, ladder) : pickedReasoning;
   const options = offeredOptions(model, chat ? config?.modelOptions ?? {} : harness ? memory.options[modelKey(harness, modelId)] ?? {} : {});
+  if (!chat && catalog.draft.accountDeviceId === device && catalog.draft.accountHarness === harness && catalog.draft.accountId) options[ACCOUNT_OPTION] = catalog.draft.accountId;
   const savedSandbox = (chat ? (config?.sandbox === "read-only" ? "workspace-write" : config?.sandbox) : catalog.draft.sandbox ?? memory.sandbox) as Sandbox | undefined;
   const sandbox = effectiveSandbox(SANDBOXES.includes(savedSandbox as Sandbox) ? savedSandbox! : "workspace-write", harness);
   return {
@@ -265,12 +283,13 @@ export function chatConfig(r: Resolved) {
 }
 
 /** Persist a change to the selected chat's saved config, or remember it for the next new chat. */
-export async function changeConfig(change: { harness?: string; model?: string; reasoning?: string; option?: { id: string; value: string; isDefault: boolean }; sandbox?: Sandbox; plan?: boolean }): Promise<void> {
+export async function changeConfig(change: { accountId?: string | null; harness?: string; model?: string; reasoning?: string; option?: { id: string; value: string; isDefault: boolean }; sandbox?: Sandbox; plan?: boolean }): Promise<void> {
   const chat = selectedChat();
   const r = resolve();
   if (!chat) {
     const harness = change.harness ?? r.harness;
-    if (change.harness !== undefined && change.harness !== r.harness) setCatalog(draft => { Object.assign(draft["draft"]!, { harness: change.harness, model: undefined, reasoning: undefined }); });
+    if (change.harness !== undefined && change.harness !== r.harness) setCatalog(draft => { Object.assign(draft["draft"]!, { harness: change.harness, model: undefined, reasoning: undefined, accountId: undefined }); });
+    if (change.accountId !== undefined) setCatalog(draft => { draft.draft.accountId = change.accountId ?? undefined; draft.draft.accountDeviceId = targetDeviceId(); draft.draft.accountHarness = harness; });
     if (change.harness) updateDefaults((d) => (d.harness = change.harness));
     if (change.model !== undefined && harness) {
       const models = modelList(targetDeviceId(), harness);
@@ -309,6 +328,10 @@ export async function changeConfig(change: { harness?: string; model?: string; r
     next.reasoning = null;
     next.modelOptions = {};
   }
+  if (change.accountId !== undefined) {
+    if (change.accountId === null) delete next.modelOptions[ACCOUNT_OPTION];
+    else next.modelOptions[ACCOUNT_OPTION] = change.accountId;
+  }
   if (change.model !== undefined) next.model = change.model;
   if (change.reasoning !== undefined) next.reasoning = change.reasoning;
   if (change.option) {
@@ -343,6 +366,7 @@ export async function changeConfig(change: { harness?: string; model?: string; r
 /** Every picker open revalidates: the enabled agents and their models move under the cache. */
 export function revalidateCatalog() {
   const device = targetDeviceId();
+  accountList(device, true);
   const list = harnessList(device, true);
   if (list.status !== "ready") return;
   for (const h of offeredHarnesses(list.value)) modelList(device, h.id, true);

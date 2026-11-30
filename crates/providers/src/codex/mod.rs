@@ -222,6 +222,7 @@ pub struct CodexHarness {
     managed_startup: bool,
     internal_tool_observations: bool,
     credentials: Option<Arc<dyn auth::CredentialResolver>>,
+    launch_environment: Option<Arc<dyn crate::credentials::CredentialResolver>>,
     models_cache: crate::catalog::Catalog,
     executable: Option<PathBuf>,
     executable_source: Option<crate::executable::ExecutableSource>,
@@ -238,6 +239,7 @@ impl Default for CodexHarness {
             managed_startup: false,
             internal_tool_observations: false,
             credentials: None,
+            launch_environment: None,
             models_cache: crate::catalog::Catalog::default(),
             executable: None,
             executable_source: None,
@@ -281,6 +283,15 @@ impl CodexHarness {
     /// Brokered access credentials, independent of device/browser onboarding.
     pub fn with_credentials(mut self, resolver: Arc<dyn auth::CredentialResolver>) -> Self {
         self.credentials = Some(resolver);
+        self
+    }
+
+    /// Device account environment, resolved separately for every new process.
+    pub fn with_launch_environment(
+        mut self,
+        resolver: Arc<dyn crate::credentials::CredentialResolver>,
+    ) -> Self {
+        self.launch_environment = Some(resolver);
         self
     }
 
@@ -810,7 +821,11 @@ impl Harness for CodexHarness {
     }
     /// Runtime identity includes sandbox and approval posture.
     fn same_runtime(&self, live: &RunRequest, next: &RunRequest) -> bool {
-        live.cwd == next.cwd
+        live.model_options.get("zuseAgentAccountVersion")
+            == next.model_options.get("zuseAgentAccountVersion")
+            && live.model_options.get(crate::credentials::ACCOUNT_OPTION)
+                == next.model_options.get(crate::credentials::ACCOUNT_OPTION)
+            && live.cwd == next.cwd
             && live.sandbox == next.sandbox
             && live.plan == next.plan
             && live.model == next.model
@@ -823,7 +838,11 @@ impl Harness for CodexHarness {
     /// new app-server. Clearing one back to the default cannot be expressed
     /// that way (an omitted parameter keeps the previous value).
     fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
-        live.cwd == next.cwd
+        live.model_options.get("zuseAgentAccountVersion")
+            == next.model_options.get("zuseAgentAccountVersion")
+            && live.model_options.get(crate::credentials::ACCOUNT_OPTION)
+                == next.model_options.get(crate::credentials::ACCOUNT_OPTION)
+            && live.cwd == next.cwd
             && live.sandbox == next.sandbox
             && live.plan == next.plan
             && live.auto_approve == next.auto_approve
@@ -956,6 +975,11 @@ impl CodexHarness {
         cmd.arg("app-server");
         if let Some(credentials) = &self.credentials {
             credentials.environment().await?.apply(&mut cmd);
+        }
+        if let Some(resolver) = &self.launch_environment
+            && let Some(environment) = resolver.environment_for(Some(&request)).await?
+        {
+            environment.apply(&mut cmd);
         }
         self.isolate_credentials(&mut cmd);
         crate::compose_child_path(&mut cmd, &exe);

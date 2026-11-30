@@ -19,7 +19,7 @@ impl WorkspaceView {
     pub(super) fn picker_in_settings(&self) -> bool {
         self.picker_target != PickerTarget::Composer
     }
-    fn picker_current_provider(&self) -> String {
+    pub(super) fn picker_current_provider(&self) -> String {
         match self.picker_target {
             PickerTarget::Composer => self
                 .composer_provider()
@@ -116,7 +116,20 @@ impl WorkspaceView {
             {
                 self.refresh_model_config_watch();
             }
-            self.picker_scope = None;
+            self.picker_accounts = Value::Null;
+            if target == PickerTarget::Composer && !self.cloud_models_active() {
+                self.picker_accounts_request = Some(self.call(
+                    methods::LIST_AGENT_ACCOUNTS,
+                    json!({"forceUsage":false,"targetDeviceId":self.model_host.target}),
+                ));
+            }
+            self.picker_account_scope = self
+                .model_options
+                .get("zuseAgentAccount")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            self.picker_scope =
+                (target == PickerTarget::Composer).then(|| self.picker_current_provider());
             self.picker_menu.invalidate();
             self.model_search
                 .update(cx, |input, cx| input.set_value(String::new(), cx));
@@ -183,7 +196,12 @@ impl WorkspaceView {
         self.invalidate_picker_menu();
         self.pending.remove(&id);
         if self.selected.is_none() {
+            let account = self.model_options.get("zuseAgentAccount").cloned();
             self.restore_model_choices();
+            if let Some(account) = account {
+                self.model_options
+                    .insert("zuseAgentAccount".into(), account);
+            }
         }
         self.configure_reasoning_slider(cx);
         self.refresh_picker_placeholder(cx);
@@ -219,14 +237,34 @@ impl WorkspaceView {
         if !self.can_change_model(cx) {
             return;
         }
-        if self.provider_index == index && self.model == model {
+        let scoped_account = (self.picker_scope.as_deref() == Some(provider.as_str()))
+            .then(|| self.picker_account_scope.clone())
+            .flatten();
+        if self.provider_index == index
+            && self.model == model
+            && scoped_account.as_ref().is_none_or(|id| {
+                self.model_options
+                    .get("zuseAgentAccount")
+                    .and_then(Value::as_str)
+                    == Some(id)
+            })
+        {
             self.model_picker = false;
             cx.notify();
             return;
         }
+        let account = scoped_account.map(Value::String).or_else(|| {
+            (self.provider_index == index)
+                .then(|| self.model_options.get("zuseAgentAccount").cloned())
+                .flatten()
+        });
         self.provider_index = index;
         self.model = model.clone();
         self.restore_model_choices();
+        if let Some(account) = account {
+            self.model_options
+                .insert("zuseAgentAccount".into(), account);
+        }
         if let Some(id) = model {
             self.preferences.record_model(ModelSelection {
                 provider,
