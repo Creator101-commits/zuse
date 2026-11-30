@@ -583,8 +583,6 @@ impl Shell {
         self.stash_cloud_canvas(cx);
         let target = &view.read(cx).target;
         self.cloud_tabs
-            .forget_single_tab_chats(&target.workspace, cx);
-        self.cloud_tabs
             .last_selected
             .insert(target.workspace.clone(), target.initial_session.clone());
         self.cloud_conversation_events = None;
