@@ -920,7 +920,11 @@ impl ArchivedPage {
         let cloud_groups = cloud_projects
             .iter()
             .filter_map(|project| {
-                zuse_protocol::presentation::cloud_project_group(project, &state.spaces)
+                zuse_protocol::presentation::cloud_project_group(
+                    project,
+                    &cloud_projects,
+                    &state.spaces,
+                )
             })
             .map(|group| (group.project_id.clone(), group))
             .collect::<std::collections::HashMap<_, _>>();

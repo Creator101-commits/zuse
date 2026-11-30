@@ -734,9 +734,11 @@ impl WorkspaceView {
         }
         if !self.show_archive {
             for project in &self.cloud.projects {
-                let Some(identity) =
-                    zuse_protocol::presentation::cloud_project_group(project, navigation_spaces)
-                else {
+                let Some(identity) = zuse_protocol::presentation::cloud_project_group(
+                    project,
+                    &self.cloud.projects,
+                    navigation_spaces,
+                ) else {
                     continue;
                 };
                 let cloud_tasks: Vec<_> = self

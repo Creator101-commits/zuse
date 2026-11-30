@@ -367,7 +367,11 @@ impl Shell {
     ) -> (String, AnyElement) {
         let (name, space, owner) = {
             let state = self.state.read(cx);
-            let group = zuse_protocol::presentation::cloud_project_group(project, &state.spaces);
+            let group = zuse_protocol::presentation::cloud_project_group(
+                project,
+                &state.cloud_sidebar_projects(),
+                &state.spaces,
+            );
             let space = group
                 .as_ref()
                 .and_then(|group| group.local_space.as_deref())

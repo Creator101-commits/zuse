@@ -154,11 +154,15 @@ impl Shell {
             .map(zuse_protocol::view::project_key);
         let projects = state.cloud_sidebar_projects();
         let labels = state.project_labels(&projects);
+        let catalog = projects.clone();
         projects
             .into_iter()
             .filter_map(|project| {
-                let mut identity =
-                    zuse_protocol::presentation::cloud_project_group(&project, &state.spaces)?;
+                let mut identity = zuse_protocol::presentation::cloud_project_group(
+                    &project,
+                    &catalog,
+                    &state.spaces,
+                )?;
                 if let Some(label) = labels.cloud.get(&identity.project_id) {
                     identity.name = label.clone();
                 }
@@ -472,12 +476,12 @@ impl Shell {
     pub(super) fn cloud_row_project_name(&self, row: &Value, cx: &App) -> String {
         let state = self.state.read(cx);
         let project_id = row["projectId"].as_str().unwrap_or_default();
-        state
-            .cloud_sidebar_projects()
-            .into_iter()
+        let catalog = state.cloud_sidebar_projects();
+        catalog
+            .iter()
             .find(|project| project["projectId"].as_str() == Some(project_id))
             .and_then(|project| {
-                zuse_protocol::presentation::cloud_project_group(&project, &state.spaces)
+                zuse_protocol::presentation::cloud_project_group(project, &catalog, &state.spaces)
                     .map(|group| group.name)
             })
             .unwrap_or_else(|| "Cloud".into())

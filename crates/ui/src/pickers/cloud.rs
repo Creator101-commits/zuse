@@ -670,7 +670,7 @@ impl Pickers {
             .rows
             .iter()
             .filter(|p| p["canCreate"] != false)
-            .filter(|p| !linked_to_local(p, spaces))
+            .filter(|p| !linked_to_local(p, &self.cloud.rows, spaces))
             .filter(|p| {
                 format!(
                     "{} {}",
@@ -1969,7 +1969,7 @@ fn cloud_project_label(project: &Value, labels: &crate::state::ProjectLabels) ->
 }
 
 /// Whether a cloud repository is the same repository as a local project.
-fn linked_to_local(project: &Value, spaces: &[zuse_protocol::Space]) -> bool {
-    zuse_protocol::presentation::cloud_project_group(project, spaces)
+fn linked_to_local(project: &Value, catalog: &[Value], spaces: &[zuse_protocol::Space]) -> bool {
+    zuse_protocol::presentation::cloud_project_group(project, catalog, spaces)
         .is_some_and(|group| group.local_space.is_some())
 }
