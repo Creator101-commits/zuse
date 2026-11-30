@@ -4,6 +4,7 @@
 //! Backed by this computer's engine, whose list covers every chat of the
 //! account. A link change goes to the engine hosting the chat; a cloud
 //! chat's goes through this engine, naming the chat's cloud computer.
+use crate::tooltip::TooltipExt as _;
 use crate::{state::AppState, theme::Theme};
 use gpui::{Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use std::time::Duration;
@@ -21,6 +22,8 @@ pub(crate) struct PullRequestLinkControl {
     owned: Vec<OwnedPullRequest>,
     connected: bool,
     busy: bool,
+    /// The settings menu listing what reaches the linked chat.
+    policy_open: bool,
     error: Option<String>,
     _watch: Option<Task<()>>,
     action: Option<Task<()>>,
@@ -134,6 +137,7 @@ impl PullRequestLinkControl {
             owned: Vec::new(),
             connected: false,
             busy: false,
+            policy_open: false,
             error: None,
             _watch: None,
             action: None,
@@ -321,16 +325,18 @@ impl Render for PullRequestLinkControl {
                         None => policy.action(PullRequestEventKind::Comment, true),
                     };
                     let next = cycled(&policy, &kinds);
-                    div()
+                    crate::popover::menu_row(&theme, false, name)
                         .id(("pr-link-policy", ix))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .text_size(crate::typography::text_xs())
-                        .text_color(theme.text_muted)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.element_active))
-                        .child(format!("{name}: {}", action_label(current)))
+                        .role(gpui::Role::MenuItem)
+                        .tab_index(0)
+                        .text_size(crate::typography::text_sm())
+                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.text_muted)
+                                .child(action_label(current)),
+                        )
                         .on_click(cx.listener(move |control, _, _, cx| {
                             cx.stop_propagation();
                             control.call(
@@ -339,20 +345,64 @@ impl Render for PullRequestLinkControl {
                                 cx,
                             );
                         }))
-                })
-                .collect::<Vec<_>>();
+                });
+            let menu = self.policy_open.then(|| {
+                gpui::deferred(
+                    crate::popover::popover_card(&theme)
+                        .id("pr-link-policy-menu")
+                        .absolute()
+                        .top_full()
+                        .right_0()
+                        .mt(px(4.0))
+                        .w(px(300.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .bg(crate::popover::surface_bg(&theme))
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|control, _, _, cx| {
+                            control.policy_open = false;
+                            cx.notify();
+                        }))
+                        .children(rows),
+                )
+            });
             div()
-                .id("pr-link-policy-rows")
-                .flex()
-                .flex_wrap()
-                .gap(px(2.0))
-                .children(rows)
+                .relative()
+                .flex_none()
+                .child(
+                    crate::settings::widgets::ghost_action(&theme)
+                        .id("pr-link-policy")
+                        .debug_selector(|| "pr-link-policy".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("What reaches this chat")
+                        .tab_index(0)
+                        .size(px(24.0))
+                        .px_0()
+                        .py_0()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .tip("What reaches this chat")
+                        .child(
+                            crate::icons::icon(crate::icons::SETTINGS)
+                                .size(px(14.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|control, _, _, cx| {
+                            cx.stop_propagation();
+                            control.policy_open = !control.policy_open;
+                            cx.notify();
+                        })),
+                )
+                .children(menu)
         });
         div()
+            .flex_none()
             .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(2.0))
+            .items_center()
+            .gap(px(4.0))
             .child(chip)
             .children(settings)
             .into_any_element()
