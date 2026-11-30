@@ -6187,19 +6187,23 @@ impl DocHost {
                     continue;
                 }
             }
-            // In-flight claim: guards the dead-command sweep (an id in
-            // `executing` is alive, not crashed) and serializes racing
-            // drains on the same entry.
-            if !lock(&self.inner.executing).insert(entry.id.clone()) {
-                skipped.insert(entry.id.clone());
-                continue;
-            }
-            // Mark BEFORE executing: a crash mid-execution must never double-run a
-            // command whose side effect may already have happened.
-            if let Err(err) = self.inner.store.mark_processed(&entry.id) {
-                tracing::error!(chat = %handle.chat_id, error = %err, "processed-ledger write failed; halting drain");
-                lock(&self.inner.executing).remove(&entry.id);
-                return;
+            match self.claim_command_execution(&entry.id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Another drain may have completed after this snapshot
+                    // was selected. Preserve its receipt, or quarantine a
+                    // genuinely consumed command without an outcome.
+                    if let Err(error) = self.reject_consumed_pending(handle, &entry) {
+                        tracing::warn!(chat = %handle.chat_id, %error, "command receipt recheck failed; halting drain");
+                        return;
+                    }
+                    skipped.insert(entry.id.clone());
+                    continue;
+                }
+                Err(err) => {
+                    tracing::error!(chat = %handle.chat_id, error = %err, "processed-ledger write failed; halting drain");
+                    return;
+                }
             }
             match disposition {
                 CommandDisposition::Skip => {
@@ -6358,6 +6362,26 @@ impl DocHost {
             }
         }
         out
+    }
+
+    /// Claim both the live execution slot and the durable ledger. A stale
+    /// Pending snapshot must not execute after its first drainer has finished
+    /// and released the live slot.
+    fn claim_command_execution(&self, command: &str) -> Result<bool, EngineError> {
+        if !lock(&self.inner.executing).insert(command.to_string()) {
+            return Ok(false);
+        }
+        match self.inner.store.mark_processed(command) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                lock(&self.inner.executing).remove(command);
+                Ok(false)
+            }
+            Err(error) => {
+                lock(&self.inner.executing).remove(command);
+                Err(error.into())
+            }
+        }
     }
 
     /// A drain may hold a Pending snapshot while another drain completes it.
@@ -8558,12 +8582,18 @@ mod consumed_pending_tests {
             .insert(entry.id.clone());
         store.mark_processed(&entry.id).unwrap();
         assert!(!host.reject_consumed_pending(&handle, &stale[0]).unwrap());
+        assert!(!host.claim_command_execution(&stale[0].id).unwrap());
+        assert!(lock(&host.inner.executing).contains(&entry.id));
         handle
             .doc
             .set_command_status(&entry.id, SessionCommandStatus::Applied, None)
             .unwrap();
         host.inner.executing.lock().unwrap().remove(&entry.id);
         assert!(!host.reject_consumed_pending(&handle, &stale[0]).unwrap());
+        // The first drain is finished: the live slot is free, but a second
+        // drain holding the old Pending snapshot must still lose the claim.
+        assert!(!host.claim_command_execution(&stale[0].id).unwrap());
+        assert!(!lock(&host.inner.executing).contains(&entry.id));
         assert_eq!(
             handle.doc.read_commands().unwrap()[0].status,
             SessionCommandStatus::Applied
@@ -8583,6 +8613,14 @@ mod consumed_pending_tests {
                 .unwrap()
                 .starts_with("Outcome unknown")
         );
+        // A genuinely new command owns the slot until its executor releases
+        // it; a losing contender must not clear that ownership.
+        assert!(host.claim_command_execution("fresh-command").unwrap());
+        assert!(!host.claim_command_execution("fresh-command").unwrap());
+        assert!(lock(&host.inner.executing).contains("fresh-command"));
+        lock(&host.inner.executing).remove("fresh-command");
+        assert!(!host.claim_command_execution("fresh-command").unwrap());
+        assert!(!lock(&host.inner.executing).contains("fresh-command"));
         host.shutdown_workers().await;
     }
 }
