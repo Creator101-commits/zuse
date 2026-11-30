@@ -6,6 +6,9 @@ import ZuseCore
 @main struct ZuseApp: App {
   @State private var workspace = WorkspaceModel()
   @AppStorage("native.appearance") private var appearance = "system"
+  #if os(iOS)
+    init() { HangReports.shared.start() }
+  #endif
   var body: some Scene {
     WindowGroup {
       WorkspaceView(workspace: workspace).tint(AppTheme.accent)
