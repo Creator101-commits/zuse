@@ -1568,8 +1568,21 @@ struct PinnedSessionDragState {
 
 type SidebarKeyedRow = (String, f32, AnyElement);
 
+#[derive(Clone, Copy)]
+struct SharedProjectView<'a> {
+    collapsed: &'a std::collections::HashSet<String>,
+    expanded: &'a std::collections::HashSet<String>,
+}
+
+struct SharedProjectRows {
+    key: String,
+    title: String,
+    header: AnyElement,
+    rows: Vec<(i64, SidebarKeyedRow)>,
+}
+
 struct SidebarSessionRows {
-    projects: std::collections::HashMap<String, (String, String)>,
+    projects: std::collections::HashMap<String, SharedProjectRows>,
     custom_count: usize,
     rows: Vec<SidebarKeyedRow>,
     pinned_count: usize,
@@ -9809,8 +9822,12 @@ impl Shell {
         let diff_stat = chat
             .filter(|_| sidebar)
             .and_then(|chat| state.diff_stat_for_chat(chat));
-        let remote = chat
-            .is_some_and(|chat| state.local_device_id.as_deref() != Some(chat.device_id.as_str()));
+        // A connected shell calls its own engine local. The sidebar describes
+        // location relative to the computer displaying the shared list.
+        let remote = chat.is_some_and(|chat| {
+            self.sidebar_owner.is_some()
+                || state.local_device_id.as_deref() != Some(chat.device_id.as_str())
+        });
         // A cloud task row opens its account conversation. Pending launches
         // have no workspace yet, and organization tasks have no restore list.
         let cloud = id.starts_with(CLOUD_ROW_PREFIX);
@@ -10481,7 +10498,7 @@ impl Shell {
             if !two_line && !hover_actions {
                 corner_cloud = cloud_mark.take();
                 // Compact rows under a project heading name where they run
-                // beside the age: the cloud, or this computer.
+                // beside the age: cloud, this computer, or another computer.
                 if nested && !cloud && !device_row {
                     corner_cloud = Some(
                         div()
@@ -10495,11 +10512,19 @@ impl Shell {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .aria_label("Runs on a computer")
+                            .aria_label(if remote {
+                                "Runs on another computer"
+                            } else {
+                                "Runs on this computer"
+                            })
                             .child(
-                                icon(icons::DITHER_MONITOR)
-                                    .size(px(SIDEBAR_CLOUD_MARK_SIZE))
-                                    .text_color(faint),
+                                icon(if remote {
+                                    icons::REMOTE_SERVER
+                                } else {
+                                    icons::DITHER_MONITOR
+                                })
+                                .size(px(SIDEBAR_CLOUD_MARK_SIZE))
+                                .text_color(faint),
                             ),
                     );
                 }
@@ -10722,7 +10747,7 @@ impl Shell {
             } else {
                 (avatar, None)
             };
-            // A card names where it runs: the cloud, or this computer.
+            // A card names where it runs: cloud, this computer, or another computer.
             let computer_mark = (two_line && !cloud && !device_row).then(|| {
                 div()
                     .id(SharedString::from(format!("{row_id}-computer")))
@@ -10735,12 +10760,24 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .aria_label("Runs on a computer")
-                    .tip_above("Computer")
+                    .aria_label(if remote {
+                        "Runs on another computer"
+                    } else {
+                        "Runs on this computer"
+                    })
+                    .tip_above(if remote {
+                        "Other computer"
+                    } else {
+                        "This computer"
+                    })
                     .child(
-                        icon(icons::DITHER_MONITOR)
-                            .size(px(SIDEBAR_CARD_MARK_SIZE))
-                            .text_color(faint),
+                        icon(if remote {
+                            icons::REMOTE_SERVER
+                        } else {
+                            icons::DITHER_MONITOR
+                        })
+                        .size(px(SIDEBAR_CARD_MARK_SIZE))
+                        .text_color(faint),
                     )
             });
             let (title_cloud, meta_cloud) = if two_line {

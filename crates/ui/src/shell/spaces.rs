@@ -2270,7 +2270,7 @@ fn sidebar_view_group(
 const SIDEBAR_SECTION_GAP: f32 = 12.0;
 pub(super) const SIDEBAR_DISCLOSURE_HEADER_HEIGHT: f32 = 28.0;
 /// Gap above each project group: projects read as one compact list.
-const SIDEBAR_PROJECT_GAP: f32 = 2.0;
+pub(super) const SIDEBAR_PROJECT_GAP: f32 = 2.0;
 /// Repository avatars on project headings and one-list session rows.
 pub(super) const SIDEBAR_PROJECT_AVATAR_SIZE: f32 = 20.0;
 /// Horizontal inset of a project heading's avatar and actions; session
@@ -5481,6 +5481,14 @@ impl Shell {
     /// and local-device promotion. Jump shortcuts and session cycling read
     /// this projection so keyboard order never drifts from the screen.
     pub(super) fn sidebar_visible_order(&self, cx: &Context<Self>) -> Vec<String> {
+        self.sidebar_visible_order_for_projects(false, cx)
+    }
+
+    pub(super) fn sidebar_visible_order_for_projects(
+        &self,
+        shared: bool,
+        cx: &Context<Self>,
+    ) -> Vec<String> {
         let filter = self.settings.space_filter.clone();
         let profile_key = self.active_sidebar_pin_profile_key(cx);
         let saved_pins = self.active_sidebar_pins(cx);
@@ -5552,10 +5560,12 @@ impl Shell {
         }
         let ordered = groups.into_iter().flat_map(|(group, rows)| {
             let key = group.as_ref().map(|(key, _)| key.as_str());
-            if key.is_some_and(|key| {
-                self.sidebar_collapsed_groups
-                    .contains(&self.sidebar_group_collapse_key(key))
-            }) {
+            if !shared
+                && key.is_some_and(|key| {
+                    self.sidebar_collapsed_groups
+                        .contains(&self.sidebar_group_collapse_key(key))
+                })
+            {
                 return Vec::new();
             }
             let page = self.sidebar_thread_page(
@@ -5776,7 +5786,7 @@ impl Shell {
     pub(super) fn render_active_rows_for_computer(
         &mut self,
         theme: &Theme,
-        computer: Option<&str>,
+        shared_projects: Option<SharedProjectView<'_>>,
         cx: &mut Context<Self>,
     ) -> SidebarSessionRows {
         let mut projects = std::collections::HashMap::new();
@@ -6093,8 +6103,28 @@ impl Shell {
             let key = group.as_ref().map(|(key, _)| key.as_str());
             let custom = key.is_some_and(|key| key.starts_with("section:"));
             let page = (!pinned_group && !custom).then(|| {
-                self.sidebar_thread_page(
-                    key,
+                let shared = shared_projects.filter(|_| project_group).map(|view| {
+                    let shared_key = self
+                        .state
+                        .read(cx)
+                        .spaces
+                        .iter()
+                        .find(|space| Some(zuse_protocol::view::project_key(space).as_str()) == key)
+                        .map(super::remote_workspaces::shared_project_key)
+                        .unwrap_or_else(|| key.unwrap_or_default().to_owned());
+                    let expanded = view.expanded.contains(&format!("shared:{shared_key}"));
+                    (!expanded).then(|| ("shared-preview".to_owned(), PROJECT_THREAD_PREVIEW))
+                });
+                let page = shared.unwrap_or_else(|| match self.settings.sidebar_organization {
+                    SidebarOrganization::InOneList => Some((
+                        ALL_THREADS_KEY.to_owned(),
+                        self.sidebar_fit.limit(ALL_THREAD_PREVIEW),
+                    )),
+                    _ => key
+                        .map(|key| (self.sidebar_group_collapse_key(key), PROJECT_THREAD_PREVIEW)),
+                });
+                self.thread_page_with(
+                    page,
                     rows.iter().map(|row| {
                         (
                             sidebar_sort_time(self.settings.sidebar_sort, &row.chat),
@@ -6319,6 +6349,10 @@ impl Shell {
                     )
                 });
             }
+            let row_times: std::collections::HashMap<_, _> = rendered_rows
+                .iter()
+                .map(|(time, (id, _, _))| (id.clone(), *time))
+                .collect();
             let mut rendered_rows: Vec<_> = rendered_rows.into_iter().map(|(_, row)| row).collect();
             rendered_rows.extend(show_more);
             // Two repositories with one name read as `owner/repo`.
@@ -6358,7 +6392,8 @@ impl Shell {
             }
             let collapse_key = self.sidebar_group_collapse_key(&key);
             let motion_key = format!("group:{collapse_key}");
-            let collapsed = self.sidebar_collapsed_groups.contains(&collapse_key);
+            let collapsed = !(shared_projects.is_some() && project_group)
+                && self.sidebar_collapsed_groups.contains(&collapse_key);
             let row_count = rendered_rows.len();
             let extra_gap = self.sidebar_transfer_extra_gap(&drag_group);
             let body_height = SIDEBAR_DISCLOSURE_BODY_INSET
@@ -6369,6 +6404,8 @@ impl Shell {
                     .sum::<f32>()
                 + SIDEBAR_LIST_GAP * row_count.saturating_sub(1) as f32;
             self.begin_queued_sidebar_reveal(&motion_key, !collapsed, body_height);
+            let shared_rows = (shared_projects.is_some() && project_group)
+                .then(|| std::mem::take(&mut rendered_rows));
             let body = div()
                 .w_full()
                 .flex()
@@ -6384,23 +6421,19 @@ impl Shell {
                             .mb(px((extra_gap - SIDEBAR_LIST_GAP).min(0.0))),
                     )
                 });
-            if project_group {
-                let shared_key = self
-                    .state
-                    .read(cx)
-                    .spaces
-                    .iter()
-                    .find(|space| zuse_protocol::view::project_key(space) == key)
-                    .map(|space| super::remote_workspaces::shared_project_key(space))
-                    .unwrap_or_else(|| key.clone());
-                projects.insert(format!("g:{collapse_key}"), (shared_key, label.clone()));
-            }
-            let visible_label: SharedString = computer
-                .filter(|_| project_group)
-                .unwrap_or(&label)
-                .to_owned()
-                .into();
-            let chevron = self.sidebar_disclosure_chevron(&motion_key, !collapsed, theme);
+            let shared_key = self
+                .state
+                .read(cx)
+                .spaces
+                .iter()
+                .find(|space| zuse_protocol::view::project_key(space) == key)
+                .map(super::remote_workspaces::shared_project_key)
+                .unwrap_or_else(|| key.clone());
+            let header_collapsed = shared_projects.map_or(collapsed, |groups| {
+                groups.collapsed.contains(&format!("shared:{shared_key}"))
+            });
+            let visible_label: SharedString = label.clone().into();
+            let chevron = self.sidebar_disclosure_chevron(&motion_key, !header_collapsed, theme);
             let toggle_key = collapse_key.clone();
             let toggle_motion_key = motion_key.clone();
             // Project groups lead with the repository's 20px avatar; device
@@ -6552,25 +6585,45 @@ impl Shell {
                     chevron,
                 )
             }
-            .when_some(computer.map(str::to_owned), |header, computer| {
-                header.debug_selector(move || format!("computer-checkout-{computer}-{key}"))
-            })
             .group(group_name)
             .id(SharedString::from(format!("sidebar-group-{collapse_key}")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let was_open = !this.sidebar_collapsed_groups.contains(&toggle_key);
-                this.begin_sidebar_disclosure_motion(
-                    &toggle_motion_key,
-                    if was_open { body_height } else { 0.0 },
-                    if was_open { 0.0 } else { body_height },
+            .when(shared_projects.is_none(), |header| {
+                header.on_click(cx.listener(move |this, _, _, cx| {
+                    let was_open = !this.sidebar_collapsed_groups.contains(&toggle_key);
+                    this.begin_sidebar_disclosure_motion(
+                        &toggle_motion_key,
+                        if was_open { body_height } else { 0.0 },
+                        if was_open { 0.0 } else { body_height },
+                    );
+                    if was_open {
+                        this.sidebar_collapsed_groups.insert(toggle_key.clone());
+                    } else {
+                        this.sidebar_collapsed_groups.remove(&toggle_key);
+                    }
+                    cx.notify();
+                }))
+            });
+            if shared_projects.is_some() && project_group {
+                projects.insert(
+                    format!("g:{collapse_key}"),
+                    SharedProjectRows {
+                        key: shared_key,
+                        title: label.clone(),
+                        header: header.into_any_element(),
+                        rows: shared_rows
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|row| (row_times.get(&row.0).copied().unwrap_or(i64::MIN), row))
+                            .collect(),
+                    },
                 );
-                if was_open {
-                    this.sidebar_collapsed_groups.insert(toggle_key.clone());
-                } else {
-                    this.sidebar_collapsed_groups.remove(&toggle_key);
-                }
-                cx.notify();
-            }));
+                rendered.push((
+                    format!("g:{collapse_key}"),
+                    body_height,
+                    body.into_any_element(),
+                ));
+                continue;
+            }
             let body = self.render_sidebar_disclosure_body(
                 &motion_key,
                 !collapsed,

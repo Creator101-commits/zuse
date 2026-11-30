@@ -1,5 +1,6 @@
 //! One live sidebar spans computer connections; each computer retains its execution state.
 use super::*;
+use std::collections::HashSet;
 mod registry;
 pub(super) use registry::Registry;
 
@@ -216,16 +217,64 @@ impl Shell {
         Some(thread_search::rank(ranked, limit))
     }
 
+    fn shared_project_kept_chats(&self, computer: &str, cx: &App) -> Vec<ComputerChat> {
+        let mut chats: Vec<_> = self.state.read(cx).selected_chat.iter().cloned().collect();
+        chats.extend(
+            self.chat_rename
+                .as_ref()
+                .map(|rename| rename.chat_id.clone()),
+        );
+        chats.extend(
+            self.sidebar_session_transfer
+                .as_ref()
+                .map(|drag| drag.payload.chat_id.clone()),
+        );
+        for group in self.cloud_sidebar_groups(cx) {
+            for row in group.rows {
+                if self.cloud_row_selected(&row, cx) {
+                    if let Some(workspace) = row["workspaceId"].as_str() {
+                        chats.push(format!("{CLOUD_ROW_PREFIX}{workspace}"));
+                    }
+                }
+            }
+        }
+        chats
+            .into_iter()
+            .map(|chat| ComputerChat {
+                computer: computer.into(),
+                chat,
+            })
+            .collect()
+    }
+
     fn collect_shared_project_rows(
         &mut self,
         label: &str,
         key: &str,
+        collapsed: &HashSet<String>,
+        expanded: &HashSet<String>,
+        seen_clouds: &mut HashSet<String>,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Vec<(String, String, AnyElement, Vec<ComputerChat>)> {
+    ) -> Vec<(
+        String,
+        String,
+        Option<AnyElement>,
+        i64,
+        bool,
+        AnyElement,
+        Vec<ComputerChat>,
+    )> {
         self.pull_settings(cx);
-        let rows = self.render_active_rows_for_computer(theme, Some(label), cx);
-        let visible = self.sidebar_visible_order(cx);
+        let mut rows = self.render_active_rows_for_computer(
+            theme,
+            Some(SharedProjectView {
+                collapsed,
+                expanded,
+            }),
+            cx,
+        );
+        let visible = self.sidebar_visible_order_for_projects(true, cx);
         let pins = self.active_sidebar_pins(cx);
         let custom_sections = self.active_sidebar_sections(cx);
         let state = self.state.read(cx);
@@ -238,11 +287,45 @@ impl Shell {
                 pinned_height += height;
                 continue;
             }
-            let (group, title) = rows
-                .projects
-                .get(&row_key)
-                .cloned()
-                .unwrap_or_else(|| (format!("{key}:{row_key}"), label.to_owned()));
+            if let Some(project) = rows.projects.remove(&row_key) {
+                let mut header = Some(project.header);
+                if project.rows.is_empty() {
+                    output.push((
+                        project.key,
+                        project.title,
+                        header,
+                        i64::MIN,
+                        false,
+                        element,
+                        Vec::new(),
+                    ));
+                } else {
+                    for (time, (id, _, element)) in project.rows {
+                        if id.starts_with(CLOUD_ROW_PREFIX) && !seen_clouds.insert(id.clone()) {
+                            continue;
+                        }
+                        let chat = id.strip_prefix("c:").unwrap_or(&id);
+                        let navigation = (id.starts_with("c:") || id.starts_with(CLOUD_ROW_PREFIX))
+                            .then(|| ComputerChat {
+                                computer: key.into(),
+                                chat: chat.to_owned(),
+                            })
+                            .into_iter()
+                            .collect();
+                        output.push((
+                            project.key.clone(),
+                            project.title.clone(),
+                            header.take(),
+                            time,
+                            id.starts_with("more:"),
+                            element,
+                            navigation,
+                        ));
+                    }
+                }
+                continue;
+            }
+            let (group, title) = (format!("{key}:{row_key}"), label.to_owned());
             let custom = row_key
                 .strip_prefix("custom:")
                 .and_then(|id| custom_sections.iter().find(|section| section.id == id));
@@ -261,10 +344,9 @@ impl Shell {
                     let Some(group_key) = row_key.strip_prefix("g:") else {
                         return false;
                     };
-                    !self.sidebar_collapsed_groups.contains(group_key)
-                        && !custom_sections
-                            .iter()
-                            .any(|section| section.session_ids.contains(id))
+                    !custom_sections
+                        .iter()
+                        .any(|section| section.session_ids.contains(id))
                         && state
                             .chats
                             .iter()
@@ -280,7 +362,7 @@ impl Shell {
                     chat: chat.clone(),
                 })
                 .collect();
-            output.push((group, title, element, navigation));
+            output.push((group, title, None, i64::MIN, false, element, navigation));
         }
         if !pinned.is_empty() {
             let navigation = visible
@@ -296,6 +378,9 @@ impl Shell {
                 (
                     "pinned".into(),
                     "Pinned".into(),
+                    None,
+                    i64::MIN,
+                    false,
                     self.render_pinned_section(pinned, pinned_height, theme, cx),
                     navigation,
                 ),
@@ -305,7 +390,12 @@ impl Shell {
     }
 
     fn render_shared_projects(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut groups: Vec<(String, String, Vec<AnyElement>, Vec<ComputerChat>)> = Vec::new();
+        let mut groups: Vec<(
+            String,
+            String,
+            Option<AnyElement>,
+            Vec<(i64, bool, AnyElement, Vec<ComputerChat>)>,
+        )> = Vec::new();
         let computers: Vec<_> =
             std::iter::once((None, "local".to_owned(), "This computer".to_owned(), None))
                 .chain(
@@ -334,6 +424,10 @@ impl Shell {
             .unwrap_or_else(|| self.overlay_owns_keyboard(cx));
         let hints = self.computer_jump_hints && !overlay;
         self.computer_navigation.clear();
+        let mut keep = Vec::new();
+        let collapsed_groups = self.sidebar_collapsed_groups.clone();
+        let expanded_groups = self.sidebar_threads_expanded.clone();
+        let mut seen_clouds = HashSet::new();
         for (index, key, label, shell) in computers {
             let slots = previous_navigation
                 .iter()
@@ -341,59 +435,87 @@ impl Shell {
                 .filter(|(_, target)| target.computer == key)
                 .map(|(index, target)| (target.chat.clone(), index))
                 .collect();
-            let collapsed = index.map_or(self.local_computer_collapsed, |index| {
-                self.remote_workspaces[index].collapsed
-            });
-            let (status, rows) = if let Some(shell) = shell {
+            let rows = if let Some(shell) = shell {
                 shell.update(cx, |shell, cx| {
                     shell.sidebar_is_active = self.active_remote_workspace == index;
                     shell.computer_jump_slots = Some(slots);
                     shell.jump_hints = hints;
-                    (
-                        shell.computer_status(cx),
-                        shell.collect_shared_project_rows(&label, &key, theme, cx),
+                    keep.extend(shell.shared_project_kept_chats(&key, cx));
+                    shell.collect_shared_project_rows(
+                        &label,
+                        &key,
+                        &collapsed_groups,
+                        &expanded_groups,
+                        &mut seen_clouds,
+                        theme,
+                        cx,
                     )
                 })
             } else {
                 self.sidebar_is_active = self.active_remote_workspace.is_none();
                 self.computer_jump_slots = Some(slots);
                 self.jump_hints = hints;
-                (
-                    self.computer_status(cx),
-                    self.collect_shared_project_rows(&label, &key, theme, cx),
+                keep.extend(self.shared_project_kept_chats(&key, cx));
+                self.collect_shared_project_rows(
+                    &label,
+                    &key,
+                    &collapsed_groups,
+                    &expanded_groups,
+                    &mut seen_clouds,
+                    theme,
+                    cx,
                 )
             };
-            for (group, title, element, navigation) in rows {
+            for (row_index, (group, title, header, time, toggle, element, navigation)) in
+                rows.into_iter().enumerate()
+            {
                 let part = div()
-                    .id(format!("{group}:{key}"))
-                    .when(!status.is_empty(), |part| {
-                        part.child(
-                            div()
-                                .px(px(12.))
-                                .text_size(crate::typography::text_xs())
-                                .text_color(theme.text_faint)
-                                .child(status),
-                        )
-                    })
-                    .when(!collapsed, |part| part.child(element))
+                    .id(format!("{group}:{key}:{row_index}"))
+                    .child(element)
                     .into_any_element();
                 if let Some(existing) = groups.iter_mut().find(|existing| existing.0 == group) {
-                    existing.2.push(part);
-                    if !collapsed {
-                        existing.3.extend(navigation);
-                    }
+                    existing.3.push((time, toggle, part, navigation));
                 } else {
-                    groups.push((
-                        group,
-                        title,
-                        vec![part],
-                        if collapsed { Vec::new() } else { navigation },
-                    ));
+                    groups.push((group, title, header, vec![(time, toggle, part, navigation)]));
                 }
             }
         }
         let mut elements = Vec::new();
-        for (key, label, parts, navigation) in groups {
+        for (key, label, header, mut parts) in groups {
+            let page_key = format!("shared:{key}");
+            let expanded = self.sidebar_threads_expanded.contains(&page_key);
+            let mut toggle = false;
+            if header.is_some() {
+                toggle = parts.iter().any(|(_, toggle, _, _)| *toggle);
+                parts.retain(|(_, toggle, _, _)| !toggle);
+                parts.sort_by_key(|(time, _, _, _)| std::cmp::Reverse(*time));
+                let limit = parts
+                    .iter()
+                    .rposition(|(_, _, _, navigation)| {
+                        navigation.iter().any(|target| {
+                            keep.iter().any(|kept| {
+                                kept == target
+                                    || (target.chat.starts_with(CLOUD_ROW_PREFIX)
+                                        && kept.chat == target.chat)
+                            })
+                        })
+                    })
+                    .map_or(spaces::PROJECT_THREAD_PREVIEW, |index| {
+                        spaces::PROJECT_THREAD_PREVIEW.max(index + 1)
+                    });
+                toggle |= parts.len()
+                    > if expanded {
+                        spaces::PROJECT_THREAD_PREVIEW
+                    } else {
+                        limit
+                    };
+                if !expanded {
+                    parts.truncate(limit);
+                }
+            }
+            let navigation = parts
+                .iter()
+                .flat_map(|(_, _, _, navigation)| navigation.iter().cloned());
             let collapse_key = format!("shared:{key}");
             let collapsed = self.sidebar_collapsed_groups.contains(&collapse_key);
             if !collapsed {
@@ -421,9 +543,8 @@ impl Shell {
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .px(px(8.))
-                            .py(px(6.))
+                            .w_full()
+                            .pt(px(spaces::SIDEBAR_PROJECT_GAP))
                             .text_size(crate::typography::text_sm())
                             .text_color(theme.text)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -432,17 +553,25 @@ impl Shell {
                                 }
                                 cx.notify();
                             }))
-                            .child(
-                                icon(if collapsed {
-                                    icons::ALT_ARROW_RIGHT
-                                } else {
-                                    icons::ALT_ARROW_DOWN
-                                })
-                                .size(px(11.)),
-                            )
-                            .child(label),
+                            .child(header.unwrap_or_else(|| div().child(label).into_any_element())),
                     )
-                    .when(!collapsed, |group| group.children(parts))
+                    .when(!collapsed, |group| {
+                        group.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .pt(px(spaces::SIDEBAR_DISCLOSURE_BODY_INSET))
+                                .gap(px(SIDEBAR_LIST_GAP))
+                                .children(parts.into_iter().map(|(_, _, part, _)| part))
+                                .when(toggle, |body| {
+                                    body.child(
+                                        self.render_sidebar_show_more(
+                                            page_key, expanded, theme, cx,
+                                        ),
+                                    )
+                                }),
+                        )
+                    })
                     .into_any_element(),
             );
         }
@@ -472,7 +601,6 @@ impl Shell {
                     .track_scroll(&self.sidebar_scroll)
                     .children(elements),
             )
-            .child(self.render_computer_connections(theme, cx))
             .child(
                 div()
                     .px(px(8.))
@@ -569,6 +697,48 @@ impl Shell {
         }
     }
 
+    #[cfg(feature = "appshots-fixture")]
+    pub fn fixture_connected_sidebar(&mut self, cx: &mut Context<Self>) {
+        let (spaces, chats, devices) = {
+            let state = self.state.read(cx);
+            (
+                state.spaces.clone(),
+                state.chats.clone(),
+                state.devices.clone(),
+            )
+        };
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.connection = ConnectionStatus::Ready;
+            state.workspace_scope = Some(WorkspaceScope::Local);
+            state.local_device_id = Some("remote".into());
+            state.spaces = spaces;
+            state.chats = chats;
+            state.devices = devices;
+            state.chats_synced = true;
+            state.spaces_synced = true;
+            state
+        });
+        let owner = cx.entity().downgrade();
+        let shell = cx.new(|cx| {
+            let mut shell = Shell::new(state, self.boot.clone(), cx);
+            shell.sidebar_owner = Some(owner);
+            shell.sidebar_pane = self.sidebar_pane.clone();
+            shell.sidebar_scroll = self.sidebar_scroll.clone();
+            shell
+        });
+        let observation = cx.observe(&shell, |_, _, cx| cx.notify());
+        self.remote_workspaces.push(Workspace {
+            key: "fixture-remote".into(),
+            label: "Build server".into(),
+            collapsed: false,
+            removed: false,
+            shell,
+            _observation: observation,
+        });
+        cx.notify();
+    }
+
     pub(crate) fn open_remote_workspace(
         &mut self,
         target: crate::state::RemoteTarget,
@@ -634,100 +804,6 @@ impl Shell {
         });
         self.active_remote_workspace = Some(self.remote_workspaces.len() - 1);
         cx.notify();
-    }
-
-    fn render_computer_connections(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut rows = div()
-            .id("computer-connection-list")
-            .flex_none()
-            .max_h(px(120.))
-            .overflow_y_scroll()
-            .px(px(10.))
-            .py(px(4.))
-            .flex()
-            .flex_col()
-            .gap(px(3.));
-        let computers = std::iter::once((None, "local", "This computer")).chain(
-            self.remote_workspaces
-                .iter()
-                .enumerate()
-                .map(|(index, workspace)| {
-                    (
-                        Some(index),
-                        workspace.key.as_str(),
-                        workspace.label.as_str(),
-                    )
-                }),
-        );
-        for (index, key, label) in computers {
-            let key = key.to_owned();
-            let selected = self.active_remote_workspace == index;
-            rows = rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .id(format!("select-computer-{key}"))
-                            .role(gpui::Role::Button)
-                            .tab_index(0)
-                            .cursor_pointer()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .p(px(3.))
-                            .rounded(px(4.))
-                            .when(selected, |style| style.bg(theme.glass_hover()))
-                            .hover(|style| style.bg(theme.glass_hover()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_remote_workspace = index;
-                                cx.notify();
-                            }))
-                            .child(
-                                icon(icons::REMOTE_SERVER)
-                                    .size(px(11.))
-                                    .text_color(theme.text_faint),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(crate::typography::text_xs())
-                                    .text_color(if selected {
-                                        theme.text
-                                    } else {
-                                        theme.text_muted
-                                    })
-                                    .child(label.to_owned()),
-                            ),
-                    )
-                    .when(index.is_some(), |row| {
-                        row.child(
-                            div()
-                                .id(format!("remove-computer-{key}"))
-                                .role(gpui::Role::Button)
-                                .tab_index(0)
-                                .aria_label(format!("Remove {label}"))
-                                .cursor_pointer()
-                                .p(px(3.))
-                                .rounded(px(4.))
-                                .hover(|style| style.bg(theme.glass_hover()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_remove_computer(&key, cx)
-                                }))
-                                .child(
-                                    icon(icons::CLOSE_CIRCLE)
-                                        .size(px(12.))
-                                        .text_color(theme.text_faint),
-                                ),
-                        )
-                    }),
-            );
-        }
-        rows.into_any_element()
     }
 
     fn computer_heading(
@@ -973,7 +1049,6 @@ impl Shell {
                 crate::edge_fade::edge_faded(SIDEBAR_GLASS_FADE_BAND, true, true, list)
                     .fade_overflow_y(&self.sidebar_scroll),
             )
-            .child(self.render_computer_connections(theme, cx))
             .child(
                 div()
                     .px(px(8.))
@@ -1162,9 +1237,9 @@ mod tests {
         };
         redraw(cx);
         for selector in [
-            "computer-checkout-This computer-project",
-            "computer-checkout-macbook-project",
-            "computer-checkout-server-project",
+            "shared-project:device:local:space:project",
+            "shared-project:device:macbook:space:project",
+            "shared-project:device:server:space:project",
             "chat-local-chat",
             "chat-macbook-chat",
             "chat-server-chat",
@@ -1174,7 +1249,22 @@ mod tests {
                 "Missing {selector} from the shared sidebar"
             );
         }
+        for selector in [
+            "computer-checkout-This computer-project",
+            "computer-checkout-macbook-project",
+            "computer-checkout-server-project",
+        ] {
+            assert!(cx.debug_bounds(selector).is_none());
+        }
         assert!(cx.debug_bounds("multi-computer-sidebar-list").is_some());
+        assert!(cx.debug_bounds("computer-connection-list").is_none());
+        assert!(cx.debug_bounds("select-computer-local").is_none());
+        let list = cx.debug_bounds("multi-computer-sidebar-list").unwrap();
+        let footer = cx.debug_bounds("sidebar-footer-row").unwrap();
+        assert!(
+            footer.top() - list.bottom() <= px(12.),
+            "The list must reach the standard footer without a computer switcher between them"
+        );
         assert!(
             cx.debug_bounds("computer-workspaces").is_none(),
             "The bottom switcher must be gone"
@@ -1212,8 +1302,24 @@ mod tests {
             shared.update(cx, |shell, cx| {
                 shell.state.update(cx, |state, cx| {
                     state.spaces[0].repository_id = Some("shared-fixture".into());
+                    state.chats[0].last_message_at = Some(Utc::now() + chrono::Duration::hours(1));
                     cx.notify();
                 })
+            });
+            // Stale computer/check-out collapse settings must not hide unified rows.
+            root.local_computer_collapsed = true;
+            root.remote_workspaces[0].collapsed = true;
+            root.sidebar_collapsed_groups
+                .insert("project:repo:shared-fixture".into());
+            shared.update(cx, |shell, cx| {
+                shell
+                    .sidebar_collapsed_groups
+                    .insert("project:repo:shared-fixture".into());
+                let peek = shell.chat_peek("macbook-chat", None, "now", cx).unwrap();
+                assert!(matches!(
+                    peek.place,
+                    super::super::chat_peek::PeekPlace::Local { device: Some(_) }
+                ));
             });
             let matches = root.global_thread_matches("macbook", 20, cx).unwrap();
             assert_eq!(matches.len(), 1);
@@ -1228,7 +1334,71 @@ mod tests {
             cx.debug_bounds("shared-project:repo:shared-fixture")
                 .is_some()
         );
-        root.read_with(cx, |root, _| assert_eq!(root.computer_navigation.len(), 3));
+        root.read_with(cx, |root, _| {
+            assert_eq!(
+                root.computer_navigation
+                    .iter()
+                    .map(|target| target.chat.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["macbook-chat", "local-chat", "server-chat"]
+            );
+        });
+        assert!(
+            cx.debug_bounds("chat-macbook-chat").unwrap().top()
+                < cx.debug_bounds("chat-local-chat").unwrap().top()
+        );
+        // Pagination belongs to the merged project, not each checkout.
+        root.update(cx, |root, cx| {
+            for source in root.computer_sources(cx).into_iter().take(2) {
+                source.state.update(cx, |state, cx| {
+                    let original = state
+                        .chats
+                        .iter()
+                        .find(|chat| {
+                            Some(chat.device_id.as_str()) == state.local_device_id.as_deref()
+                        })
+                        .unwrap()
+                        .clone();
+                    for index in 0..3 {
+                        let mut chat = original.clone();
+                        chat.id = format!("{}-extra-{index}", source.key);
+                        chat.last_message_at =
+                            Some(Utc::now() + chrono::Duration::hours(index + 2));
+                        state.chats.push(chat);
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        redraw(cx);
+        root.read_with(cx, |root, _| assert_eq!(root.computer_navigation.len(), 5)); // Four project rows + server.
+        assert!(
+            cx.debug_bounds("sidebar-show-more:shared-preview")
+                .is_none()
+        );
+        let more = cx
+            .debug_bounds("sidebar-show-more:shared:repo:shared-fixture")
+            .unwrap()
+            .center();
+        cx.simulate_click(more, gpui::Modifiers::default());
+        redraw(cx);
+        root.read_with(cx, |root, _| assert_eq!(root.computer_navigation.len(), 9));
+        let less = cx
+            .debug_bounds("sidebar-show-more:shared:repo:shared-fixture")
+            .unwrap()
+            .center();
+        cx.simulate_click(less, gpui::Modifiers::default());
+        redraw(cx);
+        root.read_with(cx, |root, _| assert_eq!(root.computer_navigation.len(), 5));
+        root.update(cx, |root, cx| {
+            for source in root.computer_sources(cx).into_iter().take(2) {
+                source.state.update(cx, |state, cx| {
+                    state.chats.retain(|chat| !chat.id.contains("-extra-"));
+                    cx.notify();
+                });
+            }
+        });
+        redraw(cx);
         let point = cx.debug_bounds("chat-server-chat").unwrap().center();
         cx.simulate_click(point, gpui::Modifiers::default());
         root.read_with(cx, |root, cx| {
@@ -1278,18 +1448,17 @@ mod tests {
         redraw(cx);
         assert!(cx.debug_bounds("chat-macbook-chat").is_some());
         let heading = cx
-            .debug_bounds("computer-checkout-macbook-repo:shared-fixture")
+            .debug_bounds("shared-project:repo:shared-fixture")
             .unwrap();
         cx.simulate_click(
-            gpui::point(heading.left() + px(80.), heading.center().y),
+            gpui::point(heading.left() + px(80.), heading.top() + px(12.)),
             gpui::Modifiers::default(),
         );
         redraw(cx);
-        remote.read_with(cx, |remote, _| {
+        root.read_with(cx, |root, _| {
             assert!(
-                remote
-                    .sidebar_collapsed_groups
-                    .contains("project:repo:shared-fixture")
+                root.sidebar_collapsed_groups
+                    .contains("shared:repo:shared-fixture")
             );
         });
         root.read_with(cx, |root, _| {
@@ -1300,8 +1469,16 @@ mod tests {
                     .any(|target| target.chat == "macbook-chat")
             )
         });
-        assert!(cx.debug_bounds("chat-local-chat").is_some());
+        assert!(cx.debug_bounds("chat-local-chat").is_none());
+        assert!(cx.debug_bounds("chat-macbook-chat").is_none());
         assert!(cx.debug_bounds("chat-server-chat").is_some());
+        cx.simulate_click(
+            gpui::point(heading.left() + px(80.), heading.top() + px(12.)),
+            gpui::Modifiers::default(),
+        );
+        redraw(cx);
+        assert!(cx.debug_bounds("chat-local-chat").is_some());
+        assert!(cx.debug_bounds("chat-macbook-chat").is_some());
         // Exercise the production Shell renderer too: an offline selected
         // computer must never replace the shared sidebar with its error gate.
         root.update(cx, |root, cx| {
@@ -1382,8 +1559,8 @@ mod tests {
             }
             assert!(original_server.read(cx).composer.read(cx).has_draft(cx));
             assert!(root.navigate_computer_chat(true, None, cx));
-            assert_eq!(root.active_remote_workspace, None);
-            assert!(root.navigate_computer_chat(true, Some(1), cx));
+            assert_eq!(root.active_remote_workspace, Some(0));
+            assert!(root.navigate_computer_chat(true, Some(2), cx));
             assert_eq!(root.active_remote_workspace, Some(1));
             assert!(original_server.read(cx).composer.read(cx).has_draft(cx));
         });
