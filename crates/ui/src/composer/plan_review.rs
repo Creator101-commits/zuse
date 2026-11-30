@@ -19,9 +19,27 @@ pub(super) struct PlanReview {
     /// Per chat, the plan entry the user chose to keep refining (or already
     /// approved), so the review does not reappear for that turn.
     settled: HashMap<String, String>,
-    /// Approve's implement message, waiting for plan mode to be saved off.
-    sending: Option<Task<()>>,
+    /// Approve's implement message for one chat, waiting for plan mode to
+    /// be saved off.
+    sending: Option<(String, Task<()>)>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApproveOutcome {
+    Sent,
+    /// Plan mode was turned back on before the message went out.
+    Withdrawn,
+    /// The chat never became ready to send, or the send was refused.
+    Unsent,
+}
+
+enum ApproveStep {
+    Done(ApproveOutcome),
+    Wait,
+    Away,
+}
+
+const APPROVE_POLL: Duration = Duration::from_millis(50);
 
 impl Composer {
     /// The chat and plan entry waiting for review: the selected chat is in
@@ -30,14 +48,18 @@ impl Composer {
         if self.wizard.is_some()
             || self.sending
             || self.editing_queued.is_some()
-            || self.plan_review.sending.is_some()
             || !self.plan_mode(cx)
         {
             return None;
         }
         let state = self.state.read(cx);
         let chat = state.selected_chat.clone()?;
-        if !state.queue.is_empty()
+        if self
+            .plan_review
+            .sending
+            .as_ref()
+            .is_some_and(|(sending, _)| *sending == chat)
+            || !state.queue.is_empty()
             || matches!(
                 state.indicator_for(&chat, crate::state::clock_now()),
                 Indicator::Working | Indicator::AwaitingInput
@@ -60,38 +82,86 @@ impl Composer {
             // The change was refused; toggle_plan_mode says why.
             return;
         }
-        self.plan_review.settled.insert(chat.clone(), entry);
-        self.plan_review.sending = Some(cx.spawn(async move |this, cx| {
-            let started = Instant::now();
-            loop {
-                let done = this
+        self.plan_review.settled.insert(chat.clone(), entry.clone());
+        let task_chat = chat.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let chat = task_chat;
+            // Only time spent on this chat counts: the message waits for the
+            // user to come back rather than going to another chat.
+            let mut waited = Duration::ZERO;
+            let outcome = loop {
+                let step = this
                     .update(cx, |composer, cx| {
                         let state = composer.state.read(cx);
-                        if state.selected_chat.as_deref() != Some(chat.as_str())
-                            || composer.plan_mode(cx)
-                        {
-                            // The user moved on or turned plan mode back on.
-                            return true;
+                        if state.selected_chat.as_deref() != Some(chat.as_str()) {
+                            return ApproveStep::Away;
                         }
-                        if composer.send_blocked(cx) {
-                            return false;
+                        if composer.plan_mode(cx) {
+                            return ApproveStep::Done(ApproveOutcome::Withdrawn);
                         }
-                        composer.send_reply(zuse_model::IMPLEMENT_PLAN_PROMPT.into(), cx);
-                        true
+                        if composer.sending || composer.send_blocked(cx) {
+                            return ApproveStep::Wait;
+                        }
+                        ApproveStep::Done(
+                            if composer.send_reply(zuse_model::IMPLEMENT_PLAN_PROMPT.into(), cx) {
+                                ApproveOutcome::Sent
+                            } else {
+                                ApproveOutcome::Unsent
+                            },
+                        )
                     })
-                    .unwrap_or(true);
-                if done || started.elapsed() > APPROVE_SEND_WAIT {
-                    break;
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(50))
-                    .await;
-            }
+                    .unwrap_or(ApproveStep::Done(ApproveOutcome::Sent));
+                let pause = match step {
+                    ApproveStep::Done(outcome) => break outcome,
+                    ApproveStep::Away => Duration::from_millis(250),
+                    ApproveStep::Wait if waited >= APPROVE_SEND_WAIT => {
+                        break ApproveOutcome::Unsent;
+                    }
+                    ApproveStep::Wait => {
+                        waited += APPROVE_POLL;
+                        APPROVE_POLL
+                    }
+                };
+                cx.background_executor().timer(pause).await;
+            };
             let _ = this.update(cx, |composer, cx| {
-                composer.plan_review.sending = None;
-                cx.notify();
+                composer.finish_plan_approval(&chat, &entry, outcome, cx)
             });
-        }));
+        });
+        self.plan_review.sending = Some((chat, task));
+        cx.notify();
+    }
+
+    /// Settle Approve. An approval that never went out stays recoverable:
+    /// turning plan mode back on brings the review back, and an unsent
+    /// implement message waits in the empty composer to be sent by hand.
+    fn finish_plan_approval(
+        &mut self,
+        chat: &str,
+        entry: &str,
+        outcome: ApproveOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.plan_review.sending = None;
+        if outcome != ApproveOutcome::Sent
+            && self.plan_review.settled.get(chat).map(String::as_str) == Some(entry)
+        {
+            self.plan_review.settled.remove(chat);
+        }
+        if outcome == ApproveOutcome::Unsent {
+            if self.input.read(cx).text().trim().is_empty() {
+                self.input.update(cx, |input, cx| {
+                    input.set_text(zuse_model::IMPLEMENT_PLAN_PROMPT, cx)
+                });
+            }
+            if self.failure.is_none() {
+                self.failure = Some(
+                    "Plan mode is off, but the plan was not sent to the agent yet. Send the message in the composer to start.".into(),
+                );
+                self.failure_key = Some(chat.to_owned());
+            }
+            self.focus_pending = true;
+        }
         cx.notify();
     }
 
@@ -364,6 +434,32 @@ mod tests {
             assert!(!composer.plan_mode(cx));
             assert!(composer.plan_review(cx).is_none());
         });
+    }
+
+    #[gpui::test]
+    fn an_approval_waits_for_its_own_chat_instead_of_sending_elsewhere(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fixture = Fixture::new(cx);
+        let _guard = fixture.runtime.enter();
+        fixture.composer.update(cx, |composer, cx| {
+            composer.approve_plan(cx);
+            composer.state.update(cx, |state, _| {
+                state.selected_chat = Some("elsewhere".into());
+            });
+        });
+        let away = std::time::Instant::now();
+        fixture.settle(cx, |_, _| away.elapsed() > Duration::from_millis(300));
+        assert!(fixture.host.runs.lock().unwrap().is_empty());
+        fixture.composer.update(cx, |composer, cx| {
+            composer.state.update(cx, |state, _| {
+                state.selected_chat = Some("plan".into());
+            });
+        });
+        fixture.settle(cx, |_, _| !fixture.host.runs.lock().unwrap().is_empty());
+        let runs = fixture.host.runs.lock().unwrap().clone();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0]["prompt"], zuse_model::IMPLEMENT_PLAN_PROMPT);
     }
 
     #[gpui::test]
