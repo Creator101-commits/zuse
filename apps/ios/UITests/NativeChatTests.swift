@@ -158,8 +158,9 @@ final class NativeChatTests: XCTestCase {
     app.terminate()
     app.launchArguments = ["--native-preview", "--home-preview", "--tab=chats"]
     app.launch()
-    app.buttons["New chat options"].tap()
-    app.buttons["New chat"].tap()
+    let newChat = app.buttons["ask-anything"]
+    XCTAssertTrue(newChat.waitForExistence(timeout: 5))
+    newChat.tap()
     XCTAssertTrue(app.navigationBars["New Chat"].waitForExistence(timeout: 5))
     let newPrompt = app.textFields["new-chat-prompt"]
     XCTAssertTrue(newPrompt.waitForExistence(timeout: 5))
