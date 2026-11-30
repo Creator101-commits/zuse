@@ -1,4 +1,31 @@
 {
+	"0.27.13": {
+		"summary": "See and control your cloud computer's screen",
+		"scene": "cloud-desktop",
+		"tint": "slate",
+		"highlights": [
+			{
+				"icon": "monitor",
+				"title": "Desktop for cloud computers",
+				"body": "Open + → Desktop in the right sidebar to watch the agent's browser and apps, and take over when you need to. Turn it on in Settings → Cloud computer."
+			},
+			{
+				"icon": "checklist",
+				"title": "Approve a plan",
+				"body": "When a plan-mode turn ends, Approve to start building or Keep planning to give feedback. Works for Codex and Claude."
+			},
+			{
+				"icon": "agent",
+				"title": "Accounts per chat",
+				"body": "Pick a saved Codex or Claude account for each chat in the model picker. Two accounts can run at once."
+			},
+			{
+				"icon": "folder",
+				"title": "One sidebar for all computers",
+				"body": "A project shared across computers shows once, with all its chats together. The PR view links a chat's own pull request by itself."
+			}
+		]
+	},
 	"0.27.12": {
 		"summary": "Rebuild your machine image and watch it build",
 		"scene": "image-build",

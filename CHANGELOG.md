@@ -26,6 +26,26 @@
 - A steered Devin turn no longer leaves the running command's chip stuck before the steer.
 - Devin retries reopening a conversation another process still holds for about five seconds before starting a fresh session; if it stays locked, the new session starts without the earlier context.
 
+## 0.27.13 - 2026-11-30
+
+### Added
+
+- Desktop for cloud computers: watch and control your cloud computer's screen from the right sidebar (+ → Desktop). New cloud computers come with it; existing ones show "Desktop isn't on this computer yet" until they move to the new image.
+- Plan mode ends with a "Plan ready" bar for Codex and Claude chats. Approve (⌘/Ctrl+Enter) turns plan mode off and asks the agent to implement the plan; Keep planning (Escape) keeps plan mode on so you can give feedback.
+- Choose a saved Codex or Claude account per chat. Accounts show as separate tabs in the model picker, each chat keeps its choice, and two accounts can run at the same time.
+
+### Changed
+
+- The Desktop switch moved from Settings → General to Settings → Cloud computer → Overview. If you turned it on before, it stays on.
+- The Desktop pane shows clear states: asleep (with Wake computer), waking, connecting, not on this computer yet, and couldn't open (with the reason and Try again).
+- Projects shared across your computers show once in the sidebar, with one combined chat list and an icon for where each chat runs: this computer, another computer or the cloud. The bottom computer switcher is gone.
+- The PR view links a chat's own pull request automatically when the PR's branch is the chat's branch. Its settings live in a menu behind a gear instead of spilling over the header, and the "Link to this chat" chip is gone.
+
+### Fixed
+
+- A plan-mode Claude chat no longer refuses to leave plan mode with "Turn plan mode off before allowing this action"; the plan shows in the chat above the Plan ready bar.
+- Hovering a chat that runs on another computer no longer says "this computer".
+
 ## 0.27.12 - 2026-11-29
 
 ### Added
