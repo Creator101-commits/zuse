@@ -8423,19 +8423,54 @@ mod publication_eviction_tests {
         .await
         .unwrap();
         assert!(lock(&handle.chat2).as_ref().unwrap().stats().pending_pushes > 0);
+        // Disconnect prevents future joins, but a scheduler pass may already
+        // have crossed that check. Use the host's worker-retirement barrier
+        // before stop_sync so no in-flight pass can readmit the stopped client.
+        // Keep the handles map intact: shutdown_workers would clear the cache
+        // whose LRU eviction and durable outbox replay this fixture exercises.
+        host.inner.edge_disconnected.store(true, Ordering::Release);
+        host.inner.shutdown.cancel();
+        host.inner.tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(5), host.inner.tasks.wait())
+            .await
+            .expect("host workers retire before stopping the eviction target");
+        // Retain newer handles so eviction pressure survives transient worker
+        // references to the oldest document instead of evicting a newer one.
+        let mut other_handles = Vec::new();
         for i in 0..WARM_DOC_CAP {
-            host.open(&format!("other-{i}")).unwrap();
+            other_handles.push(host.open(&format!("other-{i}")).unwrap());
         }
 
         host.stop_sync(&handle).await;
+        assert!(!handle.sync_started.load(Ordering::Acquire));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            // stop_sync cancels workers; their handle/doc references release
+            // asynchronously. Only the cache and this caller should remain.
+            while host.pinned(&handle) || Arc::strong_count(&handle) != 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stopped document workers release their references");
         assert!(
             !host.pinned(&handle),
             "durably queued ops need not retain the whole doc in memory"
         );
         drop(handle);
         host.open("overflow").unwrap();
-        host.evict_over_budget();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                host.evict_over_budget();
+                if !lock(&host.inner.handles).contains_key("evicted") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("oldest unpinned document is evicted");
         assert!(!lock(&host.inner.handles).contains_key("evicted"));
+        drop(other_handles);
         let before = store.pending_chat_updates("evicted").unwrap();
         let reopened = host.open("evicted").unwrap();
         assert_eq!(
