@@ -616,7 +616,10 @@ struct WorkspaceView: View {
     }
   }
   private func importFile(_ result: Result<URL, Error>) {
-    guard let lease = workspace.beginAttachmentImport() else { return }
+    let target = attachmentTarget
+    guard target == workspace.sessionSelection, let lease = workspace.beginAttachmentImport() else {
+      return
+    }
     Task {
       defer { workspace.endAttachmentImport(lease) }
       do {
@@ -632,11 +635,13 @@ struct WorkspaceView: View {
           defer { try? file.close() }
           return try file.read(upToCount: Attachments.maximumBytes + 1) ?? Data()
         }.value
-        guard attachmentTarget == workspace.sessionSelection else { return }
+        guard target == workspace.sessionSelection else { return }
         await workspace.attach(
           data, name: url.lastPathComponent,
           mimeType: resources.contentType?.preferredMIMEType ?? "application/octet-stream")
-      } catch { workspace.error = error.localizedDescription }
+      } catch {
+        if target == workspace.sessionSelection { workspace.error = error.localizedDescription }
+      }
     }
   }
   private func importPhoto(_ value: PhotosPickerItem?) {
