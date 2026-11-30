@@ -103,6 +103,39 @@ final class ChatPanesTests: XCTestCase {
     expectDots(app, "Page 1 of 4")
   }
 
+  /// On iPhone, dragging the bar under the page up zooms out to the cards from any pane; a
+  /// short drag springs back.
+  @MainActor func testDraggingTheHandleUpShowsThePanes() throws {
+    try XCTSkipIf(UIDevice.current.userInterfaceIdiom == .pad, "The handle is iPhone only")
+    let app = XCUIApplication()
+    app.launchArguments = [
+      "--native-preview", "--conversation-preview", "--panes-preview", "--pane=terminal",
+    ]
+    app.launch()
+    let handle = app.buttons["pane-dots"]
+    XCTAssertTrue(handle.waitForExistence(timeout: 15))
+    // The terminal's close button shrinks with its page when the page becomes a card.
+    let close = app.buttons["Close Terminal"]
+    XCTAssertTrue(close.waitForExistence(timeout: 5))
+    let fullWidth = close.frame.width
+    let start = handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+    start.press(
+      forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -24)),
+      withVelocity: .slow, thenHoldForDuration: 0)
+    sleep(1)
+    XCTAssertEqual(close.frame.width, fullWidth, accuracy: 1, "A nudge opened the cards")
+    start.press(
+      forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -320)),
+      withVelocity: .default, thenHoldForDuration: 0)
+    sleep(1)
+    XCTAssertLessThan(close.frame.width, fullWidth * 0.85, "The overview didn't open")
+    capture(app, "panes-handle-overview")
+    // Over the cards, tapping the handle brings the page back.
+    handle.tap()
+    sleep(1)
+    XCTAssertEqual(close.frame.width, fullWidth, accuracy: 1)
+  }
+
   @MainActor func testPickerOpensAPaneAfterTheOthers() throws {
     let app = XCUIApplication()
     app.launchArguments = [

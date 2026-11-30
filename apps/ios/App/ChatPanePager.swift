@@ -19,6 +19,11 @@ struct ChatPanePager<Page: View>: View {
   @State private var showsHint = false
   @AppStorage("chat-panes.hint-shown") private var hintShown = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    /// The keyboard covers the handle, so pages take its strip back while typing.
+    @State private var keyboardUp = false
+  #endif
 
   var body: some View {
     let deck = store.deck(chatID)
@@ -67,9 +72,16 @@ struct ChatPanePager<Page: View>: View {
         guard scroll.viewID(type: String.self) != id else { return }
         align(id, animated: true)
       }
-      .onChange(of: deck.pageIDs) { _, _ in
+      .onChange(of: deck.pageIDs) { old, new in
         // A page opened in the same update as the focus moved: scroll once it is laid out.
         align(store.deck(chatID).focus, animated: true)
+        #if os(iOS)
+          // A closed pane takes its keyboard with it (a terminal keeps one up while in front).
+          if new.count < old.count {
+            UIApplication.shared.sendAction(
+              #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+          }
+        #endif
       }
       .onChange(of: overview) { _, _ in
         // Keep the page in front centred while the cards zoom.
@@ -82,6 +94,11 @@ struct ChatPanePager<Page: View>: View {
       }
     }
     .overlay(alignment: .trailing) { hint }
+    #if os(iOS)
+      .overlay(alignment: .bottom) { handle }
+      .onReceive(KeyboardNotes.shows) { _ in keyboardUp = true }
+      .onReceive(KeyboardNotes.hides) { _ in keyboardUp = false }
+    #endif
     #if DEBUG
       .task {
         // `--pane-hint` shows the one-time hint on every launch, for screenshots.
@@ -157,6 +174,8 @@ struct ChatPanePager<Page: View>: View {
     // As a card, the page draws a little inside its edges so its content gets a margin.
     let inset = picker ? 1 : 1 - 0.07 * progress
     return self.page(page)
+      // Clear of the page handle, so a chat's composer or a list's last row sits above it.
+      .safeAreaPadding(.bottom, handleSpace)
       .frame(width: size.width, height: size.height)
       .scaleEffect(inset)
       .background(fill)
@@ -266,6 +285,48 @@ struct ChatPanePager<Page: View>: View {
     }
   }
 
+  // MARK: Handle
+
+  /// iPhone pages carry the handle; iPad and Mac zoom out with the header dots or a pinch.
+  private var showsHandle: Bool {
+    #if os(iOS)
+      return sizeClass == .compact && !store.deck(chatID).pages.isEmpty
+    #else
+      return false
+    #endif
+  }
+
+  private var handleSpace: CGFloat {
+    #if os(iOS)
+      return showsHandle && !keyboardUp ? PaneHandle.height : 0
+    #else
+      return 0
+    #endif
+  }
+
+  #if os(iOS)
+    @ViewBuilder private var handle: some View {
+      if showsHandle && !keyboardUp {
+        let deck = store.deck(chatID)
+        let overview = store.isOverview(chatID)
+        PaneHandle(
+          count: deck.pageIDs.count, index: deck.focusIndex,
+          // About 250 points of travel brings the cards to their overview size.
+          dragged: { distance in if !overview { magnification = 1 - distance / 720 } },
+          released: { opens in if !overview { endPinch(opens ? 0.5 : 1, overview: false) } },
+          // Over the cards, a tap brings the page in front back.
+          tapped: {
+            withAnimation(
+              reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.42, bounce: 0.12)
+            ) { store.setOverview(chatID, !overview) }
+          }
+        )
+        .opacity(magnification.map { max(0, ($0 - 0.85) / 0.15) } ?? 1)
+        .transition(.opacity)
+      }
+    }
+  #endif
+
   // MARK: Hint
 
   /// An edge cue: two right-aligned lines beside a thin handle at the screen's edge, over a
@@ -322,6 +383,18 @@ private struct PaneEdgeHint: View {
 
 /// Two-finger pinch over the pages. On iPhone and iPad it is a UIKit pinch that recognises
 /// alongside the scroll views inside, so the transcript and lists keep scrolling.
+#if os(iOS)
+  /// The keyboard coming and going, for the pane handle.
+  private enum KeyboardNotes {
+    static var shows: NotificationCenter.Publisher {
+      NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)
+    }
+    static var hides: NotificationCenter.Publisher {
+      NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)
+    }
+  }
+#endif
+
 private struct PinchToZoomOut: ViewModifier {
   let changed: (CGFloat) -> Void
   let ended: (CGFloat?) -> Void
