@@ -8310,9 +8310,17 @@ mod publication_eviction_tests {
         .await
         .unwrap();
         assert!(lock(&handle.chat2).as_ref().unwrap().stats().pending_pushes > 0);
-        // Keep the stopped client offline: its durable outbox would otherwise
-        // let the scheduler readmit it while this fixture exercises eviction.
+        // Disconnect prevents future joins, but a scheduler pass may already
+        // have crossed that check. Use the host's worker-retirement barrier
+        // before stop_sync so no in-flight pass can readmit the stopped client.
+        // Keep the handles map intact: shutdown_workers would clear the cache
+        // whose LRU eviction and durable outbox replay this fixture exercises.
         host.inner.edge_disconnected.store(true, Ordering::Release);
+        host.inner.shutdown.cancel();
+        host.inner.tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(5), host.inner.tasks.wait())
+            .await
+            .expect("host workers retire before stopping the eviction target");
         // Retain newer handles so eviction pressure survives transient worker
         // references to the oldest document instead of evicting a newer one.
         let mut other_handles = Vec::new();
@@ -8321,6 +8329,7 @@ mod publication_eviction_tests {
         }
 
         host.stop_sync(&handle).await;
+        assert!(!handle.sync_started.load(Ordering::Acquire));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             // stop_sync cancels workers; their handle/doc references release
             // asynchronously. Only the cache and this caller should remain.
