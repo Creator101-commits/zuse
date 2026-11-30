@@ -11191,9 +11191,8 @@ impl Composer {
                                 // and the picker has no base. That must NOT
                                 // silently drop the isolation the user picked
                                 // (2026-08-19: "New worktree" ran in the main
-                                // checkout): default to HEAD, which git — any
-                                // host version — resolves as the repo's
-                                // current checkout state.
+                                // checkout). An implicit HEAD base asks the
+                                // engine to resolve the remote default branch.
                                 let base =
                                     base.clone().unwrap_or_else(|| "HEAD".to_string());
                                 run_worktree = Some(zuse_protocol::WorktreeSpec {

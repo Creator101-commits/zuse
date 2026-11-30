@@ -6582,15 +6582,55 @@ impl DocHost {
                 // `take()` resolves the request before dispatch, so the journal
                 // and steer→new-turn fallbacks reuse the created path instead of
                 // minting another checkout.
-                let worktree_spec = request.worktree.take();
+                let worktree_spec = match request.worktree.take() {
+                    Some(spec) => Some(spec),
+                    None => self.unresolved_worktree_spec(handle, entry)?,
+                };
                 let fresh_worktree = match &worktree_spec {
                     Some(spec) => {
                         let (cwd, fresh) =
-                            self.materialize_worktree(&entry.id, chat_id, spec).await?;
+                            match self.materialize_worktree(&entry.id, chat_id, spec).await {
+                                Ok(materialized) => materialized,
+                                Err(error) => {
+                                    if spec.space_id.is_some()
+                                        && let Some((project_actions, _)) =
+                                            self.inner.project_action_runtime.get()
+                                    {
+                                        project_actions.complete_setup_handoff(
+                                            &entry.id,
+                                            chat_id,
+                                            ProjectActionSetupHandoff {
+                                                setup_action: None,
+                                                setup_error: Some(error.to_string()),
+                                            },
+                                        );
+                                    }
+                                    return Ok((
+                                        SessionCommandStatus::Rejected,
+                                        Some(error.to_string()),
+                                    ));
+                                }
+                            };
                         request.cwd = cwd;
                         fresh
                     }
-                    None => None,
+                    None => {
+                        // A send queued before materialization still names the
+                        // repository. Follow the chat's established worktree;
+                        // an explicit move back to the repository has no linked
+                        // cwd here and keeps the user's chosen checkout.
+                        if let Some(ws) = self.workspace()
+                            && let Some(chat) = ws.chat(chat_id)?
+                            && let Some(cwd) = chat.cwd
+                            && crate::workspace_host::linked_worktree_root(Path::new(&cwd))
+                                .is_some_and(|root| {
+                                    same_file::is_same_file(&root, &request.cwd).unwrap_or(false)
+                                })
+                        {
+                            request.cwd = cwd;
+                        }
+                        None
+                    }
                 };
                 // Claim-on-first-command: a run for a chat with no workspace row
                 // creates the row under our device id (we are about to host it).
@@ -7043,6 +7083,55 @@ impl DocHost {
         sessions
             .dispatch(chat_id, harness, request, message_id)
             .await
+    }
+
+    /// A rejected first send must not turn a later ordinary send into a run
+    /// in the repository. Recover its isolation directive from the durable
+    /// ledger, including after restart, until a run succeeds or the chat moves.
+    fn unresolved_worktree_spec(
+        &self,
+        handle: &Arc<ChatDocHandle>,
+        entry: &SessionCommandEntry,
+    ) -> Result<Option<zuse_protocol::WorktreeSpec>, EngineError> {
+        let commands = handle.doc.read_commands()?;
+        let Some(at) = commands.iter().position(|command| command.id == entry.id) else {
+            return Ok(None);
+        };
+        for command in commands[..at].iter().rev() {
+            let SessionCommandPayload::Run { request, .. } = &command.payload else {
+                continue;
+            };
+            // Cancelled-by-Stop runs are Applied too, but never dispatch and
+            // therefore cannot discharge an earlier isolation requirement.
+            if command.status == SessionCommandStatus::Applied && command.resolution.is_none() {
+                return Ok(None);
+            }
+            let Some(spec) = &request.worktree else {
+                continue;
+            };
+            if !matches!(
+                command.status,
+                SessionCommandStatus::Rejected | SessionCommandStatus::Pending
+            ) {
+                continue;
+            }
+            if let Some(ws) = self.workspace()
+                && let Some(chat) = ws.chat(&handle.chat_id)?
+                && let Some(cwd) = chat.cwd
+            {
+                let cwd = Path::new(&cwd);
+                let repo = Path::new(&spec.repo_path);
+                let in_repo = cwd == repo || same_file::is_same_file(cwd, repo).unwrap_or(false);
+                let in_worktree = crate::workspace_host::linked_worktree_root(cwd)
+                    .is_some_and(|root| same_file::is_same_file(root, repo).unwrap_or(false));
+                if !in_repo && !in_worktree {
+                    // The user explicitly selected a different checkout.
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(spec.clone()));
+        }
+        Ok(None)
     }
 
     async fn materialize_worktree(
