@@ -1258,11 +1258,11 @@ mod pinned_session_tests {
             }
         }
 
+        cx.update(|cx| crate::motion::set_reduced_motion(cx, reduced_motion));
         let dir = tempfile::tempdir().unwrap();
         let window = pin_test_shell(cx, dir.path());
         let shell = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         shell.update(cx, |shell, cx| {
-            shell.reduced_motion = reduced_motion;
             shell.settings.sidebar_organization = SidebarOrganization::ByProject;
             shell.settings.sidebar_project_density = SidebarDensity::Compact;
             shell.state.update(cx, |state, _| {
