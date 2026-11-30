@@ -68,6 +68,26 @@ import ZuseCore
     }
   }
 
+  /// A round button over the bottom of the chat, shown while scrolled back.
+  private struct ScrollToLatestButton: View {
+    let action: () -> Void
+    var body: some View {
+      Button(action: action) {
+        Image(systemName: "arrow.down")
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(.primary)
+          .frame(width: 40, height: 40)
+          .background(.regularMaterial, in: Circle())
+          .overlay(Circle().strokeBorder(Color.primary.opacity(0.08)))
+          .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+      }
+      .buttonStyle(.plain)
+      .contentShape(Circle())
+      .accessibilityLabel("Scroll to latest message")
+      .accessibilityIdentifier("scroll-to-latest")
+    }
+  }
+
   private struct TranscriptScroll: View {
     let sessionID: String
     let items: [TimelineItem]
@@ -82,6 +102,9 @@ import ZuseCore
     @State private var following = !TranscriptPreviewFlags.startAtTop
     /// Whether the reader's finger or a fling is moving the list.
     @State private var scrolling = false
+    /// Whether the latest message was in view when the reader's last scroll came to rest; away
+    /// from it, a button brings it back.
+    @State private var atLatest = true
 
     var body: some View {
       ScrollView {
@@ -113,6 +136,7 @@ import ZuseCore
         guard pastEnd, !scrolling else { return }
         TranscriptLog.note("past end at rest with \(items.count) rows; returning to the latest")
         following = true
+        atLatest = true
         scrollToEnd()
       }
       .onScrollPhaseChange { old, phase, context in
@@ -121,7 +145,10 @@ import ZuseCore
           following = false
         } else if phase == .idle, old == .interacting || old == .decelerating {
           // Only the reader's own scrolling decides; the scroll view's settling never does.
+          // Checked when a scroll comes to rest rather than every frame, which a streaming
+          // reply would turn into a redraw per frame.
           following = Self.isAtLatest(context.geometry)
+          withAnimation(.easeOut(duration: 0.2)) { atLatest = following }
         }
       }
       // While following, new content and a resized composer bring the end into view exactly.
@@ -129,18 +156,23 @@ import ZuseCore
       .onChange(of: items.count) { old, new in
         // A chat that empties while open shows nothing; note it to tell that from a scroll.
         if old > 0, new == 0 { TranscriptLog.note("rows went from \(old) to none") }
+        // A chat whose history arrives after it opened (from the computer, or a reconnect's
+        // catch-up) lands on its latest message once the new rows have measured.
+        if old == 0 || new - old > 3 { settleAtEnd() }
       }
       .onChange(of: bottomInset) { followLatest() }
       .accessibilityIdentifier("chat-transcript")
-      .task {
-        // Opening, rows measure and the composer settles after the first layout; the end is set
-        // again once they have, without hiding the list.
-        for delay in [100, 400] {
-          try? await Task.sleep(for: .milliseconds(delay))
-          if Task.isCancelled { return }
-          followLatest()
+      .overlay(alignment: .bottom) {
+        // Only once the reader has scrolled away: while following, a growing reply can be
+        // briefly short of the end without needing the button.
+        if !following && !atLatest && !items.isEmpty {
+          ScrollToLatestButton { jumpToLatest() }
+            .padding(.bottom, bottomInset + 10)
+            .transition(.opacity.combined(with: .scale(scale: 0.85)))
         }
       }
+      // Opening, rows measure and the composer settles after the first layout.
+      .task { settleAtEnd() }
     }
 
     private func followLatest() {
@@ -154,6 +186,25 @@ import ZuseCore
         try? await Task.sleep(for: .milliseconds(50))
         if following { scrollToEnd() }
       }
+    }
+    /// Sets the end again over the next ~0.7 s while rows replace their estimated heights with
+    /// measured ones, so a chat lands exactly on its latest message rather than near it.
+    private func settleAtEnd() {
+      guard following, !TranscriptPreviewFlags.startAtTop else { return }
+      scrollToEnd()
+      Task { @MainActor in
+        for delay in [30, 60, 100, 150, 150, 200] {
+          try? await Task.sleep(for: .milliseconds(delay))
+          guard following else { return }
+          scrollToEnd()
+        }
+      }
+    }
+    /// The button: back to the latest message, following it again.
+    private func jumpToLatest() {
+      following = true
+      withAnimation(.easeOut(duration: 0.2)) { atLatest = true }
+      settleAtEnd()
     }
     private func scrollToEnd() {
       var quiet = Transaction()
