@@ -18,7 +18,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use tokio::sync::mpsc;
 
-use zuse_doc::{MessageStatus, SessionCommandPayload};
+use zuse_doc::{MessageStatus, SessionCommandPayload, SessionCommandStatus};
 use zuse_engine::{EngineCore, HarnessRegistry};
 use zuse_protocol::{
     AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
@@ -833,11 +833,15 @@ async fn send_now_keeps_the_runtime_and_stop_tears_it_down() {
 
 /// Stop pressed right after Send: controls bypass the prompt drain, and the
 /// Stop used to run before the send had dispatched — it found no turn, did
-/// nothing, and the turn then ran in full.
+/// nothing, and the turn then ran in full. Now the turn stops either way: it
+/// starts and is torn down, or, when the send is still on its way once the
+/// Stop stops waiting for it (a loaded CI runner), the send is cancelled and
+/// never runs.
 #[tokio::test]
 async fn a_stop_right_after_send_stops_that_turn() {
     let rig = rig();
-    rig.core
+    let send = rig
+        .core
         .doc_host
         .queue_command(
             CHAT,
@@ -847,21 +851,39 @@ async fn a_stop_right_after_send_stops_that_turn() {
             },
         )
         .unwrap();
-    rig.core
+    let stop = rig
+        .core
         .doc_host
         .queue_command(CHAT, SessionCommandPayload::Interrupt {})
         .unwrap();
+    let handle = rig.core.doc_host.open(CHAT).unwrap();
     wait_for(
-        || rig.ledger.kills.load(Ordering::SeqCst) == 1,
-        "the Stop to tear the turn down",
+        || {
+            let commands = handle.doc().read_commands().unwrap();
+            [&send, &stop].iter().all(|id| {
+                commands
+                    .iter()
+                    .any(|c| &&c.id == id && c.status != SessionCommandStatus::Pending)
+            })
+        },
+        "the send and the Stop to be handled",
     )
     .await;
+    // A dispatched send marks the chat working before it returns, so idle
+    // here means its turn has ended, not that it is still to start.
     wait_for(
         || status(&rig.core) == Some(SessionStatus::Idle),
         "the stopped chat to settle",
     )
     .await;
-    assert_eq!(rig.ledger.prompts.lock().unwrap().len(), 1);
+    let spawns = rig.ledger.spawns.load(Ordering::SeqCst);
+    assert!(spawns <= 1, "one process at most");
+    wait_for(
+        || rig.ledger.kills.load(Ordering::SeqCst) == spawns,
+        "a turn that started to be torn down",
+    )
+    .await;
+    assert_eq!(rig.ledger.prompts.lock().unwrap().len(), spawns);
     rig.core.sessions.shutdown().await;
 }
 

@@ -14686,6 +14686,7 @@ version = "0.27.13"
 dependencies = [
  "base64 0.22.1",
  "sha2 0.10.9",
+ "zuse-protocol",
 ]
 
 [[package]]
