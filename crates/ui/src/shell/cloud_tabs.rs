@@ -37,6 +37,8 @@ pub(super) struct CloudTabs {
     /// opens it again as it was); one with tabs added keeps them.
     views: Vec<Entity<CloudConversation>>,
     scope: Option<(String, Option<String>)>,
+    /// Last selected conversation in each retained chat. Cleared with the account scope.
+    last_selected: std::collections::HashMap<String, String>,
     /// The cloud new-chat canvas, in front when no chat is.
     canvas: Option<CloudDraft>,
     /// Canvases whose new chat is still being created, set aside.
@@ -66,6 +68,18 @@ impl CloudTabs {
                 && current.workspace == target.workspace
                 && current.initial_session == target.initial_session
         })
+    }
+    /// Return to the conversation last used in this chat, or an open sibling
+    /// if that conversation has since been closed.
+    pub(super) fn preferred_chat_tab(&self, workspace: &str, cx: &App) -> Option<usize> {
+        let tabs = self.chat_tabs(workspace, cx);
+        tabs.iter()
+            .copied()
+            .find(|&index| {
+                self.last_selected.get(workspace)
+                    == Some(&self.views[index].read(cx).target.initial_session)
+            })
+            .or_else(|| tabs.first().copied())
     }
     pub(super) fn composer_for_session(&self, key: &str, cx: &App) -> Option<Entity<Composer>> {
         self.views.iter().find_map(|view| {
@@ -98,6 +112,9 @@ impl CloudTabs {
         }
         self.views.retain(|view| {
             let workspace = &view.read(cx).target.workspace;
+            workspace == opening || counts.get(workspace).copied().unwrap_or_default() > 1
+        });
+        self.last_selected.retain(|workspace, _| {
             workspace == opening || counts.get(workspace).copied().unwrap_or_default() > 1
         });
     }
@@ -399,6 +416,9 @@ impl Shell {
         if self.cloud_tabs.retained_index(&target, cx).is_none() {
             self.cloud_tabs.views.push(view.clone());
         }
+        self.cloud_tabs
+            .last_selected
+            .insert(target.workspace, target.initial_session);
     }
     /// Open a new conversation on `origin`'s computer as the active tab at
     /// once, from local state: it is the same running computer, so nothing
@@ -561,6 +581,12 @@ impl Shell {
             }
         }
         self.stash_cloud_canvas(cx);
+        let target = &view.read(cx).target;
+        self.cloud_tabs
+            .forget_single_tab_chats(&target.workspace, cx);
+        self.cloud_tabs
+            .last_selected
+            .insert(target.workspace.clone(), target.initial_session.clone());
         self.cloud_conversation_events = None;
         self.cloud_transcript_events = None;
         self.cloud_conversation = Some(view.clone());
@@ -1870,6 +1896,7 @@ mod tests {
                 );
                 assert!(shell.render_cloud_tabs(cx).is_some());
                 assert_eq!(strip(shell, cx), vec!["session1".to_owned(), added.clone()]);
+                shell.select_cloud_tab(1, cx);
                 // Another chat shows only its own tabs, never a draft, and
                 // its plus stays on its own computer.
                 let second = crate::state::CloudTarget {
@@ -1897,14 +1924,29 @@ mod tests {
                         .workspace,
                     "task2"
                 );
-                // Back to the first chat: its two tabs, nothing of the other.
-                shell.open_cloud_conversation(
-                    target.clone(),
-                    json!({"workspaceId":"task1","projectId":"p"}),
-                    json!({}),
-                    cx,
-                );
-                assert_eq!(strip(shell, cx), vec!["session1".to_owned(), added]);
+                // Sidebar navigation returns to the last selected tab of
+                // each chat, including a repeated click on the active row.
+                shell.open_cloud_sidebar_row("cloud:task1", cx);
+                assert_eq!(shell.active_chat, added);
+                shell.open_cloud_sidebar_row("cloud:task1", cx);
+                assert_eq!(shell.active_chat, added);
+                assert_eq!(strip(shell, cx), vec!["session1".to_owned(), added.clone()]);
+                shell.open_cloud_sidebar_row("cloud:task2", cx);
+                assert_eq!(shell.active_chat, second_tabs[1]);
+                shell.open_cloud_sidebar_row("cloud:task1", cx);
+                // Explicit selection still opens the requested tab and
+                // becomes the next sidebar destination.
+                shell.select_cloud_tab(0, cx);
+                shell.open_cloud_sidebar_row("cloud:task2", cx);
+                shell.open_cloud_sidebar_row("cloud:task1", cx);
+                assert_eq!(shell.active_chat, "session1");
+                // Closing the active tab remembers its surviving neighbour.
+                shell.select_cloud_tab(1, cx);
+                shell.close_cloud_tab(1, cx);
+                shell.open_cloud_sidebar_row("cloud:task2", cx);
+                shell.open_cloud_sidebar_row("cloud:task1", cx);
+                assert_eq!(shell.active_chat, "session1");
+                shell.restore_cloud_conversation(added, cx);
                 shell.open_cloud_conversation(
                     second,
                     json!({"workspaceId":"task2","projectId":"p"}),
@@ -1956,6 +1998,8 @@ mod tests {
                     shell.cloud_tabs.views.is_empty(),
                     "another account must never see retained titles"
                 );
+                assert!(shell.cloud_tabs.last_selected.is_empty());
+                assert!(shell.cloud_tabs.preferred_chat_tab("task1", cx).is_none());
                 assert!(
                     shell.cloud_conversation.is_none(),
                     "foreign active view is dropped synchronously"

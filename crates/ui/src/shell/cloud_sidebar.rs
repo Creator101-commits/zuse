@@ -223,6 +223,11 @@ impl Shell {
             self.select_cloud_launch(key, cx);
             return;
         }
+        self.sync_cloud_tab_scope(cx);
+        if let Some(index) = self.cloud_tabs.preferred_chat_tab(workspace, cx) {
+            self.select_cloud_tab(index, cx);
+            return;
+        }
         let row = self
             .state
             .read(cx)
