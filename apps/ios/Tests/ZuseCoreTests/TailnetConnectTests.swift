@@ -37,7 +37,8 @@ import Testing
 
   @Test func hostInfoMustComeFromZuseTakingRequests() throws {
     let base = try TailnetConnect.baseURL("whizzy")
-    let good = Data(#"{"v":1,"service":"zuse","name":"whizzy","deviceId":"d1","requests":true}"#.utf8)
+    let good = Data(
+      #"{"v":1,"service":"zuse","name":"whizzy","deviceId":"d1","requests":true}"#.utf8)
     let info = try TailnetConnect.decodeHost(good, status: 200, base: base)
     #expect(info.name == "whizzy")
     #expect(info.deviceId == "d1")
@@ -90,13 +91,16 @@ import Testing
   }
 
   @Test func statusRepliesDecode() throws {
-    #expect(try TailnetConnect.decodeStatus(Data(#"{"status":"pending"}"#.utf8), status: 200) == .pending)
+    #expect(
+      try TailnetConnect.decodeStatus(Data(#"{"status":"pending"}"#.utf8), status: 200) == .pending)
     #expect(
       try TailnetConnect.decodeStatus(
         Data(#"{"status":"approved","link":"http://h/#pair=x"}"#.utf8), status: 200)
         == .approved(link: "http://h/#pair=x"))
-    #expect(try TailnetConnect.decodeStatus(Data(#"{"status":"denied"}"#.utf8), status: 200) == .denied)
-    #expect(try TailnetConnect.decodeStatus(Data(#"{"status":"expired"}"#.utf8), status: 404) == .expired)
+    #expect(
+      try TailnetConnect.decodeStatus(Data(#"{"status":"denied"}"#.utf8), status: 200) == .denied)
+    #expect(
+      try TailnetConnect.decodeStatus(Data(#"{"status":"expired"}"#.utf8), status: 404) == .expired)
     #expect(try TailnetConnect.decodeStatus(Data(), status: 404) == .expired)
     #expect(throws: ClientError.self) {
       try TailnetConnect.decodeStatus(Data(#"{"status":"approved"}"#.utf8), status: 200)
