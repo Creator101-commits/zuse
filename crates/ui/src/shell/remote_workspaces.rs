@@ -36,6 +36,104 @@ pub(super) struct Workspace {
 }
 
 impl Shell {
+    /// Publish the same verified computer identities to every new-chat picker.
+    pub(super) fn sync_computer_choices(&self, cx: &mut Context<Self>) {
+        if self.sidebar_owner.is_some() {
+            return;
+        }
+        let computers: Vec<_> = self
+            .computer_sources(cx)
+            .into_iter()
+            .filter_map(|source| {
+                let state = source.state.read(cx);
+                let device = state.local_device_id.as_ref()?;
+                if self
+                    .remote_workspaces
+                    .iter()
+                    .any(|w| w.key == source.key && w.removed)
+                {
+                    return None;
+                }
+                Some(crate::pickers::ComputerChoice {
+                    key: source.key.clone(),
+                    device_id: device.clone(),
+                    label: if source.key == "local" {
+                        "This computer".into()
+                    } else {
+                        state
+                            .device_name(device)
+                            .unwrap_or(&source.label)
+                            .to_owned()
+                    },
+                    online: matches!(state.connection, ConnectionStatus::Ready),
+                })
+            })
+            .collect();
+        let pickers = std::iter::once(self.composer.read(cx).pickers().clone())
+            .chain(
+                self.remote_workspaces
+                    .iter()
+                    .map(|workspace| workspace.shell.read(cx).composer.read(cx).pickers().clone()),
+            )
+            .collect::<Vec<_>>();
+        for picker in pickers {
+            picker.update(cx, |picker, cx| picker.set_computers(computers.clone(), cx));
+        }
+    }
+
+    pub(super) fn open_computer_canvas(
+        &mut self,
+        key: String,
+        project: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(owner) = self.sidebar_owner.clone() {
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |owner, cx| owner.open_computer_canvas(key, project, cx));
+            });
+            return;
+        }
+        if key == "local" {
+            if self.start_computer_canvas(project, cx) {
+                self.active_remote_workspace = None;
+            }
+        } else if let Some(index) = self
+            .remote_workspaces
+            .iter()
+            .position(|w| w.key == key && !w.removed)
+        {
+            let shell = self.remote_workspaces[index].shell.clone();
+            if shell.update(cx, |shell, cx| shell.start_computer_canvas(project, cx)) {
+                self.active_remote_workspace = Some(index);
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_computer_canvas(&mut self, project: Option<String>, cx: &mut Context<Self>) -> bool {
+        if !self.cloud_tab_navigation_ready(cx) {
+            return false;
+        }
+        let space = {
+            let state = self.state.read(cx);
+            state
+                .spaces
+                .iter()
+                .find(|space| {
+                    Some(space.device_id.as_str()) == state.local_device_id.as_deref()
+                        && project.as_deref() == Some(shared_project_key(space).as_str())
+                })
+                .map(|space| space.id.clone())
+        };
+        // Reset the owning engine's surface, then apply the explicit computer
+        // destination after restored canvas/sidebar defaults have been read.
+        let pickers = self.composer.read(cx).pickers().clone();
+        pickers.update(cx, |pickers, cx| pickers.leave_cloud_canvas(cx));
+        self.reset_new_session_canvas(space.clone(), cx);
+        pickers.update(cx, |pickers, cx| pickers.select_computer_canvas(space, cx));
+        true
+    }
+
     pub(super) fn computer_sources(&self, cx: &App) -> Vec<ComputerSource> {
         if let Some(owner) = self
             .sidebar_owner
@@ -1162,6 +1260,139 @@ mod tests {
             })).unwrap()];
             cx.notify();
         });
+    }
+
+    #[gpui::test]
+    fn computer_picker_opens_a_new_canvas_on_the_owning_engine(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            settings::init(settings::UiSettings::default(), dir.path(), cx);
+            crate::history::init(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                cx,
+            );
+            gpui_base::init(cx);
+            cx.set_global(Theme::default());
+            crate::app_menus::init(cx);
+        });
+        let window = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            Shell::new(
+                state,
+                EngineBootConfig {
+                    target: None,
+                    data_dir: dir.path().into(),
+                    ipc_port: 0,
+                    edge_url: "http://127.0.0.1:1".into(),
+                    edge_token: None,
+                    org_id: None,
+                    workos_client_id: None,
+                    default_harness: zuse_protocol::HarnessId::Mock,
+                },
+                cx,
+            )
+        });
+        window
+            .update(cx, |root, _, cx| {
+                seed_computer(root, "local", cx);
+                root.state.update(cx, |state, cx| {
+                    state.spaces[0].remote_repository = Some("github.com/example/project".into());
+                    state.select_space(Some("project".into()), cx);
+                });
+                root.composer.update(cx, |composer, cx| {
+                    composer.suggest_prompt("Keep my local draft", cx)
+                });
+                let owner = cx.entity().downgrade();
+                let boot = root.boot.clone();
+                let remote = cx.new(|cx| {
+                    let state = cx.new(|_| AppState::new());
+                    let mut shell = Shell::new(state, boot, cx);
+                    shell.sidebar_owner = Some(owner);
+                    seed_computer(&mut shell, "studio", cx);
+                    shell.state.update(cx, |state, cx| {
+                        state.spaces[0].remote_repository =
+                            Some("github.com/example/project".into());
+                        state.select_chat(Some("studio-chat".into()), cx);
+                    });
+                    shell
+                });
+                let observation = cx.observe(&remote, |_, _, cx| cx.notify());
+                root.remote_workspaces.push(Workspace {
+                    key: "paired-studio".into(),
+                    label: "Studio".into(),
+                    collapsed: false,
+                    removed: false,
+                    shell: remote,
+                    _observation: observation,
+                });
+                root.sync_computer_choices(cx);
+                let picker = root.composer.read(cx).pickers().clone();
+                picker.update(cx, |_, cx| {
+                    cx.emit(crate::pickers::ComputerPicked("paired-studio".into()))
+                });
+            })
+            .unwrap();
+        window
+            .update(cx, |root, _, cx| {
+                assert_eq!(root.active_remote_workspace, Some(0));
+                assert!(root.composer.read(cx).has_draft(cx));
+                let remote = root.remote_workspaces[0].shell.clone();
+                remote.read_with(cx, |remote, cx| {
+                    let state = remote.state.read(cx);
+                    assert!(
+                        state.selected_chat.is_none(),
+                        "selecting a computer must open a fresh chat"
+                    );
+                    assert_eq!(state.effective_device_id().as_deref(), Some("studio"));
+                    assert_eq!(state.selected_space.as_deref(), Some("project"));
+                    assert_eq!(state.chats.len(), 1, "existing chats stay intact");
+                    assert!(state.cloud_project.is_none());
+                });
+                // With no matching checkout, never reuse a coincidentally equal
+                // space ID from another engine. An empty computer is still usable.
+                remote.update(cx, |remote, cx| {
+                    remote.state.update(cx, |state, cx| {
+                        state.spaces[0].remote_repository = None;
+                        state.chats.clear();
+                        cx.notify();
+                    });
+                });
+                root.open_computer_canvas(
+                    "paired-studio".into(),
+                    Some("remote:github.com/example/project".into()),
+                    cx,
+                );
+                remote.read_with(cx, |remote, cx| {
+                    let state = remote.state.read(cx);
+                    assert!(state.selected_space.is_none());
+                    assert!(state.selected_chat.is_none());
+                    assert_eq!(state.effective_device_id().as_deref(), Some("studio"));
+                });
+                // The remote picker's event returns to the local engine through
+                // the shared owner, rather than changing a remote targetDeviceId.
+                remote.update(cx, |remote, cx| {
+                    let picker = remote.composer.read(cx).pickers().clone();
+                    picker.update(cx, |_, cx| {
+                        cx.emit(crate::pickers::ComputerPicked("local".into()))
+                    });
+                });
+            })
+            .unwrap();
+        window
+            .update(cx, |root, _, cx| {
+                assert_eq!(root.active_remote_workspace, None);
+                assert_eq!(
+                    root.state.read(cx).effective_device_id().as_deref(),
+                    Some("local")
+                );
+                assert!(root.state.read(cx).selected_chat.is_none());
+                assert!(root.composer.read(cx).has_draft(cx));
+                assert_eq!(root.state.read(cx).chats.len(), 1);
+            })
+            .unwrap();
     }
 
     #[gpui::test]

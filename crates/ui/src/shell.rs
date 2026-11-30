@@ -2761,6 +2761,7 @@ pub struct Shell {
     clock: ClockRedraw,
     _state_observation: Subscription,
     _composer_events: Subscription,
+    _computer_picker_events: Subscription,
     /// The primary transcript's spawn-chip events (subagent tabs).
     _transcript_events: Subscription,
     _transcript_invalidation: Subscription,
@@ -2900,6 +2901,18 @@ impl Shell {
         transcript.update(cx, |transcript, _| {
             transcript.set_workspace_link_handler(links)
         });
+        let computer_picker = composer.read(cx).pickers().clone();
+        let computer_picker_events = cx.subscribe(
+            &computer_picker,
+            |this: &mut Shell, _, event: &crate::pickers::ComputerPicked, cx| {
+                let project = this
+                    .state
+                    .read(cx)
+                    .selected_space_row()
+                    .map(remote_workspaces::shared_project_key);
+                this.open_computer_canvas(event.0.clone(), project, cx);
+            },
+        );
         // Every send glides the prompt to the viewport top and reserves the
         // reply's space below it (notes-app parity).
         let composer_events = cx.subscribe(&composer, {
@@ -3396,6 +3409,7 @@ impl Shell {
             clock: ClockRedraw::default(),
             _state_observation: observation,
             _composer_events: composer_events,
+            _computer_picker_events: computer_picker_events,
             _transcript_events: transcript_events,
             _transcript_invalidation: transcript_invalidation,
         }
@@ -16348,6 +16362,7 @@ impl Render for Shell {
         self.pull_settings(cx);
         self.restore_computers(cx);
         self.reconcile_computer_identities(cx);
+        self.sync_computer_choices(cx);
         self.persist_computers(cx);
         if let Some(index) = self.active_remote_workspace {
             let remote = self.remote_workspaces[index].shell.clone();
