@@ -29,4 +29,5 @@ let package = Package(name: "ZusePortableChecks", platforms: [.macOS(.v15)], dep
   .testTarget(name: "ZuseCoreTests", dependencies: ["ZuseCore"])
 ])
 MANIFEST
-swift test --jobs "${ZUSE_SWIFT_JOBS:-4}" --package-path "$portable_dir"
+# Timer and subprocess regressions need isolation from other suites on small CI runners.
+swift test --no-parallel --jobs "${ZUSE_SWIFT_JOBS:-4}" --package-path "$portable_dir"
