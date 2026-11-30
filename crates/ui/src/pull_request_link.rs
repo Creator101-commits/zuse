@@ -23,7 +23,7 @@ pub(crate) struct PullRequestLinkControl {
     connected: bool,
     busy: bool,
     /// The settings menu listing what reaches the linked chat.
-    policy_open: bool,
+    policy_menu: crate::popover::Popup<()>,
     error: Option<String>,
     _watch: Option<Task<()>>,
     action: Option<Task<()>>,
@@ -137,7 +137,7 @@ impl PullRequestLinkControl {
             owned: Vec::new(),
             connected: false,
             busy: false,
-            policy_open: false,
+            policy_menu: Default::default(),
             error: None,
             _watch: None,
             action: None,
@@ -198,6 +198,13 @@ impl PullRequestLinkControl {
                 delay = (delay * 2).min(60);
             }
         }));
+    }
+
+    fn close_policy_menu(&mut self, cx: &mut Context<Self>) {
+        if self.policy_menu.begin_close() {
+            crate::popover::reap_popup(cx, |control: &mut Self| &mut control.policy_menu);
+        }
+        cx.notify();
     }
 
     fn owner(&self) -> Option<&OwnedPullRequest> {
@@ -346,7 +353,7 @@ impl Render for PullRequestLinkControl {
                             );
                         }))
                 });
-            let menu = self.policy_open.then(|| {
+            let menu = self.policy_menu.is_open().then(|| {
                 gpui::deferred(
                     crate::popover::popover_card(&theme)
                         .id("pr-link-policy-menu")
@@ -361,8 +368,7 @@ impl Render for PullRequestLinkControl {
                         .bg(crate::popover::surface_bg(&theme))
                         .occlude()
                         .on_mouse_down_out(cx.listener(|control, _, _, cx| {
-                            control.policy_open = false;
-                            cx.notify();
+                            control.close_policy_menu(cx);
                         }))
                         .children(rows),
                 )
@@ -389,11 +395,22 @@ impl Render for PullRequestLinkControl {
                                 .size(px(14.0))
                                 .text_color(theme.text_muted),
                         )
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|control, _, _, cx| {
+                                cx.stop_propagation();
+                                control.policy_menu.note_trigger_press();
+                            }),
+                        )
                         .on_click(cx.listener(|control, _, _, cx| {
                             cx.stop_propagation();
-                            control.policy_open = !control.policy_open;
-                            cx.notify();
+                            // A press that found the menu open dismissed it; stay closed.
+                            if control.policy_menu.take_press_was_open() {
+                                control.close_policy_menu(cx);
+                            } else {
+                                control.policy_menu.open(());
+                                cx.notify();
+                            }
                         })),
                 )
                 .children(menu)
