@@ -44,6 +44,24 @@ codex_start() {
   esac
 }
 
+# Start the cloud Desktop's display headlessly, then stop it, in a throwaway
+# HOME so no desktop state is left behind. Prints the start time in ms, or -1
+# when the monitor is missing or doesn't start and stop.
+desktop_check() {
+  local monitor=/usr/local/bin/zuse-monitor home t ms
+  [ -x "$monitor" ] || { echo -1; return; }
+  home=$(as_task mktemp -d /tmp/zuse-desktop-check.XXXXXX 2>/dev/null) || { echo -1; return; }
+  t=$(now)
+  if as_task env HOME="$home" timeout 60 "$monitor" start >/dev/null 2>&1; then
+    ms=$(( $(now) - t ))
+  else
+    ms=-1
+  fi
+  as_task env HOME="$home" timeout 20 "$monitor" stop >/dev/null 2>&1 || ms=-1
+  as_task rm -rf "$home" >/dev/null 2>&1
+  echo "$ms"
+}
+
 case "$mode" in
 fresh)
   runtime_sha=$(sha256sum "$RUNTIME" 2>/dev/null | cut -d' ' -f1)
@@ -59,9 +77,10 @@ fresh)
   # Node.js LTS with its package tools, as the task user sees them.
   node_ok=$(ok as_task sh -c 'node --version && npm --version && npx --version && corepack --version')
   node_version=$(as_task node --version 2>/dev/null | tr -cd 'v0-9.')
-  printf '{"runtimeSha256":"%s","runtimeVersion":"%s","claudeAnswers":%s,"codexInitializeMs":%s,"git":%s,"node":%s,"nodeVersion":"%s","sudo":%s,"sshd":%s,"taskUser":%s,"cpus":%s,"runtimeUpdateInstalled":%s}\n' \
+  desktop_ms=$(desktop_check)
+  printf '{"runtimeSha256":"%s","runtimeVersion":"%s","claudeAnswers":%s,"codexInitializeMs":%s,"git":%s,"node":%s,"nodeVersion":"%s","sudo":%s,"sshd":%s,"taskUser":%s,"cpus":%s,"runtimeUpdateInstalled":%s,"desktopStartMs":%s}\n' \
     "$runtime_sha" "$runtime_version" "$claude_ok" "$codex_ms" \
-    "$(ok git --version)" "$node_ok" "$node_version" "$(ok as_task sudo -n true)" "$(ok test -x /usr/sbin/sshd)" "$(ok id zuse)" "$(nproc)" "$runtime_update"
+    "$(ok git --version)" "$node_ok" "$node_version" "$(ok as_task sudo -n true)" "$(ok test -x /usr/sbin/sshd)" "$(ok id zuse)" "$(nproc)" "$runtime_update" "$desktop_ms"
   ;;
 before)
   mkdir -p "$STATE"

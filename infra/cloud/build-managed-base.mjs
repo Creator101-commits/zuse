@@ -36,6 +36,9 @@ export async function verifyBundle(directory) {
   if (manifest.managedBaseFreshBootVersion===1) allowed.add('managed-base-fresh-boot.py');
   if (manifest.managedBaseRuntimeUpdateVersion!==undefined&&(manifest.managedBaseRuntimeUpdateVersion!==1||manifest.managedBaseFreshBootVersion!==1))throw new Error('UnsupportedRuntimeUpdateVersion');
   if (manifest.managedBaseRuntimeUpdateVersion===1) allowed.add('runtime-update.py');
+  // Cloud Desktop: the monitor archive and the installer that places it.
+  if (manifest.managedBaseMonitorVersion!==undefined&&manifest.managedBaseMonitorVersion!==1)throw new Error('UnsupportedMonitorVersion');
+  if (manifest.managedBaseMonitorVersion===1) { allowed.add('monitor.tar'); allowed.add('monitor-bundle.py'); }
   if(manifest.managedBaseFreshBootMode!==undefined&&(manifest.managedBaseFreshBootMode!=='post-hydration-first-start-v1'||manifest.managedBaseFreshBootVersion!==1))throw new Error('UnsupportedFreshBootMode');
   if (manifest.managedBaseFreshBootVersion!==undefined&&manifest.managedBaseFreshBootVersion!==1)throw new Error('UnsupportedFreshBootVersion');
   if (manifest.managedBaseDerivationVersion!==undefined&&manifest.managedBaseDerivationVersion!==1)throw new Error('UnsupportedDerivationVersion');

@@ -2605,6 +2605,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_desktop_preference_set_in_general_carries_over() {
+        // The switch moved from General to Cloud; the stored key did not.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            r#"{"cloudDesktopEnabled":true,"displayName":"Kept"}"#,
+        )
+        .unwrap();
+        let loaded = UiSettings::load(dir.path());
+        assert!(loaded.cloud_desktop_enabled);
+        assert_eq!(loaded.display_name, "Kept");
+        assert!(!UiSettings::default().cloud_desktop_enabled);
+    }
+
+    #[test]
     fn malformed_crop_preserves_other_settings() {
         for crop in [serde_json::json!([0.1, 0.2, 0.3]), serde_json::json!("bad")] {
             let settings: UiSettings = serde_json::from_value(serde_json::json!({

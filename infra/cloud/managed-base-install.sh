@@ -87,6 +87,52 @@ apt-get install -y -qq libasound2t64 || apt-get install -y -qq libasound2
 getent group zuse >/dev/null || groupadd --gid 10001 zuse
 id zuse >/dev/null 2>&1 || useradd --uid 10001 --gid zuse --shell /bin/bash --create-home zuse
 [[ "$(id -u zuse)" == 10001 && "$(getent passwd zuse | cut -d: -f6)" == /home/zuse ]]
+# Cloud Desktop (infra/cloud/monitor): a virtual X11 display, its streamer and
+# a browser. Nothing starts at boot; `zuse-monitor` starts the display when a
+# viewer attaches. Bundles without monitor.tar keep the base unchanged.
+if [[ -f "$bundle_root/monitor.tar" ]]; then
+  [[ ! -L "$bundle_root/monitor.tar" && -f "$bundle_root/monitor-bundle.py" && ! -L "$bundle_root/monitor-bundle.py" ]]
+  apt-get install -y -qq --no-install-recommends \
+    python3-aiohttp python3-xlib openbox xvfb xauth xdotool ffmpeg python3-gi gir1.2-gtk-3.0 \
+    thunar mousepad xterm libxdamage1 liblz4-1 libdeflate0 libyuv0 libx264-164 fonts-dejavu-core
+  os_id="$(. /etc/os-release && printf '%s' "$ID")"
+  case "$os_id" in
+    debian) apt-get install -y -qq --no-install-recommends chromium chromium-sandbox ;;
+    ubuntu)
+      # Ubuntu's chromium package is a snap stub, so use Google's signed
+      # repository, pinned to its Linux package signing key.
+      apt-get install -y -qq --no-install-recommends gnupg
+      google_key=EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
+      key_work="$(mktemp -d /var/tmp/zuse-browser-key.XXXXXX)"
+      curl -fsSL --retry 3 --proto '=https' -o "$key_work/key.asc" https://dl.google.com/linux/linux_signing_key.pub
+      gpg --homedir "$key_work" --batch --quiet --import "$key_work/key.asc" 2>/dev/null
+      gpg --homedir "$key_work" --batch --with-colons --fingerprint | grep -qx "fpr:::::::::$google_key:" \
+        || { printf '%s\n' monitor_browser_key_mismatch >&2; exit 1; }
+      gpg --homedir "$key_work" --batch --export "$google_key" > /usr/share/keyrings/zuse-google-chrome.gpg
+      chmod 644 /usr/share/keyrings/zuse-google-chrome.gpg
+      rm -rf -- "$key_work"
+      printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/zuse-google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main\n' \
+        > /etc/apt/sources.list.d/zuse-google-chrome.list
+      chmod 644 /etc/apt/sources.list.d/zuse-google-chrome.list
+      # The package would add a second entry for the same repository, which
+      # breaks later `apt-get update` runs in setup scripts.
+      printf 'repo_add_once="false"\nrepo_reenable_on_distupgrade="false"\n' > /etc/default/google-chrome
+      chmod 644 /etc/default/google-chrome
+      apt-get update -qq
+      apt-get install -y -qq --no-install-recommends google-chrome-stable
+      rm -f /etc/apt/sources.list.d/google-chrome.list
+      ;;
+    *) printf '%s\n' monitor_browser_unsupported >&2; exit 1 ;;
+  esac
+  python3 -I -B "$bundle_root/monitor-bundle.py" install --archive "$bundle_root/monitor.tar" >/dev/null
+  # Start and stop the display once, in a throwaway HOME, before capture.
+  monitor_home="$(mktemp -d /var/tmp/zuse-monitor-check.XXXXXX)"
+  chown zuse:zuse "$monitor_home"
+  sudo -n -u zuse env -i HOME="$monitor_home" PATH=/usr/local/bin:/usr/bin:/bin \
+    /bin/sh -c 'timeout 60 zuse-monitor start && timeout 20 zuse-monitor stop' \
+    || { printf '%s\n' monitor_start_failed >&2; exit 1; }
+  rm -rf -- "$monitor_home"
+fi
 install -m 755 "$bundle_root/runtime" /usr/local/bin/zuse-cloud-runtime
 if [[ -L /usr/local/bin/zuse-grok-auth ]]; then
   [[ "$(readlink /usr/local/bin/zuse-grok-auth)" == /usr/local/bin/zuse-cloud-runtime ]]

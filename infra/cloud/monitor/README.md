@@ -42,9 +42,9 @@ Chromium requires a working browser sandbox. If the container runtime blocks its
 
 ## Open from Zuse desktop
 
-Enable **Settings → General → Cloud computer**, open a chat, and select **Desktop** from the right sidebar’s **+** menu. A cloud chat uses its own computer. A local chat lets you select an existing cloud computer. The sidebar’s expand button gives Desktop the conversation area.
+Turn on **Desktop** in **Settings → Cloud computer**, open a chat, and select **Desktop** from the right sidebar’s **+** menu. A cloud chat uses its own computer. A local chat lets you select an existing cloud computer. The sidebar’s expand button gives Desktop the conversation area.
 
-Zuse prepares SSH with the computer’s pinned host key and runs `zuse-monitor attach-control`. The interactive viewer uses guest loopback port 6912 and a separate credential sent through the SSH session. Port 6901 remains available for read-only clients. Closing the tab disconnects the viewer. Applications continue running on the machine until the machine stops. Older guest images need the interactive monitor installed.
+Zuse prepares SSH with the computer’s pinned host key and runs `zuse-monitor attach-control`. The interactive viewer uses guest loopback port 6912 and a separate credential sent through the SSH session. Port 6901 remains available for read-only clients. Closing the tab disconnects the viewer. Applications continue running on the machine until the machine stops. `zuse-monitor stop` stops the display and its applications. A computer whose image has no `zuse-monitor` shows “Desktop isn’t on this computer yet”. Managed bases include it when built with a monitor archive; see [Cloud Desktop](../MANAGED_BASE_RELEASES.md#cloud-desktop).
 
 ## Streaming implementation
 

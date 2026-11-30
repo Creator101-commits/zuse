@@ -215,6 +215,42 @@ Certification requires `nodeAvailable` on root-layout bases: the task user must 
 able to run `node`, `npm`, `npx` and `corepack`. The report records `nodeVersion`
 as a trait. Prized home bases record the trait without requiring Node.
 
+## Cloud Desktop
+
+The Desktop pane (`infra/cloud/monitor`) needs `zuse-monitor`, its two native
+programs and an X11 stack on the base. Build the archive once per monitor change
+on a host with Docker (it compiles `zuse-capture` and `zuse-display` in the
+monitor Dockerfile's `streamer` stage), then pass it to `bundle`:
+
+```sh
+python3 infra/cloud/monitor-bundle.py build --output /build/monitor.tar
+python3 infra/cloud/monitor-bundle.py verify --archive /build/monitor.tar
+
+python3 infra/cloud/managed-base-release.py bundle \
+  --harness-root /build/harnesses --harness-release "$HARNESS_RELEASE" \
+  --runtime /build/zuse-cloud-runtime --runtime-sha256 "$RUNTIME_SHA256" \
+  --monitor-archive /build/monitor.tar --output /build/native-bundle
+```
+
+Keep the other `bundle` flags the current base uses (for example
+`--fresh-memory-bootstrap`).
+
+The bundle then carries `monitor.tar` and `monitor-bundle.py` and sets
+`managedBaseMonitorVersion: 1`; the Boxd/Boat builder and `candidate` accept
+those two files only under that version. The archive has a fixed member list
+and digest manifest; `install` writes each file to its fixed path and never
+extracts a path from the archive.
+
+`managed-base-install.sh` then installs Xvfb, openbox, xdotool, ffmpeg, GTK
+and the Desktop's apps, plus a browser: Debian's `chromium`, or on Ubuntu
+(whose `chromium` is a snap stub) `google-chrome-stable` from Google's
+repository, with the signing key checked against its pinned fingerprint. It
+starts and stops the display once in a throwaway HOME before capture. Nothing
+runs at boot; the display starts when a viewer attaches.
+
+Certification runs `zuse-monitor start` and `zuse-monitor stop` headlessly in a
+throwaway HOME. `desktopStarts` is required for Boxd; every report records the
+`desktopAvailable` and `desktopStartMs` traits.
 
 ## Resident runtime supervision
 

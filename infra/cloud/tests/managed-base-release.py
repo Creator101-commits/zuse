@@ -110,6 +110,32 @@ print(json.dumps(dict(runId=r['runId'],provider=r['provider'],releaseSha256=r['r
         with self.assertRaisesRegex(ValueError, 'immutable_runtime'): tool.context(args)
 
 
+    def test_native_bundle_carries_a_verified_desktop_archive(self):
+        root=self.root/'harnesses';native=Path(sys.executable).resolve()
+        entries={a:dict(version='1.0.0',sha256=tool.sha(native.read_bytes())) for a in tool.AGENTS}
+        manifest=dict(schema=2,platform='linux-'+platform.machine(),adapterRevision='a'*40,
+                      runtimeVersion='0.25.1',stateFormat='fixture',harnesses=entries)
+        identifier=tool.sha(tool.canonical(manifest));source=root/'releases'/identifier;source.mkdir(parents=True)
+        for agent in tool.AGENTS:
+            shutil.copyfile(native,source/agent);(source/agent).chmod(0o555)
+        tool.write(source/'manifest.json',manifest);(root/'.release-lock').touch()
+        runtime=self.root/'runtime';shutil.copyfile(native,runtime)
+        monitor=self.root/'monitor.tar';tool.monitor_bundle().archive(native,native,monitor)
+        args=SimpleNamespace(harness_root=root,harness_release=identifier,runtime=runtime,runtime_sha256=tool.file_sha(runtime),
+                             output=self.root/'desktop-bundle',monitor_archive=monitor)
+        result=tool.bundle(args)
+        self.assertEqual(result['managedBaseMonitorVersion'],1)
+        files={f['path']:f['sha256'] for f in result['files']}
+        self.assertEqual(files['monitor.tar'],tool.file_sha(monitor))
+        self.assertEqual(files['monitor-bundle.py'],tool.file_sha(SCRIPT.with_name('monitor-bundle.py')))
+        args.output=self.root/'plain-bundle';args.monitor_archive=None
+        plain=tool.bundle(args)
+        self.assertNotIn('managedBaseMonitorVersion',plain)
+        self.assertFalse({'monitor.tar','monitor-bundle.py'}&{f['path'] for f in plain['files']})
+        broken=self.root/'broken.tar';broken.write_bytes(b'not an archive')
+        args.output=self.root/'broken-bundle';args.monitor_archive=broken
+        with self.assertRaisesRegex(ValueError,'monitor_archive'):tool.bundle(args)
+
     def test_staging_candidate_requires_retained_artifact_and_exact_installed_pins(self):
         bundle=self.root/'bundle';bundle.mkdir()
         names=('runtime','claude','codex','grok','harness-manifest.json','harness-release.py','launch-runtime.sh','launch-recovery.sh','managed-base-install.sh','runtime-supervisor.py','runtime-repair.py','runtime-recreation.py','prepare-plan.json')
@@ -130,6 +156,18 @@ print(json.dumps(dict(runId=r['runId'],provider=r['provider'],releaseSha256=r['r
         args=SimpleNamespace(build_report=build,proof=proof,bundle=bundle,capabilities=caps,catalogs=catalogs,output=self.root/'candidate.json')
         self.assertEqual(tool.candidate(args)['status'],'uncertified-staging-candidate')
         result=tool.load(args.output);self.assertNotIn('certificationReportSha256',result)
+        # Cloud Desktop files are admitted only under their explicit version.
+        plain=tool.load(bundle/'bundle.json');desktop=json.loads(json.dumps(plain))
+        for name in ('monitor.tar','monitor-bundle.py'):
+            (bundle/name).write_bytes(b'fixture '+name.encode())
+            desktop['files'].append(dict(path=name,bytes=(bundle/name).stat().st_size,sha256=tool.file_sha(bundle/name)))
+        tool.write(bundle/'bundle.json',desktop);args.output=self.root/'desktop-unversioned.json'
+        with self.assertRaisesRegex(ValueError,'bundle_allowlist'):tool.candidate(args)
+        desktop['managedBaseMonitorVersion']=1;tool.write(bundle/'bundle.json',desktop);args.output=self.root/'desktop-candidate.json'
+        self.assertEqual(tool.candidate(args)['status'],'uncertified-staging-candidate')
+        desktop['managedBaseMonitorVersion']=2;tool.write(bundle/'bundle.json',desktop);args.output=self.root/'desktop-v2.json'
+        with self.assertRaisesRegex(ValueError,'candidate_monitor_version'):tool.candidate(args)
+        tool.write(bundle/'bundle.json',plain);args.output=self.root/'candidate.json'
         # A placeholder Claude row never reaches a base: Claude always carries the
         # curated catalogue, while reviewed Codex/Grok rows pass through unchanged.
         by_agent={h['agent']:h['catalog'] for h in result['harnesses']}

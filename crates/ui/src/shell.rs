@@ -135,6 +135,8 @@ mod cloud_sidebar;
 mod cloud_start;
 mod cloud_tabs;
 mod desktop_panel;
+#[cfg(feature = "cloud-computer-fixture")]
+pub use desktop_panel::fixture_state as desktop_fixture_state;
 #[cfg(feature = "image-links-fixture")]
 mod image_links_fixture;
 mod tabs;
