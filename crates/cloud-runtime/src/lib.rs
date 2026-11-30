@@ -65,7 +65,7 @@ pub mod github;
 pub mod native_sockets;
 
 #[cfg(feature = "engine")]
+pub mod automations;
+#[cfg(feature = "engine")]
 pub mod plugins;
 pub mod project_cache;
-#[cfg(feature = "engine")]
-pub mod automations;

@@ -1,6 +1,7 @@
 mod account_events;
 #[cfg(test)]
 mod account_events_test;
+mod automations;
 pub(crate) mod body_deadline;
 mod bridge_approvals;
 mod bridge_computers;
@@ -15,7 +16,6 @@ mod github_pull_request_links;
 mod machine_setup;
 mod recreations;
 mod task_commands;
-mod automations;
 use crate::{
     access::{self, Access, AccessKind},
     archive,

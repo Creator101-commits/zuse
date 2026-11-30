@@ -1040,7 +1040,8 @@ async fn main() -> Result<()> {
         }
         Command::AutomationWorker { once } => {
             writable_runtime(Role::Worker)
-                .await?.0
+                .await?
+                .0
                 .automation_worker(once)
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e.code))?;

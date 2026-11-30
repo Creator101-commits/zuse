@@ -342,7 +342,9 @@ impl RuntimeControl {
         }
     }
     pub async fn ready(&self) -> Result<(), ApiError> {
-        if self.automations.is_some() { self.automation_ready().await?; }
+        if self.automations.is_some() {
+            self.automation_ready().await?;
+        }
         self.statement_batch_available().await?;
         if let Some(authority) = &self.authority {
             authority.ready().await?;

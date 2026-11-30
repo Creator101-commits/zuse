@@ -8307,7 +8307,7 @@ impl Shell {
                     .gap(px(8.0))
                     .text_size(crate::typography::text_xs())
             };
-            let automation_id=space_id.clone();
+            let automation_id = space_id.clone();
             let menu = popover::popover_card(&theme)
                 .w(px(184.0))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -8369,10 +8369,26 @@ impl Shell {
                         this.open_usage(Some(usage_id.clone()), true, cx)
                     })),
                 )
-                .child(popover::menu_row(&theme,self.space_menu_active==3,format!("space-menu-automations-{space_id}"))
-                    .id("space-menu-automations").role(gpui::Role::MenuItem).aria_label("Automations").tab_index(0)
-                    .child(icon(icons::ACTION_PLAY).size(px(14.)).text_color(theme.text_muted)).child("Automations")
-                    .on_click(cx.listener(move|this,_,_,cx|this.open_automations(automation_id.clone(),cx))))
+                .child(
+                    popover::menu_row(
+                        &theme,
+                        self.space_menu_active == 3,
+                        format!("space-menu-automations-{space_id}"),
+                    )
+                    .id("space-menu-automations")
+                    .role(gpui::Role::MenuItem)
+                    .aria_label("Automations")
+                    .tab_index(0)
+                    .child(
+                        icon(icons::ACTION_PLAY)
+                            .size(px(14.))
+                            .text_color(theme.text_muted),
+                    )
+                    .child("Automations")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_automations(automation_id.clone(), cx)
+                    })),
+                )
                 .child(
                     div()
                         .mx(px(-4.0))

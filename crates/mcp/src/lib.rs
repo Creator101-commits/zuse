@@ -18,8 +18,8 @@
 //! environment. Every send from such an agent is then attributed to its
 //! originating chat, and a chat can never message itself.
 
-mod computer_wait;
 pub mod automation_cli;
+mod computer_wait;
 mod jsonrpc;
 mod machine_setup;
 mod tools;

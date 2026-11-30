@@ -102,7 +102,11 @@ impl Shell {
 
     /// The sidebar's Automations entry (and a project menu's): the library
     /// in the main area, scoped to `project` when given.
-    pub(crate) fn open_automations_page(&mut self, project: Option<String>, cx: &mut Context<Self>) {
+    pub(crate) fn open_automations_page(
+        &mut self,
+        project: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.command_palette = None;
         self.set_voice_stage_open(false, cx);
         self.close_space_menu(cx);
@@ -132,7 +136,12 @@ impl Shell {
             .requested
             .clone()
             .filter(|id| state.space_row(id).is_some())
-            .or_else(|| state.selected_space.clone().filter(|id| state.space_row(id).is_some()))
+            .or_else(|| {
+                state
+                    .selected_space
+                    .clone()
+                    .filter(|id| state.space_row(id).is_some())
+            })
             .or_else(|| state.spaces.first().map(|s| s.id.clone()))?;
         let space = state.space_row(&id)?;
         Some((space.id.clone(), space.device_id.clone()))
@@ -177,10 +186,14 @@ impl Shell {
                     a::LIST,
                     serde_json::json!({"targetDeviceId": device})
                 ),
-                engine
-                    .client()
-                    .call_as::<Vec<serde_json::Value>>(a::TEMPLATES, serde_json::json!({"targetDeviceId": device})),
-                engine.client().call(a::CAPABILITIES, serde_json::json!({"targetDeviceId": device})),
+                engine.client().call_as::<Vec<serde_json::Value>>(
+                    a::TEMPLATES,
+                    serde_json::json!({"targetDeviceId": device})
+                ),
+                engine.client().call(
+                    a::CAPABILITIES,
+                    serde_json::json!({"targetDeviceId": device})
+                ),
             );
             let _ = this.update(cx, |shell, cx| {
                 shell.automations.retrying = false;
@@ -217,7 +230,10 @@ impl Shell {
             cx.spawn(async move |this, cx| {
                 let result = engine
                     .client()
-                    .call_as::<Vec<a::Automation>>(a::LIST, serde_json::json!({"targetDeviceId": device}))
+                    .call_as::<Vec<a::Automation>>(
+                        a::LIST,
+                        serde_json::json!({"targetDeviceId": device}),
+                    )
                     .await;
                 let _ = this.update(cx, |shell, cx| {
                     // Keep the last good list; the next poll or an action retries.
@@ -316,7 +332,12 @@ impl Shell {
 
     // ── Actions ─────────────────────────────────────────────────────────
 
-    fn automation_failed(&mut self, title: &str, error: impl std::fmt::Display, cx: &mut Context<Self>) {
+    fn automation_failed(
+        &mut self,
+        title: &str,
+        error: impl std::fmt::Display,
+        cx: &mut Context<Self>,
+    ) {
         crate::toast::error(cx, format!("{title}. {}", friendly(error)));
     }
 
@@ -331,9 +352,15 @@ impl Shell {
             cx,
             move |shell, result, cx| {
                 shell.set_automation_pending(&id, None);
-                match result.and_then(|v| serde_json::from_value::<a::Automation>(v).map_err(Into::into)) {
-                    Ok(latest) => shell.open_automation_editor(latest.config.clone(), Some(latest), cx),
-                    Err(error) => shell.automation_failed("Could not open the automation", error, cx),
+                match result
+                    .and_then(|v| serde_json::from_value::<a::Automation>(v).map_err(Into::into))
+                {
+                    Ok(latest) => {
+                        shell.open_automation_editor(latest.config.clone(), Some(latest), cx)
+                    }
+                    Err(error) => {
+                        shell.automation_failed("Could not open the automation", error, cx)
+                    }
                 }
             },
         );
@@ -392,7 +419,9 @@ impl Shell {
             cx,
             move |shell, result, cx| {
                 shell.set_automation_pending(&id, None);
-                match result.and_then(|v| serde_json::from_value::<a::AutomationRun>(v).map_err(Into::into)) {
+                match result
+                    .and_then(|v| serde_json::from_value::<a::AutomationRun>(v).map_err(Into::into))
+                {
                     Ok(run) => {
                         shell.automations.run_requests.remove(&id);
                         if run.status == a::AutomationRunStatus::Skipped {
@@ -401,7 +430,12 @@ impl Shell {
                         } else {
                             crate::toast::success(cx, format!("{name} started"));
                         }
-                        if shell.automations.history.as_ref().is_some_and(|h| h.automation.id == id) {
+                        if shell
+                            .automations
+                            .history
+                            .as_ref()
+                            .is_some_and(|h| h.automation.id == id)
+                        {
                             shell.load_automation_runs(cx);
                         }
                     }
@@ -430,14 +464,20 @@ impl Shell {
                         shell.automations.delete = None;
                         crate::toast::success(cx, format!("Deleted {name}"));
                     }
-                    Err(error) => shell.automation_failed("Could not delete the automation", error, cx),
+                    Err(error) => {
+                        shell.automation_failed("Could not delete the automation", error, cx)
+                    }
                 }
             },
         );
     }
 
     /// Open the editor on a new automation, starting from `patch`.
-    fn create_automation(&mut self, patch: impl FnOnce(&mut a::AutomationConfig), cx: &mut Context<Self>) {
+    fn create_automation(
+        &mut self,
+        patch: impl FnOnce(&mut a::AutomationConfig),
+        cx: &mut Context<Self>,
+    ) {
         self.close_automation_menus(cx);
         let Some((project, _)) = self.automations.project.clone() else {
             crate::toast::error(cx, "Add a project before creating an automation.");
@@ -454,14 +494,18 @@ impl Shell {
                 config.name = template["name"].as_str().unwrap_or("").to_owned();
                 config.description = template["description"].as_str().unwrap_or("").to_owned();
                 config.prompt = template["prompt"].as_str().unwrap_or("").to_owned();
-                if let Ok(mut trigger) = serde_json::from_value::<a::AutomationTrigger>(template["trigger"].clone()) {
+                if let Ok(mut trigger) =
+                    serde_json::from_value::<a::AutomationTrigger>(template["trigger"].clone())
+                {
                     // Templates use UTC; schedule them in the user's own timezone.
                     if let a::AutomationTrigger::Schedule { timezone, .. } = &mut trigger {
                         *timezone = format::local_timezone();
                     }
                     config.triggers = vec![trigger];
                 }
-                if let Ok(action) = serde_json::from_value::<a::AutomationAction>(template["action"].clone()) {
+                if let Ok(action) =
+                    serde_json::from_value::<a::AutomationAction>(template["action"].clone())
+                {
                     config.action = action;
                     // Read-only scans are enforced only on this computer.
                     if action == a::AutomationAction::CodeScan {
@@ -485,7 +529,12 @@ impl Shell {
     }
 
     /// The editor's save completed: show the row and confirm.
-    pub(super) fn automation_saved(&mut self, saved: a::Automation, created: bool, cx: &mut Context<Self>) {
+    pub(super) fn automation_saved(
+        &mut self,
+        saved: a::Automation,
+        created: bool,
+        cx: &mut Context<Self>,
+    ) {
         let needs_endpoint = created
             && saved
                 .config
@@ -542,7 +591,12 @@ impl Shell {
     }
 
     fn load_automation_runs(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.automations.history.as_ref().map(|h| h.automation.id.clone()) else {
+        let Some(id) = self
+            .automations
+            .history
+            .as_ref()
+            .map(|h| h.automation.id.clone())
+        else {
             return;
         };
         self.automation_call(
@@ -551,10 +605,17 @@ impl Shell {
             serde_json::json!({"id": id, "limit": 50}),
             cx,
             move |shell, result, _| {
-                let Some(history) = shell.automations.history.as_mut().filter(|h| h.automation.id == id) else {
+                let Some(history) = shell
+                    .automations
+                    .history
+                    .as_mut()
+                    .filter(|h| h.automation.id == id)
+                else {
                     return;
                 };
-                match result.and_then(|v| serde_json::from_value::<Vec<a::AutomationRun>>(v).map_err(Into::into)) {
+                match result.and_then(|v| {
+                    serde_json::from_value::<Vec<a::AutomationRun>>(v).map_err(Into::into)
+                }) {
                     Ok(runs) => {
                         history.runs = Some(runs);
                         history.error = None;
@@ -580,7 +641,11 @@ impl Shell {
                             .history
                             .as_ref()
                             .filter(|h| h.automation.id == id)
-                            .map(|h| h.runs.as_ref().is_some_and(|runs| runs.iter().any(format::run_is_active)))
+                            .map(|h| {
+                                h.runs
+                                    .as_ref()
+                                    .is_some_and(|runs| runs.iter().any(format::run_is_active))
+                            })
                     })
                     .ok()
                     .flatten();
@@ -590,7 +655,11 @@ impl Shell {
                     .await;
                 let open = this
                     .update(cx, |shell, cx| {
-                        let open = shell.automations.history.as_ref().is_some_and(|h| h.automation.id == id);
+                        let open = shell
+                            .automations
+                            .history
+                            .as_ref()
+                            .is_some_and(|h| h.automation.id == id);
                         if open {
                             shell.load_automation_runs(cx);
                         }
@@ -641,7 +710,10 @@ impl Shell {
                 self.automations.history = None;
                 crate::open_cloud_window(target, cx);
             } else {
-                crate::toast::error(cx, "Could not open the cloud agent. Sign in to open this run.");
+                crate::toast::error(
+                    cx,
+                    "Could not open the cloud agent. Sign in to open this run.",
+                );
             }
         } else if !run.chat_id.is_empty() {
             self.automations.history = None;
@@ -655,7 +727,12 @@ impl Shell {
     /// Describe and Suggest open an ordinary chat in the project. The Zuse
     /// MCP automation tools carry the how-to (catalog first, save paused,
     /// confirm before enabling), so the conversation reads like any other.
-    fn open_automation_agent(&mut self, intent: AgentIntent, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_automation_agent(
+        &mut self,
+        intent: AgentIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.start_automation_chat(intent, cx);
         if intent == AgentIntent::Generate {
             window.focus(&self.composer.focus_handle(cx), cx);
@@ -671,17 +748,19 @@ impl Shell {
         // The canvas swaps its own saved draft in once the selection change
         // settles; seed after that so it isn't overwritten.
         cx.spawn(async move |this, cx| {
-            let _ = this.update(cx, |this, cx| this.composer.update(cx, |composer, cx| match intent {
-                AgentIntent::Generate => {
-                    composer.seed_draft("Create an automation that ".into(), cx)
-                }
-                AgentIntent::Suggest => composer.start_with_prompt(
-                    "Look at this project's recent work and suggest automations worth setting \
+            let _ = this.update(cx, |this, cx| {
+                this.composer.update(cx, |composer, cx| match intent {
+                    AgentIntent::Generate => {
+                        composer.seed_draft("Create an automation that ".into(), cx)
+                    }
+                    AgentIntent::Suggest => composer.start_with_prompt(
+                        "Look at this project's recent work and suggest automations worth setting \
                      up. For each, explain the trigger, what the agent would do and why it helps."
-                        .into(),
-                    cx,
-                ),
-            }));
+                            .into(),
+                        cx,
+                    ),
+                })
+            });
         })
         .detach();
         cx.notify();
@@ -743,25 +822,36 @@ impl Shell {
             .into_any_element()
     }
 
-    fn render_automations_header(&mut self, theme: &Theme, has_project: bool, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_automations_header(
+        &mut self,
+        theme: &Theme,
+        has_project: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let open = self.automations.new_menu.get().is_some();
-        let mut trigger = controls::btn(theme, "automations-new", Variant::Primary, Some(icons::PLUS), "New")
-            .aria_expanded(open)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, _| {
-                    window.prevent_default();
-                    this.automations.new_menu.note_trigger_press();
-                }),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.automations.new_menu.take_press_was_open() {
-                    this.close_automation_menus(cx);
-                } else {
-                    this.automations.new_menu.open(());
-                    cx.notify();
-                }
-            }));
+        let mut trigger = controls::btn(
+            theme,
+            "automations-new",
+            Variant::Primary,
+            Some(icons::PLUS),
+            "New",
+        )
+        .aria_expanded(open)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, _| {
+                window.prevent_default();
+                this.automations.new_menu.note_trigger_press();
+            }),
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.automations.new_menu.take_press_was_open() {
+                this.close_automation_menus(cx);
+            } else {
+                this.automations.new_menu.open(());
+                cx.notify();
+            }
+        }));
         if open {
             let card = self.render_new_menu(theme, has_project, cx);
             trigger = trigger.relative().child(popover::anchored_menu_below_end(
@@ -804,7 +894,11 @@ impl Shell {
         disabled: bool,
         destructive: bool,
     ) -> gpui::Stateful<gpui::Div> {
-        let color = if destructive { theme.danger } else { theme.text };
+        let color = if destructive {
+            theme.danger
+        } else {
+            theme.text
+        };
         popover::menu_row(theme, false, id)
             .id(id)
             .h(px(28.0))
@@ -813,11 +907,20 @@ impl Shell {
             .text_size(controls::xs())
             .when(destructive, |el| el.text_color(color))
             .when(disabled, |el| el.opacity(0.5).cursor_default())
-            .child(icon(path).size(px(14.0)).text_color(if destructive { color } else { theme.text_muted }))
+            .child(icon(path).size(px(14.0)).text_color(if destructive {
+                color
+            } else {
+                theme.text_muted
+            }))
             .child(label)
     }
 
-    fn render_new_menu(&mut self, theme: &Theme, has_project: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_new_menu(
+        &mut self,
+        theme: &Theme,
+        has_project: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = theme.for_popup();
         popover::popover_card(&theme)
             .w(px(208.0))
@@ -825,32 +928,69 @@ impl Shell {
             .flex_col()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_automation_menus(cx)))
             .child(
-                Self::menu_item(&theme, "automations-new-blank", icons::AUTOMATION_EDIT, "Blank automation", !has_project, false)
-                    .when(has_project, |el| {
-                        el.on_click(cx.listener(|this, _, _, cx| this.create_automation(|_| {}, cx)))
-                    }),
+                Self::menu_item(
+                    &theme,
+                    "automations-new-blank",
+                    icons::AUTOMATION_EDIT,
+                    "Blank automation",
+                    !has_project,
+                    false,
+                )
+                .when(has_project, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| this.create_automation(|_| {}, cx)))
+                }),
             )
             .child(
-                Self::menu_item(&theme, "automations-new-template", icons::AUTOMATION_TEMPLATES, "From a template", false, false)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_templates(cx))),
+                Self::menu_item(
+                    &theme,
+                    "automations-new-template",
+                    icons::AUTOMATION_TEMPLATES,
+                    "From a template",
+                    false,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.show_templates(cx))),
             )
             .child(popover::menu_separator())
             .child(
-                Self::menu_item(&theme, "automations-new-describe", icons::AUTOMATION_DESCRIBE, "Describe to an agent", !has_project, false)
-                    .when(has_project, |el| {
-                        el.on_click(cx.listener(|this, _, window, cx| this.open_automation_agent(AgentIntent::Generate, window, cx)))
-                    }),
+                Self::menu_item(
+                    &theme,
+                    "automations-new-describe",
+                    icons::AUTOMATION_DESCRIBE,
+                    "Describe to an agent",
+                    !has_project,
+                    false,
+                )
+                .when(has_project, |el| {
+                    el.on_click(cx.listener(|this, _, window, cx| {
+                        this.open_automation_agent(AgentIntent::Generate, window, cx)
+                    }))
+                }),
             )
             .child(
-                Self::menu_item(&theme, "automations-new-suggest", icons::AUTOMATION_SUGGEST, "Suggest automations", !has_project, false)
-                    .when(has_project, |el| {
-                        el.on_click(cx.listener(|this, _, window, cx| this.open_automation_agent(AgentIntent::Suggest, window, cx)))
-                    }),
+                Self::menu_item(
+                    &theme,
+                    "automations-new-suggest",
+                    icons::AUTOMATION_SUGGEST,
+                    "Suggest automations",
+                    !has_project,
+                    false,
+                )
+                .when(has_project, |el| {
+                    el.on_click(cx.listener(|this, _, window, cx| {
+                        this.open_automation_agent(AgentIntent::Suggest, window, cx)
+                    }))
+                }),
             )
             .into_any_element()
     }
 
-    fn render_automation_library(&mut self, theme: &Theme, has_project: bool, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_automation_library(
+        &mut self,
+        theme: &Theme,
+        has_project: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let mut section = div().flex().flex_col().gap(px(4.0));
         let Some(rows) = self.automations.rows.clone() else {
             if self.automations.load_error.is_none() {
@@ -911,9 +1051,10 @@ impl Shell {
         }
         if rows.len() > 6 && self.automations.search.is_none() {
             let input = cx.new(|cx| ComposerInput::new("Search", cx));
-            self.automations
-                ._subscriptions
-                .push(cx.subscribe(&input, |_: &mut Shell, _, _: &crate::composer::ComposerInputEvent, cx| cx.notify()));
+            self.automations._subscriptions.push(cx.subscribe(
+                &input,
+                |_: &mut Shell, _, _: &crate::composer::ComposerInputEvent, cx| cx.notify(),
+            ));
             self.automations.search = Some(input);
         }
         let query = self
@@ -923,19 +1064,35 @@ impl Shell {
             .filter(|_| rows.len() > 6)
             .map(|input| input.read(cx).text().to_owned())
             .unwrap_or_default();
-        let search = self.automations.search.clone().filter(|_| rows.len() > 6).map(|input| {
-            div()
-                .h(px(28.0))
-                .w(px(192.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .rounded(px(6.0))
-                .bg(theme.ink(0.055))
-                .px(px(10.0))
-                .child(icon(icons::MAGNIFER).size(px(14.0)).text_color(theme.text_muted))
-                .child(div().flex_1().min_w_0().h(px(18.0)).overflow_hidden().child(input))
-        });
+        let search = self
+            .automations
+            .search
+            .clone()
+            .filter(|_| rows.len() > 6)
+            .map(|input| {
+                div()
+                    .h(px(28.0))
+                    .w(px(192.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.ink(0.055))
+                    .px(px(10.0))
+                    .child(
+                        icon(icons::MAGNIFER)
+                            .size(px(14.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(18.0))
+                            .overflow_hidden()
+                            .child(input),
+                    )
+            });
         let projects: HashSet<&str> = rows.iter().map(|r| r.config.project_id.as_str()).collect();
         let many_projects = projects.len() > 1;
         section = section.child(
@@ -955,9 +1112,18 @@ impl Shell {
                 )
                 .children(search),
         );
-        let filtered: Vec<a::Automation> = format::filter_automations(&rows, &query).into_iter().cloned().collect();
+        let filtered: Vec<a::Automation> = format::filter_automations(&rows, &query)
+            .into_iter()
+            .cloned()
+            .collect();
         if filtered.is_empty() {
-            return section.child(div().px(px(8.0)).py(px(16.0)).text_color(theme.text_muted).child("Nothing matches."));
+            return section.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(16.0))
+                    .text_color(theme.text_muted)
+                    .child("Nothing matches."),
+            );
         }
         let mut list = div().flex().flex_col().gap(px(2.0));
         for record in filtered {
@@ -985,18 +1151,30 @@ impl Shell {
         } else {
             "On".into()
         };
-        let mut detail = format!("{} · {}", format::describe_triggers(&config.triggers), harness_label(&config));
+        let mut detail = format!(
+            "{} · {}",
+            format::describe_triggers(&config.triggers),
+            harness_label(&config)
+        );
         if let Some(machine) = &config.cloud_machine {
             detail.push_str(&format!(" on {}", provider_label(&machine.provider_id)));
         }
         if let Some(project) = project {
             detail.push_str(&format!(" · {project}"));
         }
-        let kind = config.triggers.first().map(format::trigger_kind).unwrap_or("manual");
+        let kind = config
+            .triggers
+            .first()
+            .map(format::trigger_kind)
+            .unwrap_or("manual");
         let wash = theme.ink(0.045);
         let edit = record.clone();
         let toggle = record.clone();
-        let menu_open = self.automations.row_menu.get().is_some_and(|id| *id == record.id);
+        let menu_open = self
+            .automations
+            .row_menu
+            .get()
+            .is_some_and(|id| *id == record.id);
         let menu_id = record.id.clone();
         let menu_press = record.id.clone();
         let mut more = controls::icon_btn(
@@ -1011,7 +1189,9 @@ impl Shell {
             cx.listener(move |this, _, window, _| {
                 window.prevent_default();
                 let id = menu_press.clone();
-                this.automations.row_menu.note_trigger_press_matching(|open| *open == id);
+                this.automations
+                    .row_menu
+                    .note_trigger_press_matching(|open| *open == id);
             }),
         )
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1052,7 +1232,9 @@ impl Shell {
                     .role(gpui::Role::Button)
                     .aria_label(SharedString::from(format!("Edit {}", config.name)))
                     .when(pending != Some(Pending::Open), |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| this.open_automation_record(edit.clone(), cx)))
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_automation_record(edit.clone(), cx)
+                        }))
                     })
                     .child(controls::trigger_glyph(theme, kind))
                     .child(
@@ -1067,7 +1249,12 @@ impl Shell {
                                     .when(!config.enabled, |el| el.text_color(theme.text_muted))
                                     .child(SharedString::from(config.name.clone())),
                             )
-                            .child(div().truncate().text_color(theme.text_muted).child(SharedString::from(detail))),
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from(detail)),
+                            ),
                     ),
             )
             .child(
@@ -1094,7 +1281,9 @@ impl Shell {
                 .when(pending.is_some(), |el| el.opacity(0.6).cursor_default())
                 .when(pending.is_none(), |el| {
                     let enabled = !config.enabled;
-                    el.on_click(cx.listener(move |this, _, _, cx| this.toggle_automation(toggle.clone(), enabled, cx)))
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_automation(toggle.clone(), enabled, cx)
+                    }))
                 }),
             )
             .child(more)
@@ -1109,44 +1298,99 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = theme.for_popup();
-        let (run, history, edit, duplicate, delete) =
-            (record.clone(), record.clone(), record.clone(), record.clone(), record.clone());
+        let (run, history, edit, duplicate, delete) = (
+            record.clone(),
+            record.clone(),
+            record.clone(),
+            record.clone(),
+            record.clone(),
+        );
         popover::popover_card(&theme)
             .w(px(160.0))
             .flex()
             .flex_col()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_automation_menus(cx)))
             .child(
-                Self::menu_item(&theme, "automation-menu-run", icons::ACTION_PLAY, "Run now", pending.is_some(), false)
-                    .when(pending.is_none(), |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| this.run_automation(run.clone(), cx)))
+                Self::menu_item(
+                    &theme,
+                    "automation-menu-run",
+                    icons::ACTION_PLAY,
+                    "Run now",
+                    pending.is_some(),
+                    false,
+                )
+                .when(pending.is_none(), |el| {
+                    el.on_click(
+                        cx.listener(move |this, _, _, cx| this.run_automation(run.clone(), cx)),
+                    )
+                }),
+            )
+            .child(
+                Self::menu_item(
+                    &theme,
+                    "automation-menu-runs",
+                    icons::AUTOMATION_RUNS,
+                    "Runs",
+                    false,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_automation_history(history.clone(), cx)
+                })),
+            )
+            .child(
+                Self::menu_item(
+                    &theme,
+                    "automation-menu-edit",
+                    icons::AUTOMATION_EDIT,
+                    "Edit",
+                    false,
+                    false,
+                )
+                .on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_automation_record(edit.clone(), cx)
                     }),
+                ),
             )
             .child(
-                Self::menu_item(&theme, "automation-menu-runs", icons::AUTOMATION_RUNS, "Runs", false, false)
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_automation_history(history.clone(), cx))),
-            )
-            .child(
-                Self::menu_item(&theme, "automation-menu-edit", icons::AUTOMATION_EDIT, "Edit", false, false)
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_automation_record(edit.clone(), cx))),
-            )
-            .child(
-                Self::menu_item(&theme, "automation-menu-duplicate", icons::COPY, "Duplicate", false, false)
-                    .on_click(cx.listener(move |this, _, _, cx| this.duplicate_automation(duplicate.clone(), cx))),
+                Self::menu_item(
+                    &theme,
+                    "automation-menu-duplicate",
+                    icons::COPY,
+                    "Duplicate",
+                    false,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.duplicate_automation(duplicate.clone(), cx)
+                })),
             )
             .child(popover::menu_separator())
             .child(
-                Self::menu_item(&theme, "automation-menu-delete", icons::TRASH_BIN_MINIMALISTIC, "Delete", false, true)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.close_automation_menus(cx);
-                        this.automations.delete = Some(delete.clone());
-                        cx.notify();
-                    })),
+                Self::menu_item(
+                    &theme,
+                    "automation-menu-delete",
+                    icons::TRASH_BIN_MINIMALISTIC,
+                    "Delete",
+                    false,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.close_automation_menus(cx);
+                    this.automations.delete = Some(delete.clone());
+                    cx.notify();
+                })),
             )
             .into_any_element()
     }
 
-    fn render_automation_templates(&mut self, theme: &Theme, has_project: bool, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_automation_templates(
+        &mut self,
+        theme: &Theme,
+        has_project: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let templates = self.automations.templates.clone();
         let mut categories: Vec<String> = vec!["All".into()];
         for template in &templates {
@@ -1156,15 +1400,23 @@ impl Shell {
                 categories.push(category.to_owned());
             }
         }
-        if self.automations.category.is_empty() || !categories.contains(&self.automations.category) {
+        if self.automations.category.is_empty() || !categories.contains(&self.automations.category)
+        {
             self.automations.category = "All".into();
         }
-        let selected = categories.iter().position(|c| *c == self.automations.category).unwrap_or(0);
+        let selected = categories
+            .iter()
+            .position(|c| *c == self.automations.category)
+            .unwrap_or(0);
         let key: SharedString = "template-category".into();
         self.automations.selects.entry(key.clone()).or_default();
         let select = (categories.len() > 1).then(|| {
             let options = categories.iter().map(|c| {
-                crate::settings::widgets::SelectOption::new(if c == "All" { "All categories".to_owned() } else { c.clone() })
+                crate::settings::widgets::SelectOption::new(if c == "All" {
+                    "All categories".to_owned()
+                } else {
+                    c.clone()
+                })
             });
             let picks = categories.clone();
             let reach_key = key.clone();
@@ -1172,7 +1424,13 @@ impl Shell {
                 "automation-template-category",
                 "Template category",
                 theme,
-                move |shell: &mut Shell| shell.automations.selects.entry(reach_key.clone()).or_default(),
+                move |shell: &mut Shell| {
+                    shell
+                        .automations
+                        .selects
+                        .entry(reach_key.clone())
+                        .or_default()
+                },
             )
             .options(options, selected)
             .width(176.0)
@@ -1202,7 +1460,10 @@ impl Shell {
             )
             .children(select);
         let mut section = div().flex().flex_col().gap(px(4.0)).child(header);
-        if templates.is_empty() && self.automations.rows.is_none() && self.automations.load_error.is_none() {
+        if templates.is_empty()
+            && self.automations.rows.is_none()
+            && self.automations.load_error.is_none()
+        {
             let column = || {
                 div()
                     .flex_1()
@@ -1241,7 +1502,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = template["id"].as_str().unwrap_or("template").to_owned();
-        let kind = template["trigger"]["_tag"].as_str().unwrap_or("manual").to_owned();
+        let kind = template["trigger"]["_tag"]
+            .as_str()
+            .unwrap_or("manual")
+            .to_owned();
         let name = template["name"].as_str().unwrap_or("").to_owned();
         let description = template["description"].as_str().unwrap_or("").to_owned();
         let wash = theme.ink(0.045);
@@ -1259,7 +1523,9 @@ impl Shell {
             .hover(move |s| s.bg(wash))
             .when(!has_project, |el| el.opacity(0.6))
             .when(has_project, |el| {
-                el.on_click(cx.listener(move |this, _, _, cx| this.create_from_template(template.clone(), cx)))
+                el.on_click(cx.listener(move |this, _, _, cx| {
+                    this.create_from_template(template.clone(), cx)
+                }))
             })
             .child(controls::trigger_glyph(theme, &kind))
             .child(
@@ -1273,7 +1539,12 @@ impl Shell {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .child(SharedString::from(name)),
                     )
-                    .child(div().truncate().text_color(theme.text_muted).child(SharedString::from(description))),
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(description)),
+                    ),
             )
             .into_any_element()
     }
@@ -1298,7 +1569,11 @@ impl Shell {
         None
     }
 
-    fn render_automation_delete(&mut self, viewport: gpui::Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_automation_delete(
+        &mut self,
+        viewport: gpui::Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let record = self.automations.delete.clone().unwrap();
         let deleting = self.automations.pending.get(&record.id) == Some(&Pending::Delete);
@@ -1311,7 +1586,10 @@ impl Shell {
                     cx.notify();
                 }
             }))
-            .child(popover::dialog_title(&theme, &format!("Delete {}?", record.config.name)))
+            .child(popover::dialog_title(
+                &theme,
+                &format!("Delete {}?", record.config.name),
+            ))
             .child(popover::dialog_body(
                 &theme,
                 "Future triggers stop immediately. Sessions from earlier runs are kept.",
@@ -1323,28 +1601,44 @@ impl Shell {
                     .justify_end()
                     .gap(px(6.0))
                     .child(
-                        controls::btn(&theme, "automation-delete-cancel", Variant::Ghost, None, "Cancel").when(
-                            !deleting,
-                            |b| {
-                                b.on_click(cx.listener(|this, _, _, cx| {
-                                    this.automations.delete = None;
-                                    cx.notify();
-                                }))
-                            },
-                        ),
+                        controls::btn(
+                            &theme,
+                            "automation-delete-cancel",
+                            Variant::Ghost,
+                            None,
+                            "Cancel",
+                        )
+                        .when(!deleting, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.automations.delete = None;
+                                cx.notify();
+                            }))
+                        }),
                     )
                     .child(
-                        controls::btn(&theme, "automation-delete-confirm", Variant::Destructive, None, "Delete")
-                            .when(deleting, |b| b.opacity(0.6))
-                            .when(!deleting, |b| {
-                                b.on_click(cx.listener(move |this, _, _, cx| this.delete_automation(record.clone(), cx)))
-                            }),
+                        controls::btn(
+                            &theme,
+                            "automation-delete-confirm",
+                            Variant::Destructive,
+                            None,
+                            "Delete",
+                        )
+                        .when(deleting, |b| b.opacity(0.6))
+                        .when(!deleting, |b| {
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.delete_automation(record.clone(), cx)
+                            }))
+                        }),
                     ),
             );
         popover::modal("automation-delete", viewport, card.into_any_element())
     }
 
-    fn render_automation_history(&mut self, viewport: gpui::Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_automation_history(
+        &mut self,
+        viewport: gpui::Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let history = self.automations.history.as_ref().unwrap();
         let automation = history.automation.clone();
@@ -1360,7 +1654,10 @@ impl Shell {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(controls::sheet_title(&theme, automation.config.name.clone()))
+                    .child(controls::sheet_title(
+                        &theme,
+                        automation.config.name.clone(),
+                    ))
                     .child(
                         div()
                             .truncate()
@@ -1370,26 +1667,39 @@ impl Shell {
                     ),
             )
             .child(
-                controls::btn(&theme, "automation-history-run", Variant::Outline, Some(icons::ACTION_PLAY), "Run now")
-                    .when(running, |b| b.opacity(0.6))
-                    .when(!running, |b| {
-                        b.on_click(cx.listener(move |this, _, _, cx| this.run_automation(run_record.clone(), cx)))
-                    }),
+                controls::btn(
+                    &theme,
+                    "automation-history-run",
+                    Variant::Outline,
+                    Some(icons::ACTION_PLAY),
+                    "Run now",
+                )
+                .when(running, |b| b.opacity(0.6))
+                .when(!running, |b| {
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_automation(run_record.clone(), cx)
+                    }))
+                }),
             )
             .child(
-                controls::icon_btn(&theme, "automation-history-close", icons::CLOSE, "Close").on_click(cx.listener(
-                    |this, _, _, cx| {
+                controls::icon_btn(&theme, "automation-history-close", icons::CLOSE, "Close")
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.automations.history = None;
                         cx.notify();
-                    },
-                )),
+                    })),
             );
         let loading_error = error.is_some();
-        let mut body = controls::sheet_body("automation-history-body", &scroll).text_size(controls::xs());
+        let mut body =
+            controls::sheet_body("automation-history-body", &scroll).text_size(controls::xs());
         if let Some(error) = error {
             body = body.child(
-                controls::notice(&theme, NoticeTone::Error, div().child(format!("Couldn’t load runs. {error}")), None)
-                    .mb(px(8.0)),
+                controls::notice(
+                    &theme,
+                    NoticeTone::Error,
+                    div().child(format!("Couldn’t load runs. {error}")),
+                    None,
+                )
+                .mb(px(8.0)),
             );
         }
         match runs {
@@ -1446,84 +1756,107 @@ impl Shell {
                     let busy = cancelling.contains(&run.id);
                     let open = run.clone();
                     let has_chat = !run.chat_id.is_empty() || run.cloud.is_some();
-                    list = list.child(
-                        div()
-                            .py(px(10.0))
-                            .when(index + 1 < count, |el| el.border_b_1().border_color(theme.border.opacity(0.5)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .min_w_0()
-                                                    .child(div().flex_none().child(title))
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_color(theme.text_muted)
-                                                            .child(format!(" · {}", format::run_source_label(&run.source))),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(controls::xxs())
-                                                    .text_color(theme.text_muted)
-                                                    .child(time),
-                                            ),
-                                    )
-                                    .when(active, |row| {
-                                        row.child(
-                                            controls::btn(
-                                                &theme,
-                                                SharedString::from(format!("automation-run-cancel-{}", run.id)),
-                                                Variant::Ghost,
-                                                None,
-                                                "Cancel",
-                                            )
-                                            .text_color(theme.text_muted)
-                                            .when(busy, |b| b.opacity(0.6))
-                                            .when(!busy, |b| {
-                                                b.on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.cancel_automation_run(cancel_id.clone(), cx)
-                                                }))
-                                            }),
-                                        )
-                                    })
-                                    .when(has_chat, |row| {
-                                        row.child(
-                                            controls::btn(
-                                                &theme,
-                                                SharedString::from(format!("automation-run-open-{}", run.id)),
-                                                Variant::Ghost,
-                                                None,
-                                                "Open",
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| this.open_automation_run(&open, cx))),
-                                        )
-                                    }),
-                            )
-                            .when_some(run.error.clone(), |el, error| {
-                                el.child(
+                    list =
+                        list.child(
+                            div()
+                                .py(px(10.0))
+                                .when(index + 1 < count, |el| {
+                                    el.border_b_1().border_color(theme.border.opacity(0.5))
+                                })
+                                .child(
                                     div()
-                                        .mt(px(4.0))
-                                        .pl(px(16.0))
-                                        .max_h(px(48.0))
-                                        .overflow_hidden()
-                                        .text_size(controls::xxs())
-                                        .text_color(theme.danger)
-                                        .child(error),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div().flex_none().size(px(6.0)).rounded_full().bg(dot),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .min_w_0()
+                                                        .child(div().flex_none().child(title))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_color(theme.text_muted)
+                                                                .child(format!(
+                                                                    " · {}",
+                                                                    format::run_source_label(
+                                                                        &run.source
+                                                                    )
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(controls::xxs())
+                                                        .text_color(theme.text_muted)
+                                                        .child(time),
+                                                ),
+                                        )
+                                        .when(active, |row| {
+                                            row.child(
+                                                controls::btn(
+                                                    &theme,
+                                                    SharedString::from(format!(
+                                                        "automation-run-cancel-{}",
+                                                        run.id
+                                                    )),
+                                                    Variant::Ghost,
+                                                    None,
+                                                    "Cancel",
+                                                )
+                                                .text_color(theme.text_muted)
+                                                .when(busy, |b| b.opacity(0.6))
+                                                .when(!busy, |b| {
+                                                    b.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.cancel_automation_run(
+                                                                cancel_id.clone(),
+                                                                cx,
+                                                            )
+                                                        },
+                                                    ))
+                                                }),
+                                            )
+                                        })
+                                        .when(has_chat, |row| {
+                                            row.child(
+                                                controls::btn(
+                                                    &theme,
+                                                    SharedString::from(format!(
+                                                        "automation-run-open-{}",
+                                                        run.id
+                                                    )),
+                                                    Variant::Ghost,
+                                                    None,
+                                                    "Open",
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_automation_run(&open, cx)
+                                                })),
+                                            )
+                                        }),
                                 )
-                            }),
-                    );
+                                .when_some(run.error.clone(), |el, error| {
+                                    el.child(
+                                        div()
+                                            .mt(px(4.0))
+                                            .pl(px(16.0))
+                                            .max_h(px(48.0))
+                                            .overflow_hidden()
+                                            .text_size(controls::xxs())
+                                            .text_color(theme.danger)
+                                            .child(error),
+                                    )
+                                }),
+                        );
                 }
                 body = body.child(list);
             }
@@ -1601,12 +1934,48 @@ impl Shell {
             updated_at: 0,
             next_run_at: next,
         };
-        let triage = rule("triage", "Production alert triage", serde_json::json!({"_tag":"slack","events":["message"],"channelIds":["C0ALERTS"],"keywords":[],"includeBotMessages":true,"botIds":["B0STACK"],"alertsOnly":true}), "auto_triage", true, None);
+        let triage = rule(
+            "triage",
+            "Production alert triage",
+            serde_json::json!({"_tag":"slack","events":["message"],"channelIds":["C0ALERTS"],"keywords":[],"includeBotMessages":true,"botIds":["B0STACK"],"alertsOnly":true}),
+            "auto_triage",
+            true,
+            None,
+        );
         self.automations.rows = Some(vec![
             triage.clone(),
-            rule("review", "Daily code review", serde_json::json!({"_tag":"schedule","cron":"0 9 * * 1","timezone":"Europe/London"}), "code_scan", true, zuse_automations::schedule::next(&a::AutomationTrigger::Schedule { cron: "0 9 * * 1".into(), timezone: "Europe/London".into(), once_at: None }, now).unwrap()),
-            rule("issues", "Fix new GitHub issues", serde_json::json!({"_tag":"github","events":["issues"],"repositories":["opcodehq/zuse"],"actions":["opened"]}), "new_session", true, None),
-            rule("changelog", "Weekly changelog", serde_json::json!({"_tag":"schedule","cron":"0 16 * * 5","timezone":"UTC"}), "new_session", false, None),
+            rule(
+                "review",
+                "Daily code review",
+                serde_json::json!({"_tag":"schedule","cron":"0 9 * * 1","timezone":"Europe/London"}),
+                "code_scan",
+                true,
+                zuse_automations::schedule::next(
+                    &a::AutomationTrigger::Schedule {
+                        cron: "0 9 * * 1".into(),
+                        timezone: "Europe/London".into(),
+                        once_at: None,
+                    },
+                    now,
+                )
+                .unwrap(),
+            ),
+            rule(
+                "issues",
+                "Fix new GitHub issues",
+                serde_json::json!({"_tag":"github","events":["issues"],"repositories":["opcodehq/zuse"],"actions":["opened"]}),
+                "new_session",
+                true,
+                None,
+            ),
+            rule(
+                "changelog",
+                "Weekly changelog",
+                serde_json::json!({"_tag":"schedule","cron":"0 16 * * 5","timezone":"UTC"}),
+                "new_session",
+                false,
+                None,
+            ),
         ]);
         self.set_route(Route::Automations, cx);
         match variant {
@@ -1615,7 +1984,9 @@ impl Shell {
             "row-menu" => self.automations.row_menu.open("triage".into()),
             "delete" => self.automations.delete = Some(triage.clone()),
             "agent" => self.start_automation_chat(AgentIntent::Generate, cx),
-            "editor" => self.open_automation_editor(triage.config.clone(), Some(triage.clone()), cx),
+            "editor" => {
+                self.open_automation_editor(triage.config.clone(), Some(triage.clone()), cx)
+            }
             "editor-new" => {
                 let config = self.default_automation_config(project_id.clone(), cx);
                 self.open_automation_editor(config, None, cx);
@@ -1636,7 +2007,8 @@ impl Shell {
                     chat_id: "chat-0".into(),
                     created_at: now - ago,
                     started_at: (status != a::AutomationRunStatus::Skipped).then_some(now - ago),
-                    finished_at: (status != a::AutomationRunStatus::Running).then_some(now - ago + secs * 1000),
+                    finished_at: (status != a::AutomationRunStatus::Running)
+                        .then_some(now - ago + secs * 1000),
                     error: error.map(str::to_owned),
                     output: None,
                     cloud: None,
@@ -1644,8 +2016,22 @@ impl Shell {
                 self.automations.history = Some(HistorySheet {
                     automation: triage,
                     runs: Some(vec![
-                        run("r1", "slack", a::AutomationRunStatus::Running, 90_000, 0, None),
-                        run("r2", "slack", a::AutomationRunStatus::Completed, 3 * 3_600_000, 64, None),
+                        run(
+                            "r1",
+                            "slack",
+                            a::AutomationRunStatus::Running,
+                            90_000,
+                            0,
+                            None,
+                        ),
+                        run(
+                            "r2",
+                            "slack",
+                            a::AutomationRunStatus::Completed,
+                            3 * 3_600_000,
+                            64,
+                            None,
+                        ),
                         run(
                             "r3",
                             "manual",
@@ -1654,7 +2040,14 @@ impl Shell {
                             12,
                             Some("The project directory is unavailable on this host."),
                         ),
-                        run("r4", "slack", a::AutomationRunStatus::Skipped, 2 * 86_400_000, 0, Some("Rate limit reached")),
+                        run(
+                            "r4",
+                            "slack",
+                            a::AutomationRunStatus::Skipped,
+                            2 * 86_400_000,
+                            0,
+                            Some("Rate limit reached"),
+                        ),
                     ]),
                     error: None,
                     cancelling: HashSet::new(),

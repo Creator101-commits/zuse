@@ -17,24 +17,40 @@ pub enum AutomationCommand {
     Catalog,
     /// Save an AutomationConfig JSON file. Use - to read stdin.
     Save {
+        /// AutomationConfig JSON file, or - to read standard input.
         file: std::path::PathBuf,
+        /// Existing automation ID to update; omit to create a new automation.
         #[arg(long, requires = "expected_revision")]
         id: Option<String>,
+        /// Revision returned by the catalog, required when updating.
         #[arg(long, requires = "id")]
         expected_revision: Option<u64>,
     },
     /// Start a run. Reuse --request-id when retrying an uncertain submission.
     Run {
+        /// Automation ID to run.
         id: String,
+        /// Stable request ID; reuse it when retrying the same run request.
         #[arg(long)]
         request_id: String,
     },
     /// Show recent runs and their output.
-    Runs { id: String },
+    Runs {
+        /// Automation ID whose run history to show.
+        id: String,
+    },
     /// Cancel a run belonging to this automation.
-    Cancel { id: String, run_id: String },
+    Cancel {
+        /// Automation ID that owns the run.
+        id: String,
+        /// Queued or active run ID to cancel.
+        run_id: String,
+    },
     /// Delete an automation after cancelling active runs.
-    Delete { id: String },
+    Delete {
+        /// Automation ID to delete.
+        id: String,
+    },
 }
 
 pub async fn run(config: crate::McpConfig, args: AutomationArgs) -> anyhow::Result<()> {

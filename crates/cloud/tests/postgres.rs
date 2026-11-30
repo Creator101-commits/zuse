@@ -3110,7 +3110,30 @@ for line in sys.stdin:
         client.closed.cancel();
         drop(client);
         let client = api.client().await;
-        client.client.call(zuse_rpc::methods::RELAY_COMMAND,json!({"chatId":"session-bob","entry":{"id":"explicit-run-after-grant","issuedBy":"cloud-ui","issuedAt":chrono::Utc::now().timestamp_millis(),"status":"pending","payload":{"kind":"run","messageId":"explicit-provider-message","request":{"prompt":"Run with the account credential","harness":"claude-code","model":"fixture","cwd":checkout,"sandbox":"workspace-write","autoApprove":false}}}})).await.unwrap();
+        let request = json!({"chatId":"session-bob","entry":{"id":"explicit-run-after-grant","issuedBy":"cloud-ui","issuedAt":chrono::Utc::now().timestamp_millis(),"status":"pending","payload":{"kind":"run","messageId":"explicit-provider-message","request":{"prompt":"Run with the account credential","harness":"claude-code","model":"fixture","cwd":checkout,"sandbox":"workspace-write","autoApprove":false}}}});
+        // A diagnostic gateway can reconnect before provider preparation has
+        // finished, especially in released guests. Reconnecting is not a
+        // readiness signal. Retry only that explicit transient refusal, with
+        // the identical command ID so an uncertain admission cannot run twice.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match client
+                    .client
+                    .call(zuse_rpc::methods::RELAY_COMMAND, request.clone())
+                    .await
+                {
+                    Ok(_) => break,
+                    Err(zuse_rpc::RpcError::Failed(code))
+                        if code == "runtime_preparation_pending" =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => panic!("Explicit run after provider preparation failed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("Provider preparation must finish before admitting the explicit run");
         client.closed.cancel();
         drop(client);
         let ran = tokio::time::timeout(Duration::from_secs(10), async {

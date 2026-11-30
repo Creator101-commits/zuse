@@ -5429,9 +5429,13 @@ impl DocHost {
                 "automation_command_identity_rejected".into(),
             ));
         }
-        let sessions = self.sessions().ok_or_else(|| EngineError::Other("executor unavailable".into()))?;
+        let sessions = self
+            .sessions()
+            .ok_or_else(|| EngineError::Other("executor unavailable".into()))?;
         let execution = sessions.execution_admission().enter()?;
-        execution.scope(self.admit_mailbox_admitted(chat_id, entry, None, sessions)).await
+        execution
+            .scope(self.admit_mailbox_admitted(chat_id, entry, None, sessions))
+            .await
     }
 
     /// Cancel an automation across both the command ledger and any held

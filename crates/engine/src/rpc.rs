@@ -1861,7 +1861,10 @@ fn forwardable(method: &str) -> bool {
     ) {
         return true;
     }
-    if zuse_protocol::automation::handles(method) || simulators::handles(method) || voice_remote::handles(method) {
+    if zuse_protocol::automation::handles(method)
+        || simulators::handles(method)
+        || voice_remote::handles(method)
+    {
         return true;
     }
     matches!(

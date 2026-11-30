@@ -8783,7 +8783,10 @@ impl Shell {
                 .titlebar_drag_region("plugins-titlebar", div().size_full(), cx)
                 .into_any_element();
         }
-        if matches!(self.route, Route::Automations | Route::Archives | Route::Usage | Route::Zapper) {
+        if matches!(
+            self.route,
+            Route::Automations | Route::Archives | Route::Usage | Route::Zapper
+        ) {
             return self
                 .titlebar_drag_region("plugins-titlebar", div().size_full(), cx)
                 .into_any_element();
@@ -9796,7 +9799,11 @@ impl Shell {
             && self.sidebar_is_active
             && !matches!(
                 self.route,
-                Route::Plugins | Route::Automations | Route::Archives | Route::Usage | Route::Zapper
+                Route::Plugins
+                    | Route::Automations
+                    | Route::Archives
+                    | Route::Usage
+                    | Route::Zapper
             );
         // Cards show an activity mark or the elapsed time in the top-right
         // corner. Row hover offers Archive and More in that same corner.
@@ -13387,16 +13394,19 @@ impl Shell {
         if let Some((project, _)) = self.space_menu.as_open().cloned() {
             match event.keystroke.key.as_str() {
                 "escape" => self.close_space_menu(cx),
-                "up" => self.space_menu_active=(self.space_menu_active+4)%5,
-                "down" => self.space_menu_active=(self.space_menu_active+1)%5,
-                "home" => self.space_menu_active=0,
-                "end" => self.space_menu_active=4,
+                "up" => self.space_menu_active = (self.space_menu_active + 4) % 5,
+                "down" => self.space_menu_active = (self.space_menu_active + 1) % 5,
+                "home" => self.space_menu_active = 0,
+                "end" => self.space_menu_active = 4,
                 "enter" | "space" => match self.space_menu_active {
-                    0 => self.open_rename_space(project,cx),
-                    1 => self.open_project_archives(project,window,cx),
-                    2 => self.open_usage(Some(project),true,cx),
-                    3 => self.open_automations(project,cx),
-                    _ => {self.close_space_menu(cx);self.delete_space_confirm=Some(project);},
+                    0 => self.open_rename_space(project, cx),
+                    1 => self.open_project_archives(project, window, cx),
+                    2 => self.open_usage(Some(project), true, cx),
+                    3 => self.open_automations(project, cx),
+                    _ => {
+                        self.close_space_menu(cx);
+                        self.delete_space_confirm = Some(project);
+                    }
                 },
                 _ => return,
             }
