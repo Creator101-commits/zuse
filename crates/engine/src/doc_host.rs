@@ -8310,19 +8310,45 @@ mod publication_eviction_tests {
         .await
         .unwrap();
         assert!(lock(&handle.chat2).as_ref().unwrap().stats().pending_pushes > 0);
+        // Keep the stopped client offline: its durable outbox would otherwise
+        // let the scheduler readmit it while this fixture exercises eviction.
+        host.inner.edge_disconnected.store(true, Ordering::Release);
+        // Retain newer handles so eviction pressure survives transient worker
+        // references to the oldest document instead of evicting a newer one.
+        let mut other_handles = Vec::new();
         for i in 0..WARM_DOC_CAP {
-            host.open(&format!("other-{i}")).unwrap();
+            other_handles.push(host.open(&format!("other-{i}")).unwrap());
         }
 
         host.stop_sync(&handle).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            // stop_sync cancels workers; their handle/doc references release
+            // asynchronously. Only the cache and this caller should remain.
+            while host.pinned(&handle) || Arc::strong_count(&handle) != 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stopped document workers release their references");
         assert!(
             !host.pinned(&handle),
             "durably queued ops need not retain the whole doc in memory"
         );
         drop(handle);
         host.open("overflow").unwrap();
-        host.evict_over_budget();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                host.evict_over_budget();
+                if !lock(&host.inner.handles).contains_key("evicted") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("oldest unpinned document is evicted");
         assert!(!lock(&host.inner.handles).contains_key("evicted"));
+        drop(other_handles);
         let before = store.pending_chat_updates("evicted").unwrap();
         let reopened = host.open("evicted").unwrap();
         assert_eq!(

@@ -1880,6 +1880,12 @@ async fn wrong_id_respond_is_rejected_and_correct_answer_still_resumes() {
         "answered turn to complete",
     )
     .await;
+    // The document is finalized before the session publishes its terminal status.
+    wait_for(
+        || core.sessions.session_status(CHAT).map(|s| s.status) == Some(SessionStatus::Idle),
+        "answered session to become idle",
+    )
+    .await;
     assert_eq!(
         core.sessions.session_status(CHAT).map(|s| s.status),
         Some(SessionStatus::Idle)
@@ -3477,7 +3483,18 @@ async fn publish_visual_lands_in_the_live_turn() {
         text: "Building it.".into(),
     })
     .unwrap();
-    wait_for(|| core.sessions.turn_in_flight(CHAT), "turn starts").await;
+    wait_for(
+        || {
+            entries_now(&core).iter().any(|e| {
+                e.role == MessageRole::Assistant
+                    && e.parts.iter().any(|p| {
+                        matches!(p, MessagePart::Text { text, .. } if text.ends_with("Building it."))
+                    })
+            })
+        },
+        "text before visual",
+    )
+    .await;
     let broken = publish(CHAT, "return ui.text { 'x', color = '#f00' }")
         .await
         .unwrap_err()
@@ -3489,6 +3506,18 @@ async fn publish_visual_lands_in_the_live_turn() {
         text: "Uploads dominate.".into(),
     })
     .unwrap();
+    wait_for(
+        || {
+            entries_now(&core).iter().any(|e| {
+                e.role == MessageRole::Assistant
+                    && e.parts.iter().any(|p| {
+                        matches!(p, MessagePart::Text { text, .. } if text == "Uploads dominate.")
+                    })
+            })
+        },
+        "text after visual",
+    )
+    .await;
     // A UI block in the same turn keeps its spec through the doc (it once
     // lost it on write and read back as "UI block unavailable").
     const SPEC: &str = r#"root = BarChart("Load", [{label: "A", value: 3}], "ms")"#;
