@@ -2922,7 +2922,9 @@ impl Pickers {
                 .model_rows(cx)
                 .iter()
                 .position(|candidate| {
-                    candidate.harness == row.harness && candidate.model.id == row.model.id
+                    candidate.harness == row.harness
+                        && candidate.model.id == row.model.id
+                        && candidate.account_id == row.account_id
                 })
                 .unwrap_or(self.active);
             self.scroll_to_model_row(self.active, gpui::ScrollStrategy::Nearest, cx);

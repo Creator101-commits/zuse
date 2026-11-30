@@ -298,15 +298,12 @@ impl Pickers {
         })
     }
 
-    /// Keep the highlight on `harness`/`model` after the list re-sorts.
-    fn follow_row(&mut self, harness: HarnessId, model: &str, cx: &App) {
+    /// Keep the highlight on the same account and model after the list re-sorts.
+    fn follow_row(&mut self, harness: HarnessId, model: &str, account_id: Option<&str>, cx: &App) {
         if let Some(ix) = self.model_rows(cx).iter().position(|row| {
             row.harness == harness
                 && row.model.id == model
-                && row
-                    .account_id
-                    .as_deref()
-                    .is_none_or(|id| self.effective_account_id(harness, cx).as_deref() == Some(id))
+                && row.account_id.as_deref() == account_id
         }) {
             self.active = ix;
         }
@@ -347,7 +344,7 @@ impl Pickers {
         }
         self.pick_row_account(&row, cx);
         self.pick_model(model.to_owned(), cx);
-        self.follow_row(harness, model, cx);
+        self.follow_row(harness, model, row.account_id.as_deref(), cx);
         self.row_is_selected(&row, cx)
     }
 
@@ -412,11 +409,16 @@ impl Pickers {
         model: &str,
         cx: &mut Context<Self>,
     ) {
+        let account_id = self
+            .model_rows(cx)
+            .get(self.active)
+            .filter(|row| row.harness == harness && row.model.id == model)
+            .and_then(|row| row.account_id.clone());
         self.reload_defaults();
         self.defaults.toggle_favorite(harness, model);
         self.persist_defaults();
         self.catalog_rev += 1;
-        self.follow_row(harness, model, cx);
+        self.follow_row(harness, model, account_id.as_deref(), cx);
         self.scroll_to_model_row(self.active, gpui::ScrollStrategy::Nearest, cx);
         cx.notify();
     }
