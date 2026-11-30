@@ -50,6 +50,24 @@ import ZuseCore
     }
   }
 
+  /// A small on-device log of transcript trouble (sizes and counts, never message text), in
+  /// `tmp/transcript-events.log`, to copy off a test phone over USB.
+  enum TranscriptLog {
+    @MainActor static func note(_ event: String) {
+      let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "transcript-events.log")
+      let line = "\(Date().ISO8601Format()) \(event)\n"
+      if let handle = try? FileHandle(forWritingTo: url) {
+        defer { try? handle.close() }
+        // Kept small: a long-running phone doesn't grow it past about 200 KB.
+        if (try? handle.seekToEnd()) ?? 0 > 200_000 { try? handle.truncate(atOffset: 0) }
+        try? handle.write(contentsOf: Data(line.utf8))
+      } else {
+        try? Data(line.utf8).write(to: url)
+      }
+    }
+  }
+
   private struct TranscriptScroll: View {
     let sessionID: String
     let items: [TimelineItem]
@@ -62,11 +80,8 @@ import ZuseCore
     /// Whether new content scrolls into view: true at the latest message, false once the reader
     /// takes hold of the list, and true again when they let go at the bottom.
     @State private var following = !TranscriptPreviewFlags.startAtTop
-    /// Hidden while a chat settles the first time it opens, then faded in. A chat already shown
-    /// once in this run is never hidden again, even if its view is rebuilt mid-conversation.
-    @State private var settled = false
-    @MainActor private static var shown = Set<String>()
-    @State private var geometryChanges = 0
+    /// Whether the reader's finger or a fling is moving the list.
+    @State private var scrolling = false
 
     var body: some View {
       ScrollView {
@@ -89,20 +104,19 @@ import ZuseCore
       .contentMargins(.bottom, bottomInset, for: .scrollContent)
       // Scrolling back to read puts the keyboard away at once, as it did before.
       .scrollDismissesKeyboard(.immediately)
-      .onScrollGeometryChange(for: [Int].self) { geometry in
-        // Watched only while opening: once shown, scrolling must not redraw the list.
-        settled
-          ? []
-          : [
-            Int(geometry.contentSize.height), Int(geometry.contentOffset.y),
-            Int(geometry.containerSize.height), Int(geometry.contentInsets.bottom),
-          ]
-      } action: { _, _ in
-        // Opening, the composer measures itself, the tab bar leaves and rows load for the
-        // first time, each moving the list; it shows once that has stopped.
-        if !settled { geometryChanges += 1 }
+      // A lazy list places rows it hasn't drawn by estimate. If those estimates shrink after a
+      // jump to the end, the view can rest past the end of the content and show nothing; when
+      // the list is at rest there, it goes back to the latest message.
+      .onScrollGeometryChange(for: Bool.self) { geometry in
+        Self.isPastEnd(geometry)
+      } action: { _, pastEnd in
+        guard pastEnd, !scrolling else { return }
+        TranscriptLog.note("past end at rest with \(items.count) rows; returning to the latest")
+        following = true
+        scrollToEnd()
       }
       .onScrollPhaseChange { old, phase, context in
+        scrolling = phase != .idle
         if phase == .interacting {
           following = false
         } else if phase == .idle, old == .interacting || old == .decelerating {
@@ -112,25 +126,20 @@ import ZuseCore
       }
       // While following, new content and a resized composer bring the end into view exactly.
       .onChange(of: items.last) { followLatest() }
+      .onChange(of: items.count) { old, new in
+        // A chat that empties while open shows nothing; note it to tell that from a scroll.
+        if old > 0, new == 0 { TranscriptLog.note("rows went from \(old) to none") }
+      }
       .onChange(of: bottomInset) { followLatest() }
       .accessibilityIdentifier("chat-transcript")
-      .opacity(settled || Self.shown.contains(sessionID) ? 1 : 0)
       .task {
-        if Self.shown.contains(sessionID) {
-          settled = true
-          return
+        // Opening, rows measure and the composer settles after the first layout; the end is set
+        // again once they have, without hiding the list.
+        for delay in [100, 400] {
+          try? await Task.sleep(for: .milliseconds(delay))
+          if Task.isCancelled { return }
+          followLatest()
         }
-        // Shown once the geometry has been still for 150 ms, and after 0.6 s at the latest.
-        let opened = ContinuousClock.now
-        var seen = -1
-        while !settled, !Task.isCancelled, ContinuousClock.now - opened < .milliseconds(600) {
-          if seen == geometryChanges, ContinuousClock.now - opened > .milliseconds(150) { break }
-          seen = geometryChanges
-          try? await Task.sleep(for: .milliseconds(150))
-        }
-        followLatest()
-        Self.shown.insert(sessionID)
-        withAnimation(.easeOut(duration: 0.15)) { settled = true }
       }
     }
 
@@ -150,6 +159,13 @@ import ZuseCore
       var quiet = Transaction()
       quiet.disablesAnimations = true
       withTransaction(quiet) { position.scrollTo(edge: .bottom) }
+    }
+    /// Resting beyond the last row by more than a bounce: nothing on screen.
+    private static func isPastEnd(_ geometry: ScrollGeometry) -> Bool {
+      let end =
+        geometry.contentSize.height + geometry.contentInsets.bottom
+        - geometry.containerSize.height
+      return geometry.contentSize.height > 0 && geometry.contentOffset.y > max(0, end) + 80
     }
     /// Within a short distance of the end counts as reading the latest message.
     private static func isAtLatest(_ geometry: ScrollGeometry) -> Bool {
