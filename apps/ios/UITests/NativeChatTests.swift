@@ -1,4 +1,5 @@
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 
 final class NativeChatTests: XCTestCase {
@@ -43,6 +44,20 @@ final class NativeChatTests: XCTestCase {
     paste()
     XCTAssertTrue(app.buttons["Remove"].firstMatch.waitForExistence(timeout: 20))
     XCTAssertEqual(input.value as? String, "Keep this pasted draft")
+    app.buttons["Remove"].firstMatch.tap()
+    input.tap()
+    input.typeText(
+      String(repeating: XCUIKeyboardKey.delete.rawValue, count: "Keep this pasted draft".count))
+    UIPasteboard.general.items = [
+      [
+        UTType.png.identifier: image.pngData()!,
+        UTType.utf8PlainText.identifier: "Image alternate text",
+      ],
+      [UTType.utf8PlainText.identifier: "Caption with image"],
+    ]
+    paste()
+    XCTAssertTrue(app.buttons["Remove"].firstMatch.waitForExistence(timeout: 20))
+    XCTAssertEqual(input.value as? String, "Caption with image")
     app.buttons["Remove"].firstMatch.tap()
     UIPasteboard.general.items = []
   }

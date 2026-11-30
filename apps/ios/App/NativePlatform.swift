@@ -697,15 +697,36 @@ struct ComposerHeightKey: PreferenceKey {
 
     override func paste(_ sender: Any?) {
       guard isEditable else { return }
-      let images = UIPasteboard.general.itemProviders.filter {
+      let pasteboard = UIPasteboard.general
+      let providers = pasteboard.itemProviders
+      let images = providers.filter {
         $0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
       }
       guard !images.isEmpty else {
         super.paste(sender)
         return
       }
-      // Never pass image representations to UITextView, where they become inline attachments.
+      // Only separate text items go through native insertion; image representations must
+      // never become inline attachments or leak their alternate text into the draft.
+      let plainText = pasteboard.items.enumerated().compactMap { index, item -> String? in
+        guard providers.indices.contains(index),
+          !providers[index].hasItemConformingToTypeIdentifier(UTType.image.identifier)
+        else { return nil }
+        for identifier in [
+          UTType.utf8PlainText.identifier, UTType.utf16PlainText.identifier,
+          UTType.plainText.identifier, UTType.text.identifier,
+        ] {
+          if let value = item[identifier] as? String { return value }
+          if let bytes = item[identifier] as? Data {
+            return String(
+              data: bytes, encoding: identifier == UTType.utf16PlainText.identifier ? .utf16 : .utf8
+            )
+          }
+        }
+        return nil
+      }.joined(separator: "\n")
       onPasteImages?(images)
+      if !plainText.isEmpty { insertText(plainText) }
     }
   }
 
@@ -738,10 +759,13 @@ struct ComposerHeightKey: PreferenceKey {
       let data: Data
       let format: UTType
       if type == .image {
-        guard let png = UIImage(data: bytes)?.pngData() else {
-          throw ClientError("The pasted image could not be read.")
-        }
-        data = png
+        data = try await Task.detached(priority: .userInitiated) {
+          guard let png = UIImage(data: bytes)?.pngData(), png.count <= Attachments.maximumBytes
+          else {
+            throw ClientError("The pasted image could not be read or is larger than 100 MB.")
+          }
+          return png
+        }.value
         format = .png
       } else {
         data = bytes

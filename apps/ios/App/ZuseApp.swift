@@ -616,7 +616,9 @@ struct WorkspaceView: View {
     }
   }
   private func importFile(_ result: Result<URL, Error>) {
+    guard let lease = workspace.beginAttachmentImport() else { return }
     Task {
+      defer { workspace.endAttachmentImport(lease) }
       do {
         let url = try result.get()
         let access = url.startAccessingSecurityScopedResource()
@@ -646,7 +648,11 @@ struct WorkspaceView: View {
     let operation = photoImport
     // Clear immediately so the same image can be chosen again, including after a failed import.
     photo = nil
+    guard target == workspace.sessionSelection, let lease = workspace.beginAttachmentImport() else {
+      return
+    }
     Task {
+      defer { workspace.endAttachmentImport(lease) }
       do {
         guard target == workspace.sessionSelection else { return }
         guard let data = try await value.loadTransferable(type: Data.self), !data.isEmpty else {
@@ -672,7 +678,9 @@ struct WorkspaceView: View {
     private func pasteImages(_ providers: [NSItemProvider]) {
       // Capture synchronously in the Paste action, before any provider starts loading.
       let target = workspace.sessionSelection
+      guard let lease = workspace.beginAttachmentImport() else { return }
       Task {
+        defer { workspace.endAttachmentImport(lease) }
         for provider in providers {
           guard target == workspace.sessionSelection else { return }
           do {
@@ -1398,7 +1406,7 @@ struct WorkspaceView: View {
       }
     } label: {
       Group {
-        if workspace.uploading {
+        if workspace.uploading || workspace.importingAttachment {
           ProgressView()
         } else {
           Image(systemName: "plus").font(.system(size: 20))
@@ -1406,7 +1414,7 @@ struct WorkspaceView: View {
       }.frame(width: 44, height: 48).contentShape(Rectangle())
     }.foregroundStyle(.secondary).accessibilityLabel("Add attachment")
       .disabled(
-        !workspace.composerEditable || workspace.uploading
+        !workspace.composerEditable || workspace.uploading || workspace.importingAttachment
           || workspace.connectionState != "Connected")
   }
   @ViewBuilder private var modelMenu: some View {

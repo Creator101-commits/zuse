@@ -146,6 +146,18 @@ import ZuseCore
   private var source: Source?
   var attachments: [JSONValue] = []
   var uploading: Bool { sessionActivity.isActive(.upload) }
+  var importingAttachment: Bool { sessionActivity.isActive(.attachmentImport) }
+  /// Reserve the draft synchronously, before a picker or clipboard provider suspends.
+  func beginAttachmentImport() -> SessionActivity.Lease? {
+    guard composerEditable, !sending, !uploading, !importingAttachment,
+      connectionState == "Connected", selectedSession != nil
+    else {
+      error = "Wait for the current attachment or send to finish, then attach the image again."
+      return nil
+    }
+    return sessionActivity.begin(.attachmentImport)
+  }
+  func endAttachmentImport(_ lease: SessionActivity.Lease) { sessionActivity.end(lease) }
   var outbox: [PendingMessage] = []
   private var archive: ArchiveStore?
   private var archives: [String: ArchiveStore] = [:]
@@ -1340,7 +1352,7 @@ import ZuseCore
   }
   var canSend: Bool {
     sessionReady && selectedSession != nil && archive != nil && !sending && !enqueueing
-      && !uploading
+      && !uploading && !importingAttachment
   }
   var selectedModelOptions: [String: String] {
     get {
