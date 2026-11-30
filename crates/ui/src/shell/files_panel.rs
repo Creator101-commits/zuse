@@ -250,6 +250,9 @@ impl Shell {
             .map(|chat| chat.id.as_str())
             .chain(cloud_session.as_deref())
             .collect::<std::collections::HashSet<_>>();
+        // Only the tree is dropped: a chat's Files tab stays in its strip
+        // and [`Self::files_explorer`] builds a fresh tree when it shows
+        // again (a cloud chat counts as live only while it is in front).
         for key in self.files.keys().filter(|key| !live.contains(key.as_str())) {
             self.panels.update(key, |panels| panels.files_open = false);
         }
@@ -275,16 +278,23 @@ impl Shell {
         self.right_pane_open(cx) && self.resolved_right_active(cx) == RightSurface::Files
     }
 
-    pub(super) fn add_files_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The current chat's tree, built on first use or after
+    /// [`Self::prune_file_explorers`] dropped it. `None` on the new-session
+    /// canvas and while a cloud conversation is still connecting.
+    pub(super) fn files_explorer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<FilesSurface>> {
         if self
             .cloud_conversation
             .as_ref()
             .is_some_and(|view| !view.read(cx).ready(cx))
         {
-            return;
+            return None;
         }
         if self.active_chat.is_empty() {
-            return;
+            return None;
         }
         let key = self.panel_key(cx);
         if !self.files.contains_key(&key) {
@@ -361,18 +371,24 @@ impl Shell {
             self.files.insert(key.clone(), files);
             self.files_subs.insert(key.clone(), sub);
         }
+        self.files.get(&key).cloned()
+    }
+
+    pub(super) fn add_files_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(files) = self.files_explorer(window, cx) else {
+            return;
+        };
+        let key = self.panel_key(cx);
         push_unique_right_surface(
             self.right_tabs.entry(key.clone()).or_default(),
             RightSurface::Files,
         );
         self.set_surfaces_open(true, cx);
         self.set_right_active(RightSurface::Files, cx);
-        if let Some(files) = self.files.get(&key).cloned() {
-            files.update(cx, |files, cx| {
-                files.ensure_loaded(cx);
-                files.focus_explorer(window, cx);
-            });
-        }
+        files.update(cx, |files, cx| {
+            files.ensure_loaded(cx);
+            files.focus_explorer(window, cx);
+        });
         self.composer
             .update(cx, |composer, _| composer.focus_pending = false);
         cx.notify();
@@ -654,6 +670,59 @@ mod tests {
                 assert!(shell.right_surface_rows(cx).is_empty());
                 // The tree itself is kept for the next open.
                 assert!(shell.files.contains_key("chat"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_dropped_tree_comes_back_behind_its_files_tab(cx: &mut TestAppContext) {
+        use super::super::panel_menu::PanelChoice;
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Theme::default());
+            crate::app_menus::init(cx);
+        });
+        let window = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            Shell::new(
+                state,
+                EngineBootConfig {
+                    target: None,
+                    data_dir: dir.path().into(),
+                    ipc_port: 0,
+                    edge_url: "http://127.0.0.1:1".into(),
+                    edge_token: None,
+                    org_id: None,
+                    workos_client_id: None,
+                    default_harness: zuse_protocol::HarnessId::Mock,
+                },
+                cx,
+            )
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.active_chat = "away".into();
+                shell.reduced_motion = true;
+                shell.add_files_surface(window, cx);
+                let first = shell.files["away"].entity_id();
+                assert!(shell.files_tab_shown(cx));
+                assert!(!shell.panel_choices(false, cx).contains(&PanelChoice::Files));
+
+                // Out of view (a cloud chat behind another one) its tree is
+                // dropped, but the Files tab stays open where the user left it.
+                shell.state.update(cx, |state, _| state.chats_synced = true);
+                shell.prune_file_explorers(cx);
+                assert!(!shell.files.contains_key("away"));
+                assert!(shell.files_tab_shown(cx));
+                assert_eq!(shell.right_surface_rows(cx).len(), 1);
+                assert!(!shell.panel_choices(false, cx).contains(&PanelChoice::Files));
+
+                // Drawing the pane (`render_right_pane`) asks for the tree,
+                // which brings a fresh one back behind the tab.
+                assert!(shell.files_explorer(window, cx).is_some());
+                assert_ne!(shell.files["away"].entity_id(), first);
+                assert!(shell.files_tab_shown(cx));
             })
             .unwrap();
     }
