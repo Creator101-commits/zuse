@@ -2997,7 +2997,17 @@ mod tests {
             .call("test_setup_script", json!({"setup_script":"echo ready"}))
             .await
             .unwrap();
-        assert_eq!(tested["output"], "ready");
+        assert_eq!(tested["succeeded"], true);
+        let output = tested["output"].as_str().unwrap();
+        assert_eq!(output.lines().next(), Some("ready"));
+        // The real tool also reports warnings about this computer's agent
+        // folders. Their permissions are not part of this routing test.
+        assert!(
+            output
+                .lines()
+                .skip(1)
+                .all(|line| line.starts_with("WARNING: "))
+        );
         assert_eq!(capture.0.lock().unwrap().len(), 3, "tests run locally");
     }
 
