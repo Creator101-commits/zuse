@@ -1229,6 +1229,115 @@ mod pinned_session_tests {
     }
 
     #[gpui::test]
+    fn shared_project_drag_keeps_its_row_visible_and_restores_an_outside_release(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        exercise_shared_project_outside_release(cx, true);
+    }
+
+    #[gpui::test]
+    fn shared_project_drag_keeps_its_returning_row_visible(cx: &mut gpui::TestAppContext) {
+        exercise_shared_project_outside_release(cx, false);
+    }
+
+    fn exercise_shared_project_outside_release(
+        cx: &mut gpui::TestAppContext,
+        reduced_motion: bool,
+    ) {
+        use super::*;
+
+        struct SharedSidebar(Entity<Shell>);
+        impl Render for SharedSidebar {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |shell, cx| {
+                    div()
+                        .w(px(280.))
+                        .h(px(800.))
+                        .child(shell.render_multi_computer_sidebar(&Theme::default(), cx))
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let window = pin_test_shell(cx, dir.path());
+        let shell = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+        shell.update(cx, |shell, cx| {
+            shell.reduced_motion = reduced_motion;
+            shell.settings.sidebar_organization = SidebarOrganization::ByProject;
+            shell.settings.sidebar_project_density = SidebarDensity::Compact;
+            shell.state.update(cx, |state, _| {
+                state.workspace_scope = Some(WorkspaceScope::Local);
+                state.local_device_id = Some("local".into());
+                state.spaces = vec![
+                    serde_json::from_value(serde_json::json!({
+                        "id": "project", "deviceId": "local", "path": "/project",
+                        "createdAt": Utc::now(),
+                    }))
+                    .unwrap(),
+                ];
+                state.chats = ["first", "middle", "last"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, id)| {
+                        let mut chat = pin_test_chat(id);
+                        chat.device_id = "local".into();
+                        chat.space_id = Some("project".into());
+                        chat.created_at = Utc::now() - chrono::Duration::minutes(index as i64);
+                        chat
+                    })
+                    .collect();
+            });
+        });
+        let (_, cx) = cx.add_window_view(|_, _| SharedSidebar(shell.clone()));
+        let original = cx.debug_bounds("chat-middle").expect("middle row");
+        let from = original.center();
+        cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(
+            from + gpui::point(px(10.), px(0.)),
+            Some(MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.sidebar_session_transfer.is_some())
+        });
+        assert!(
+            cx.debug_bounds("session-slot-middle").is_some(),
+            "keep its layout slot"
+        );
+        assert!(
+            cx.debug_bounds("chat-middle").is_some(),
+            "the lifted row must be painted too"
+        );
+
+        // No sidebar drop handler runs for a release outside its bounds.
+        let outside = gpui::point(px(500.), from.y);
+        cx.simulate_mouse_move(outside, Some(MouseButton::Left), gpui::Modifiers::default());
+        cx.simulate_mouse_up(outside, MouseButton::Left, gpui::Modifiers::default());
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+        shell.read_with(cx, |shell, cx| {
+            assert!(
+                shell.sidebar_session_transfer.is_none(),
+                "ended drags must release their spacer"
+            );
+            assert_eq!(shell.sidebar_session_return.is_none(), reduced_motion);
+            assert_eq!(shell.state.read(cx).chats.len(), 3);
+        });
+        if reduced_motion {
+            assert!(cx.debug_bounds("sidebar-lifted-session").is_none());
+            assert_eq!(cx.debug_bounds("chat-middle"), Some(original));
+        } else {
+            assert!(cx.debug_bounds("sidebar-lifted-session").is_some());
+            assert!(
+                cx.debug_bounds("chat-middle").is_some(),
+                "paint the return, not only its spacer"
+            );
+        }
+    }
+
+    #[gpui::test]
     fn session_section_drops_preserve_live_activity_order(cx: &mut gpui::TestAppContext) {
         exercise_session_section_drops(cx, false, true);
     }
@@ -5792,6 +5901,20 @@ impl Shell {
         shared_projects: Option<SharedProjectView<'_>>,
         cx: &mut Context<Self>,
     ) -> SidebarSessionRows {
+        // Every presentation, including shared project groups, must retire a
+        // drag that ended outside a drop target before replacing its row with
+        // a spacer. Some presentations bypass render_sidebar_session_items.
+        if self.sidebar_session_transfer.as_ref().is_some_and(|drag| {
+            !cx.has_active_drag() || !self.sidebar_session_transfer_is_valid(&drag.payload, cx)
+        }) {
+            self.cancel_sidebar_session_transfer(cx);
+        }
+        if self.pinned_session_drag.is_some()
+            && (!cx.has_active_drag() || !self.pinned_session_drag_is_valid(cx))
+        {
+            self.cancel_pinned_session_drag(cx);
+        }
+
         let mut projects = std::collections::HashMap::new();
         let cloud_groups = self.cloud_sidebar_groups(cx);
         let group_labels = {

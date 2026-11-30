@@ -11387,19 +11387,6 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> SidebarSessionItems {
-        if self.sidebar_session_transfer.as_ref().is_some_and(|drag| {
-            !cx.has_active_drag() || !self.sidebar_session_transfer_is_valid(&drag.payload, cx)
-        }) {
-            self.cancel_sidebar_session_transfer(cx);
-        }
-        // A release outside the sidebar ends GPUI's drag without calling the
-        // sidebar drop handler. Heal the ephemeral slide state here.
-        if self.pinned_session_drag.is_some()
-            && (!cx.has_active_drag() || !self.pinned_session_drag_is_valid(cx))
-        {
-            self.cancel_pinned_session_drag(cx);
-        }
-
         self.forget_unlisted_chat_hover(cx);
 
         // Keyed rows: (stable key, estimated height, element) — the key + height

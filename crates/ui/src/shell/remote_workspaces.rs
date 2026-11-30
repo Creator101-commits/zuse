@@ -354,15 +354,18 @@ impl Shell {
         seen_clouds: &mut HashSet<String>,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Vec<(
-        String,
-        String,
+    ) -> (
+        Vec<(
+            String,
+            String,
+            Option<AnyElement>,
+            i64,
+            bool,
+            AnyElement,
+            Vec<ComputerChat>,
+        )>,
         Option<AnyElement>,
-        i64,
-        bool,
-        AnyElement,
-        Vec<ComputerChat>,
-    )> {
+    ) {
         self.pull_settings(cx);
         let mut rows = self.render_active_rows_for_computer(
             theme,
@@ -372,6 +375,10 @@ impl Shell {
             }),
             cx,
         );
+        let moving = rows
+            .moving_row
+            .take()
+            .map(|(row, height)| self.render_moving_sidebar_session(row, height, theme));
         let visible = self.sidebar_visible_order_for_projects(true, cx);
         let pins = self.active_sidebar_pins(cx);
         let custom_sections = self.active_sidebar_sections(cx);
@@ -484,7 +491,7 @@ impl Shell {
                 ),
             );
         }
-        output
+        (output, moving)
     }
 
     fn render_shared_projects(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -494,6 +501,7 @@ impl Shell {
             Option<AnyElement>,
             Vec<(i64, bool, AnyElement, Vec<ComputerChat>)>,
         )> = Vec::new();
+        let mut moving_rows = Vec::new();
         let computers: Vec<_> =
             std::iter::once((None, "local".to_owned(), "This computer".to_owned(), None))
                 .chain(
@@ -533,7 +541,7 @@ impl Shell {
                 .filter(|(_, target)| target.computer == key)
                 .map(|(index, target)| (target.chat.clone(), index))
                 .collect();
-            let rows = if let Some(shell) = shell {
+            let (rows, moving) = if let Some(shell) = shell {
                 shell.update(cx, |shell, cx| {
                     shell.sidebar_is_active = self.active_remote_workspace == index;
                     shell.computer_jump_slots = Some(slots);
@@ -564,6 +572,7 @@ impl Shell {
                     cx,
                 )
             };
+            moving_rows.extend(moving);
             for (row_index, (group, title, header, time, toggle, element, navigation)) in
                 rows.into_iter().enumerate()
             {
@@ -697,7 +706,10 @@ impl Shell {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.sidebar_scroll)
-                    .children(elements),
+                    .children(elements)
+                    // The source slot stays in its project; paint the carried
+                    // row once above the list, including its return animation.
+                    .children(moving_rows),
             )
             .child(
                 div()
