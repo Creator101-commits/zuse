@@ -5,10 +5,22 @@ on:
     branches: [main]
     paths:
       - apps/ios/**
+      - crates/engine/src/workspace_files/**
+      - crates/engine/src/workspace_files.rs
+      - crates/engine/src/rpc.rs
+      - crates/engine/tests/workspace_files.rs
+      - crates/engine/tests/device_routing.rs
+      - crates/protocol/src/**
       - .github/workflows/native-client-core.yml
   pull_request:
     paths:
       - apps/ios/**
+      - crates/engine/src/workspace_files/**
+      - crates/engine/src/workspace_files.rs
+      - crates/engine/src/rpc.rs
+      - crates/engine/tests/workspace_files.rs
+      - crates/engine/tests/device_routing.rs
+      - crates/protocol/src/**
       - .github/workflows/native-client-core.yml
   workflow_dispatch:
 
@@ -57,7 +69,7 @@ jobs:
           xcodebuild -project apps/ios/Zuse.xcodeproj -scheme Zuse
           -sdk iphonesimulator -destination 'generic/platform=iOS Simulator'
           -derivedDataPath apps/ios/DerivedData CODE_SIGNING_ALLOWED=NO build
-      - name: Composer paste and photo picker regression tests
+      - name: Composer and connected file preview regression tests
         run: |
           port_file="$RUNNER_TEMP/native-client-rpc-port"
           ZUSE_FIXTURE_PORT_FILE="$port_file" bun apps/ios/scripts/rpc-fixture.ts > "$RUNNER_TEMP/native-client-rpc.log" 2>&1 &
@@ -83,6 +95,7 @@ jobs:
             -resultBundlePath .context/ios-composer.xcresult \
             -only-testing:ZuseUITests/NativeChatTests/testComposerPastesTextAndImagesAsAttachments \
             -only-testing:ZuseUITests/NativeChatTests/testPhotoLibraryPresentsFromAttachmentMenu \
+            -only-testing:ZuseUITests/NativeChatTests/testFileCitationsAndAttachmentsOpenPreviewPanes \
             -only-testing:ZuseUITests/NativeChatTests/testComposerCollapsesAndNewChatHasDestinationInside \
             CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
       - uses: actions/upload-artifact@v4

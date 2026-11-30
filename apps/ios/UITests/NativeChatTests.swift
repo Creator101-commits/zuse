@@ -414,6 +414,92 @@ final class NativeChatTests: XCTestCase {
     diffCapture.lifetime = .keepAlways
     add(diffCapture)
   }
+  /// A fixture-backed host PDF opens beside the conversation, keeping its draft and pane identity.
+  @MainActor func testFileCitationsAndAttachmentsOpenPreviewPanes() throws {
+    guard let url = ProcessInfo.processInfo.environment["ZUSE_IOS_FIXTURE_URL"] else {
+      throw XCTSkip("Requires the hosted RPC fixture.")
+    }
+    let app = XCUIApplication()
+    app.launchArguments = ["--rpc-fixture", "--file-preview-fixture", "--tab=chats"]
+    app.launchEnvironment["ZUSE_IOS_FIXTURE_URL"] =
+      url + (url.contains("?") ? "&" : "?") + "filePreview=1"
+    app.launch()
+    let chat = app.buttons["Fixture conversation"]
+    if chat.waitForExistence(timeout: 10) {
+      chat.tap()
+    } else {
+      let link = app.staticTexts["Fixture conversation"].firstMatch
+      XCTAssertTrue(link.waitForExistence(timeout: 10))
+      link.tap()
+    }
+    let citation = app.buttons["file-citation-Quarterly report.pdf"]
+    XCTAssertTrue(citation.waitForExistence(timeout: 15))
+    XCTAssertTrue(citation.label.contains("Quarterly report.pdf"))
+    XCTAssertEqual(
+      app.staticTexts.matching(NSPredicate(format: "label CONTAINS ':codex-file-citation{'")).count,
+      0)
+    let composer = app.textViews["chat-composer"]
+    composer.tap()
+    composer.typeText("Keep my draft")
+    // Collapse the keyboard before opening the report's pane.
+    app.scrollViews["chat-transcript"].swipeDown()
+    if !citation.isHittable { app.scrollViews["chat-transcript"].swipeUp() }
+    citation.tap()
+    let close = app.buttons["Close Quarterly report.pdf"]
+    XCTAssertTrue(close.waitForExistence(timeout: 10))
+    XCTAssertTrue(
+      app.buttons["Share file"].waitForExistence(timeout: 15), "The host PDF finished loading")
+    XCTAssertFalse(app.sheets.firstMatch.exists)
+    let dots = app.descendants(matching: .any)["pane-dots"].firstMatch
+    func expectPage(_ label: String) {
+      let ready = XCTNSPredicateExpectation(
+        predicate: NSPredicate(format: "label ENDSWITH %@", label), object: dots)
+      XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 8), .completed)
+    }
+    func returnToChat() {
+      app.buttons["pane-dots"].tap()
+      let main = app.buttons["pane-card-main"]
+      XCTAssertTrue(main.waitForExistence(timeout: 5))
+      main.tap()
+      XCTAssertTrue(citation.waitForExistence(timeout: 5))
+    }
+    expectPage("Page 2 of 3")
+    let capture = XCTAttachment(screenshot: app.screenshot())
+    capture.name = "Connected host PDF in chat pane"
+    capture.lifetime = .keepAlways
+    add(capture)
+    returnToChat()
+    XCTAssertEqual(composer.value as? String, "Keep my draft")
+    citation.tap()
+    XCTAssertTrue(close.waitForExistence(timeout: 5))
+    expectPage("Page 2 of 3")
+    close.tap()
+    expectPage("Page 1 of 2")
+    XCTAssertEqual(composer.value as? String, "Keep my draft")
+    for name in ["notes.txt", "pixel.png"] {
+      app.buttons["file-citation-\(name)"].tap()
+      XCTAssertTrue(app.buttons["Share file"].waitForExistence(timeout: 10))
+      if name == "notes.txt" {
+        XCTAssertTrue(app.staticTexts["Preview notes from the connected computer."].exists)
+      } else {
+        XCTAssertTrue(app.images["file-preview-image"].exists)
+      }
+      XCTAssertFalse(app.sheets.firstMatch.exists)
+      app.buttons["Close \(name)"].tap()
+      expectPage("Page 1 of 2")
+    }
+    let attachment = app.buttons["Attached report"]
+    if !attachment.isHittable { app.scrollViews["chat-transcript"].swipeDown() }
+    XCTAssertTrue(attachment.waitForExistence(timeout: 5))
+    attachment.tap()
+    XCTAssertTrue(app.buttons["Close Attached report"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["Share file"].waitForExistence(timeout: 10))
+    XCTAssertFalse(app.sheets.firstMatch.exists)
+    expectPage("Page 2 of 3")
+    app.buttons["Close Attached report"].tap()
+    expectPage("Page 1 of 2")
+  }
+
   @MainActor func testDiagramRendersOffline() throws {
     let app = XCUIApplication()
     app.launchArguments = ["--native-preview", "--diagram-preview"]

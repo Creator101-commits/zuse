@@ -790,6 +790,34 @@ pub struct ReadWorkspaceFileRequest {
     pub path: String,
 }
 
+/// General host previews use small chunks that fit encrypted relay frames.
+pub const MAX_WORKSPACE_FILE_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
+pub const WORKSPACE_FILE_CHUNK_BYTES: usize = 45 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadWorkspaceFileChunkRequest {
+    #[serde(flatten)]
+    pub target: WorkspaceTarget,
+    pub path: String,
+    pub offset: usize,
+    pub expected_checkout_id: Option<String>,
+    pub expected_content_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileChunk {
+    pub checkout_id: String,
+    pub content_hash: String,
+    pub name: String,
+    pub mime_type: String,
+    pub data: String,
+    pub next_offset: usize,
+    pub size: usize,
+    pub done: bool,
+}
+
 /// Workspace images travel in bounded relay frames, independently of text reads.
 pub const MAX_WORKSPACE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const WORKSPACE_IMAGE_CHUNK_BYTES: usize = 384 * 1024;

@@ -3,6 +3,18 @@ import Textual
 import WebKit
 import ZuseCore
 
+typealias OpenChatFile = @MainActor @Sendable (ChatFilePreviewTarget, String) -> Void
+
+private struct OpenChatFileKey: EnvironmentKey {
+  static let defaultValue: OpenChatFile? = nil
+}
+extension EnvironmentValues {
+  var openChatFile: OpenChatFile? {
+    get { self[OpenChatFileKey.self] }
+    set { self[OpenChatFileKey.self] = newValue }
+  }
+}
+
 struct ChatMarkdown: View {
   /// `reply` is an agent's answer; `compact` is secondary prose such as reasoning or narration.
   enum Size {
@@ -15,6 +27,7 @@ struct ChatMarkdown: View {
       }
     }
   }
+  @Environment(\.openChatFile) private var openChatFile
   let text: String
   var size: Size = .standard
   var body: some View {
@@ -22,6 +35,28 @@ struct ChatMarkdown: View {
       ForEach(MarkdownBlock.parse(text)) { block in
         if block.kind == .diagram {
           DiagramView(source: block.content)
+        } else if block.kind == .fileCitation {
+          Button {
+            openChatFile?(
+              ChatFilePreviewTarget(path: block.content),
+              (block.content as NSString).lastPathComponent)
+          } label: {
+            HStack(spacing: 10) {
+              Image(systemName: "doc.text").foregroundStyle(AppTheme.accent)
+              VStack(alignment: .leading, spacing: 3) {
+                Text((block.content as NSString).lastPathComponent).font(
+                  .subheadline.weight(.medium))
+                Text(block.content).font(.caption).foregroundStyle(.secondary)
+                  .lineLimit(2).truncationMode(.middle)
+              }
+              Spacer(minLength: 4)
+              Image(systemName: "arrow.up.right.square").foregroundStyle(.secondary)
+            }
+            .padding(12).background(AppTheme.bubble, in: RoundedRectangle(cornerRadius: 12))
+          }
+          .buttonStyle(.plain).disabled(openChatFile == nil)
+          .accessibilityIdentifier("file-citation-\((block.content as NSString).lastPathComponent)")
+          .accessibilityHint("Opens a preview beside this chat")
         } else {
           StructuredText(markdown: block.content, syntaxExtensions: [.math])
             .font(size.font)

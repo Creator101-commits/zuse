@@ -1184,7 +1184,11 @@ struct WorkspaceView: View {
         bottomInset: composerHeight + 20,
         respond: { message, text in try await workspace.respondToUI(message, text: text) },
         openChanges: workspace.rpc != nil && workspace.connectionState == "Connected"
-          && !workspace.zappers.keepsChat(session.id) ? { showDiff = true } : nil
+          && !workspace.zappers.keepsChat(session.id) ? { showDiff = true } : nil,
+        openFile: { target, name in
+          composerFocused = false
+          paneContext(session).open(.filePreview, target: target.identity, title: name)
+        }
       )
       .overlay {
         if workspace.transcript.messages.isEmpty && workspace.transcript.activeTurnID == nil {

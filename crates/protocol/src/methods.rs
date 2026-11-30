@@ -196,6 +196,7 @@ pub const WARM_WORKSPACE_SEARCH: &str = "WarmWorkspaceSearch";
 pub const SEARCH_WORKSPACE_CONTENT: &str = "SearchWorkspaceContent";
 pub const READ_WORKSPACE_IMAGE: &str = "ReadWorkspaceImage";
 pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";
+pub const READ_WORKSPACE_FILE_CHUNK: &str = "ReadWorkspaceFileChunk";
 pub const MOVE_WORKSPACE_ENTRY: &str = "MoveWorkspaceEntry";
 pub const DELETE_WORKSPACE_ENTRY: &str = "DeleteWorkspaceEntry";
 pub const WRITE_WORKSPACE_FILE: &str = "WriteWorkspaceFile";
@@ -433,6 +434,7 @@ pub fn retryable_read(method: &str, params: &serde_json::Value) -> bool {
         | WORKSPACE_SYNC_SNAPSHOT
         | LIST_WORKSPACE_DIRECTORY
         | READ_WORKSPACE_FILE
+        | READ_WORKSPACE_FILE_CHUNK
         | READ_ATTACHMENT_CHUNK
         | GET_CHECKOUT_DIFF
         | GET_CHECKOUT_FILE_DIFF_TEXT

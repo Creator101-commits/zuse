@@ -20,11 +20,12 @@ import ZuseCore
     var respond: ((ChatMessage, String) async throws -> Void)?
     /// Opens the computer's working changes from a turn's changes card.
     var openChanges: (() -> Void)?
+    var openFile: OpenChatFile?
 
     var body: some View {
       TranscriptScroll(
         sessionID: sessionID, items: ChatTimeline.project(messages, running: running), rpc: rpc,
-        bottomInset: bottomInset, respond: respond, openChanges: openChanges
+        bottomInset: bottomInset, respond: respond, openChanges: openChanges, openFile: openFile
       )
       // Each chat keeps its own scroll state and opens at its latest message.
       .id(sessionID)
@@ -38,15 +39,17 @@ import ZuseCore
     let rpc: RPCClient?
     let respond: ((ChatMessage, String) async throws -> Void)?
     let openChanges: (() -> Void)?
+    let openFile: OpenChatFile?
     static func == (lhs: Self, rhs: Self) -> Bool {
       lhs.item == rhs.item && lhs.rpc === rhs.rpc
         && (lhs.respond == nil) == (rhs.respond == nil)
         && (lhs.openChanges == nil) == (rhs.openChanges == nil)
+        && (lhs.openFile == nil) == (rhs.openFile == nil)
     }
     var body: some View {
       TimelineItemView(
         item: item, rpc: rpc, respond: respond, resize: TranscriptScroll.resizeInPlace,
-        openChanges: openChanges)
+        openChanges: openChanges, openFile: openFile)
     }
   }
 
@@ -95,6 +98,7 @@ import ZuseCore
     let bottomInset: CGFloat
     let respond: ((ChatMessage, String) async throws -> Void)?
     let openChanges: (() -> Void)?
+    let openFile: OpenChatFile?
     @State private var position = ScrollPosition(
       edge: TranscriptPreviewFlags.startAtTop ? .top : .bottom)
     /// Whether new content scrolls into view: true at the latest message, false once the reader
@@ -110,8 +114,10 @@ import ZuseCore
       ScrollView {
         LazyVStack(spacing: 0) {
           ForEach(items) { item in
-            TranscriptRow(item: item, rpc: rpc, respond: respond, openChanges: openChanges)
-              .equatable()
+            TranscriptRow(
+              item: item, rpc: rpc, respond: respond, openChanges: openChanges, openFile: openFile
+            )
+            .equatable()
           }
         }
         .scrollTargetLayout()
@@ -243,13 +249,14 @@ import ZuseCore
     var bottomInset: CGFloat = 0
     var respond: ((ChatMessage, String) async throws -> Void)?
     var openChanges: (() -> Void)?
+    var openFile: OpenChatFile?
     func makeNSViewController(context: Context) -> MacTranscriptController {
       MacTranscriptController()
     }
     func updateNSViewController(_ controller: MacTranscriptController, context: Context) {
       controller.update(
         ChatTimeline.project(messages, running: running), sessionID: sessionID, rpc: rpc,
-        respond: respond, openChanges: openChanges)
+        respond: respond, openChanges: openChanges, openFile: openFile)
     }
   }
 
@@ -267,6 +274,7 @@ import ZuseCore
     private var rpc: RPCClient?
     private var respond: ((ChatMessage, String) async throws -> Void)?
     private var openChanges: (() -> Void)?
+    private var openFile: OpenChatFile?
     override func loadView() {
       view = NSView()
       let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("message"))
@@ -332,7 +340,7 @@ import ZuseCore
           resize: { [weak self] change in
             change()
             DispatchQueue.main.async { self?.measure(item.id) }
-          }, openChanges: openChanges))
+          }, openChanges: openChanges, openFile: openFile))
       DispatchQueue.main.async { [weak self] in self?.measure(item.id) }
       return cell
     }
@@ -351,11 +359,14 @@ import ZuseCore
     func update(
       _ incoming: [TimelineItem], sessionID: String, rpc: RPCClient?,
       respond: ((ChatMessage, String) async throws -> Void)?,
-      openChanges: (() -> Void)? = nil
+      openChanges: (() -> Void)? = nil, openFile: OpenChatFile? = nil
     ) {
       _ = view
-      let actionChanged = (self.openChanges == nil) != (openChanges == nil)
+      let actionChanged =
+        (self.openChanges == nil) != (openChanges == nil)
+        || (self.openFile == nil) != (openFile == nil)
       self.openChanges = openChanges
+      self.openFile = openFile
       let switched = self.sessionID != sessionID
       let follow = switched || atBottom
       let visible = table.rows(in: scroll.documentVisibleRect)
