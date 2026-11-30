@@ -1549,6 +1549,22 @@ impl Repos {
             start: base.to_string(),
             offline: false,
         };
+        // Revision expressions are explicit local commit selections, even
+        // when they begin with a remote name (for example origin/main~1).
+        if base != "HEAD"
+            && !base.starts_with('-')
+            && self
+                .git(&["check-ref-format", "--branch", base], Some(repo_path))
+                .await
+                .is_err()
+            && let Some(start) = self.commit_of(repo_path, base).await
+        {
+            return Ok(WorktreeBase {
+                label: base.to_string(),
+                start,
+                offline: false,
+            });
+        }
         let remotes: Vec<String> = self
             .git(&["remote"], Some(repo_path))
             .await?

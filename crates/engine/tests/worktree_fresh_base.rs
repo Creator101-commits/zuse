@@ -282,6 +282,20 @@ async fn explicit_feature_tag_commit_and_local_tracking_preserve_the_pick() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn explicit_remote_revision_expressions_remain_available_offline() {
+    let f = fixture();
+    let initial = git(&f.repo, &["rev-parse", "main"]);
+    let latest = f.push_upstream("new main");
+    git(&f.repo, &["fetch", "-q", "origin"]);
+    std::fs::remove_dir_all(&f.remote).unwrap();
+
+    for base in ["origin/main~1", "refs/remotes/origin/main^1"] {
+        assert_eq!(f.create(base).await.0, initial);
+    }
+    assert_eq!(f.create("origin/main^{commit}").await.0, latest);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn remote_qualified_base_ignores_same_named_local_branches() {
     let f = fixture();
     let local = commit(&f.repo, "unpushed main");
