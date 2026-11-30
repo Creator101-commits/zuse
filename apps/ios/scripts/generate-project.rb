@@ -147,7 +147,14 @@ ios_info = {
   'UILaunchScreen' => {},
   'NSCameraUsageDescription' => 'Scan a pairing QR code to connect to your computer.',
   'NSLocalNetworkUsageDescription' => 'Connect to your Zuse computer on the local network.',
-  'NSAppTransportSecurity' => { 'NSAllowsLocalNetworking' => true },
+  # A tailnet address (*.ts.net) carries only end-to-end encrypted pairing records, so plain
+  # HTTP to it is allowed, as on the local network.
+  'NSAppTransportSecurity' => {
+    'NSAllowsLocalNetworking' => true,
+    'NSExceptionDomains' => {
+      'ts.net' => { 'NSIncludesSubdomains' => true, 'NSExceptionAllowsInsecureHTTPLoads' => true }
+    }
+  },
   # zuse://pair?link=… opens an invitation shared from a computer.
   'CFBundleURLTypes' => [{ 'CFBundleURLName' => 'sh.zuse.native.pairing', 'CFBundleURLSchemes' => ['zuse'] }],
   'UIApplicationSceneManifest' => { 'UIApplicationSupportsMultipleScenes' => false },

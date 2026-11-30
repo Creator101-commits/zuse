@@ -19,6 +19,11 @@ struct ChatPanePager<Page: View>: View {
   @State private var showsHint = false
   @AppStorage("chat-panes.hint-shown") private var hintShown = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    /// The keyboard covers the handle, so pages take its strip back while typing.
+    @State private var keyboardUp = false
+  #endif
 
   var body: some View {
     let deck = store.deck(chatID)
@@ -67,9 +72,16 @@ struct ChatPanePager<Page: View>: View {
         guard scroll.viewID(type: String.self) != id else { return }
         align(id, animated: true)
       }
-      .onChange(of: deck.pageIDs) { _, _ in
+      .onChange(of: deck.pageIDs) { old, new in
         // A page opened in the same update as the focus moved: scroll once it is laid out.
         align(store.deck(chatID).focus, animated: true)
+        #if os(iOS)
+          // A closed pane takes its keyboard with it (a terminal keeps one up while in front).
+          if new.count < old.count {
+            UIApplication.shared.sendAction(
+              #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+          }
+        #endif
       }
       .onChange(of: overview) { _, _ in
         // Keep the page in front centred while the cards zoom.
@@ -82,6 +94,11 @@ struct ChatPanePager<Page: View>: View {
       }
     }
     .overlay(alignment: .trailing) { hint }
+    #if os(iOS)
+      .simultaneousGesture(swipeUp, including: showsSwipeUp ? .all : .subviews)
+      .onReceive(KeyboardNotes.shows) { _ in keyboardUp = true }
+      .onReceive(KeyboardNotes.hides) { _ in keyboardUp = false }
+    #endif
     #if DEBUG
       .task {
         // `--pane-hint` shows the one-time hint on every launch, for screenshots.
@@ -266,6 +283,56 @@ struct ChatPanePager<Page: View>: View {
     }
   }
 
+  // MARK: Swipe up
+
+  /// On iPhone a swipe up from the bottom of any page zooms out to the cards, the pages
+  /// shrinking under the finger, the way the Home Screen opens the app switcher. Nothing is
+  /// drawn for it. It starts above the system's Home edge and is off while typing, when that
+  /// strip belongs to the keyboard.
+  private var showsSwipeUp: Bool {
+    #if os(iOS)
+      return sizeClass == .compact && !keyboardUp && !store.isOverview(chatID)
+    #else
+      return false
+    #endif
+  }
+
+  /// On the chat, tall enough for a swipe to start on the composer; on a pane, a thin strip,
+  /// so scrolling a list from near its bottom stays a scroll.
+  private var swipeZone: CGFloat {
+    store.deck(chatID).focus == ChatPaneDeck.mainID ? 96 : 48
+  }
+
+  private var swipeUp: some Gesture {
+    DragGesture(minimumDistance: 12, coordinateSpace: .global)
+      .onChanged { value in
+        guard showsSwipeUp, startsInSwipeZone(value.startLocation) else { return }
+        let rise = -value.translation.height
+        guard rise > 0, rise > abs(value.translation.width) else { return }
+        // About 250 points of travel brings the cards to their overview size.
+        magnification = 1 - rise / 720
+      }
+      .onEnded { value in
+        guard magnification != nil else { return }
+        let rise = -value.translation.height
+        let flung = -value.predictedEndTranslation.height
+        // Past a third of the way, or flicked up after a real start.
+        let opens = rise > 90 || (rise > 40 && flung > 220)
+        endPinch(opens ? 0.5 : 1, overview: false)
+      }
+  }
+
+  private func startsInSwipeZone(_ point: CGPoint) -> Bool {
+    #if os(iOS)
+      let screen =
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        .first?.screen.bounds.height ?? 0
+      return screen > 0 && point.y > screen - swipeZone
+    #else
+      return false
+    #endif
+  }
+
   // MARK: Hint
 
   /// An edge cue: two right-aligned lines beside a thin handle at the screen's edge, over a
@@ -322,6 +389,18 @@ private struct PaneEdgeHint: View {
 
 /// Two-finger pinch over the pages. On iPhone and iPad it is a UIKit pinch that recognises
 /// alongside the scroll views inside, so the transcript and lists keep scrolling.
+#if os(iOS)
+  /// The keyboard coming and going, for the pane handle.
+  private enum KeyboardNotes {
+    static var shows: NotificationCenter.Publisher {
+      NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)
+    }
+    static var hides: NotificationCenter.Publisher {
+      NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)
+    }
+  }
+#endif
+
 private struct PinchToZoomOut: ViewModifier {
   let changed: (CGFloat) -> Void
   let ended: (CGFloat?) -> Void

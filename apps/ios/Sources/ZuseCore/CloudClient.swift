@@ -15,8 +15,27 @@ public struct CloudChat: Codable, Identifiable, Sendable {
   public let state: String
   public let desiredState: String?
   public let runtimeState: String
+  /// The branch the workspace works on, when the server names one.
+  public var branch: String? = nil
+  /// When the workspace last had activity, in Unix milliseconds.
+  public var lastActivityAt: Int? = nil
+  /// The repository as the cloud names it (`CloudProject.repositoryIdentity`, like
+  /// `github.com/acme/web`), from the projects list; nil when that couldn't load.
+  public var repositoryIdentity: String? = nil
   public var id: String { workspaceId + ":" + chatId }
   public var sessionID: String { activeSessionId ?? initialSessionId }
+  /// The repository's name for display. Never the raw project id, which older catalogs (and
+  /// caches written by older versions) used as a stand-in.
+  public var repositoryName: String {
+    let name = repositoryDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+    return name.isEmpty || name == projectId ? Self.unknownRepository : name
+  }
+  /// When the workspace last had activity, when the server says.
+  public var lastActivity: Date? {
+    lastActivityAt.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }
+  }
+  /// What a chat's repository is called when the projects list can't name it.
+  public static let unknownRepository = "Cloud"
 }
 
 public struct CloudClient: Sendable {
@@ -70,10 +89,23 @@ public struct CloudClient: Sendable {
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     }
     try Task.checkCancellation()
-    let (data, response) = try await session.data(for: request)
+    let started = ContinuousClock.now
+    let data: Data
+    let response: URLResponse
+    do {
+      (data, response) = try await session.data(for: request)
+    } catch {
+      ZuseTrace.log(
+        "cloud-http",
+        "\(method) \(url.path) failed after \(ZuseTrace.ms(since: started))ms: \(error)")
+      throw error
+    }
     guard let response = response as? HTTPURLResponse else {
       throw ClientError("Invalid cloud response.")
     }
+    ZuseTrace.log(
+      "cloud-http",
+      "\(method) \(url.path) → \(response.statusCode) \(ZuseTrace.ms(since: started))ms")
     guard (200..<300).contains(response.statusCode) else {
       if response.statusCode == 401 {
         throw ClientError("Your session expired. Sign in again.", code: "authentication-required")
@@ -91,8 +123,27 @@ public struct CloudClient: Sendable {
     if data.isEmpty { return .null }
     return try JSONDecoder().decode(JSONValue.self, from: data)
   }
+  /// The account's cloud chats. `/v1/cloud/workspaces` rows only carry a `projectId`, so the
+  /// projects list is fetched alongside to name each chat's repository; when that fails the
+  /// chats still load, under a generic name rather than the raw id.
   public func chats(scope: CloudChatScope = .active) async throws -> [CloudChat] {
+    async let listed = try? projects()
     let rows = try await request("/v1/cloud/workspaces")["workspaces"].array
+    return try Self.chats(rows, projects: await listed, scope: scope)
+  }
+  /// Decodes `/v1/cloud/workspaces` rows into the chats in `scope`, naming each repository from
+  /// `projects` (nil when the projects list couldn't be loaded).
+  public static func chats(
+    _ rows: [JSONValue], projects: [CloudProject]?, scope: CloudChatScope = .active
+  ) throws -> [CloudChat] {
+    let names = Dictionary(
+      (projects ?? []).map { ($0.projectId, $0.displayName) },
+      uniquingKeysWith: { first, _ in first })
+    let identities = Dictionary(
+      (projects ?? []).compactMap { project in
+        project.repositoryIdentity.flatMap { $0.isEmpty ? nil : (project.projectId, $0) }
+      },
+      uniquingKeysWith: { first, _ in first })
     return try rows.filter { row in
       guard !["deleted", "deleting"].contains(row["state"].string ?? "") else { return false }
       let archived =
@@ -103,10 +154,19 @@ public struct CloudClient: Sendable {
       guard case .object(var value) = row else {
         throw ClientError("Invalid cloud workspace record.")
       }
+      let projectID = row["projectId"].string ?? ""
+      let repository = [row["repositoryDisplayName"].string, names[projectID]]
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty && $0 != projectID }
       value["title"] = .string(row["title"].string ?? "Cloud chat")
-      value["repositoryDisplayName"] = .string(
-        row["repositoryDisplayName"].string ?? row["projectId"].string ?? "Cloud")
+      value["repositoryDisplayName"] = .string(repository ?? CloudChat.unknownRepository)
       value["runtimeState"] = .string(row["runtimeState"].string ?? "unknown")
+      value["repositoryIdentity"] = identities[projectID].map(JSONValue.string) ?? .null
+      let branch = row["branch"].string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      value["branch"] = branch.isEmpty ? .null : .string(branch)
+      // Unix milliseconds; anything else (an older server's date string) is dropped.
+      let activity = row["lastActivityAt"].int ?? row["updatedAt"].int
+      value["lastActivityAt"] = activity.map { .number(Double($0)) } ?? .null
       return try JSONValue.object(value).decode(CloudChat.self)
     }
   }
@@ -125,11 +185,17 @@ public struct CloudClient: Sendable {
     }
     return workspace
   }
-  public func connect(workspaceID: String, wakeIfPaused: Bool = true) async throws -> RPCClient {
+  /// `progress` hears each runtime state while the cloud computer starts, so a caller can tell
+  /// a slow wake from a stalled one.
+  public func connect(
+    workspaceID: String, wakeIfPaused: Bool = true,
+    progress: (@Sendable (String) -> Void)? = nil
+  ) async throws -> RPCClient {
     let id = workspaceID.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
     let workspace = try await waitForRuntime(
       workspaceID: workspaceID,
-      prepared: prepareConnection(workspaceID: workspaceID, wakeIfPaused: wakeIfPaused))
+      prepared: prepareConnection(workspaceID: workspaceID, wakeIfPaused: wakeIfPaused),
+      progress: progress)
     let protocolName = try CloudGateway.protocolName(workspace)
     let ticket = try await request(
       "/v1/cloud/workspaces/\(id)/gateway/ticket", method: "POST",
@@ -140,6 +206,9 @@ public struct CloudClient: Sendable {
       ]))
     let url = try CloudGateway.validate(
       ticket, workspaceID: workspaceID, protocolName: protocolName, origin: baseURL)
+    ZuseTrace.log(
+      "cloud",
+      "gateway ticket ok → \(ZuseTrace.redact(url.absoluteString)) protocol=\(protocolName)")
     guard let credential = ticket["credential"].string
     else { throw ClientError("Invalid cloud connection ticket.") }
     let rpc = try RPCClient(
@@ -156,7 +225,7 @@ public struct CloudClient: Sendable {
   /// or its runtime ingress already up. Archived, deleted and failed workspaces stop here.
   func waitForRuntime(
     workspaceID: String, prepared: JSONValue, interval: Duration = .seconds(2),
-    timeout: Duration = .seconds(600)
+    timeout: Duration = .seconds(600), progress: (@Sendable (String) -> Void)? = nil
   ) async throws -> JSONValue {
     let id = workspaceID.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
     let clock = ContinuousClock()
@@ -167,6 +236,11 @@ public struct CloudClient: Sendable {
       let row =
         workspace["workspace"]["workspaceId"].string == nil ? workspace : workspace["workspace"]
       let state = row["state"].string ?? ""
+      progress?(state)
+      ZuseTrace.log(
+        "cloud",
+        "runtime state=\(state) desired=\(row["desiredState"].string ?? "-")"
+          + " ingressReady=\(row["runtimeIngressReady"] == .bool(true))")
       if ["archived", "archiving", "deleted", "deleting"].contains(state)
         || ["archived", "deleted"].contains(row["desiredState"].string ?? "")
       {

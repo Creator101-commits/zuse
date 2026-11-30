@@ -8,7 +8,8 @@
     static let screenshotPath = "/preview/uploads/0f3a9c1e-composer.png"
 
     /// Entries as `WatchDocMessages` sends them. `running` adds a turn still in progress.
-    static func entries(now: Date = Date(), running: Bool) -> [JSONValue] {
+    /// `streamed` grows the running reply's text, to simulate a turn streaming in.
+    static func entries(now: Date = Date(), running: Bool, streamed: String? = nil) -> [JSONValue] {
       let start = Int(now.timeIntervalSince1970 * 1000) - 3_600_000
       var entries: [JSONValue] = [
         entry(
@@ -141,7 +142,7 @@
               tool(
                 "x5", ["kind": .string("exec"), "command": .string("bun run snapshots")],
                 resolved: false),
-            ]),
+            ] + (streamed.map { [text("s1", $0)] } ?? [])),
         ]
       }
       return entries

@@ -268,7 +268,108 @@ private func body(_ request: URLRequest) throws -> JSONValue {
     MockHTTP.configure(host, handler: nil)
   }
   _ = try await client.chats(scope: .all)
-  #expect(probe.snapshot().first?.url?.path == "/v1/cloud/workspaces")
+  // The projects list is fetched alongside, to name each chat's repository.
+  #expect(
+    Set(probe.snapshot().compactMap(\.url?.path)) == ["/v1/cloud/workspaces", "/v1/cloud/projects"])
+}
+
+@Test func cloudChatsNameTheirRepositoryFromTheProjectsList() async throws {
+  let probe = RequestProbe()
+  let (client, session, host) = fixture { request in
+    probe.record(request)
+    if request.url?.path == "/v1/cloud/projects" {
+      return (
+        200,
+        .object([
+          "projects": .array([
+            .object(["projectId": .string("project_3d6b"), "displayName": .string("acme/web")])
+          ])
+        ])
+      )
+    }
+    let rows: [JSONValue] = [
+      .object([
+        "workspaceId": .string("w1"), "projectId": .string("project_3d6b"),
+        "chatId": .string("c1"), "initialSessionId": .string("s1"), "state": .string("paused"),
+        "branch": .string("fix-login"), "lastActivityAt": .number(1_700_000_000_000),
+      ]),
+      // A project the list doesn't know, and an older server's date string.
+      .object([
+        "workspaceId": .string("w2"), "projectId": .string("project_9a1f"),
+        "chatId": .string("c2"), "initialSessionId": .string("s2"), "state": .string("ready"),
+        "branch": .string(""), "lastActivityAt": .string("2026-11-01T00:00:00Z"),
+      ]),
+    ]
+    return (200, .object(["workspaces": .array(rows)]))
+  }
+  defer {
+    session.invalidateAndCancel()
+    MockHTTP.configure(host, handler: nil)
+  }
+  let chats = try await client.chats()
+  #expect(chats.map(\.repositoryDisplayName) == ["acme/web", CloudChat.unknownRepository])
+  #expect(chats.map(\.branch) == ["fix-login", nil])
+  #expect(chats.map(\.lastActivityAt) == [1_700_000_000_000, nil])
+  #expect(chats.first?.lastActivity == Date(timeIntervalSince1970: 1_700_000_000))
+  #expect(
+    chats.first?.summary(now: Date(timeIntervalSince1970: 1_700_007_200))
+      == "acme/web · fix-login · Paused · 2h")
+}
+
+@Test func cloudChatsStayReadableWhenTheProjectsListFails() async throws {
+  let (client, session, host) = fixture { request in
+    if request.url?.path == "/v1/cloud/projects" {
+      return (500, .object(["error": .string("internal")]))
+    }
+    let row: JSONValue = .object([
+      "workspaceId": .string("w1"),
+      "projectId": .string("project_3d6bff4de5a34ef5b345c71dd9686801"),
+      "chatId": .string("c1"), "initialSessionId": .string("s1"), "state": .string("ready"),
+    ])
+    return (200, .object(["workspaces": .array([row])]))
+  }
+  defer {
+    session.invalidateAndCancel()
+    MockHTTP.configure(host, handler: nil)
+  }
+  let chats = try await client.chats()
+  #expect(chats.map(\.repositoryDisplayName) == ["Cloud"])
+  #expect(chats.first?.summary().contains("project_") == false)
+}
+
+@Test func cloudRowsPreferTheirOwnRepositoryNameOverTheProjectsList() throws {
+  let projects = try JSONValue.array([
+    .object(["projectId": .string("p1"), "displayName": .string("acme/listed")]),
+    // No display name or identity: the decoder falls back to the id, which is never shown.
+    .object(["projectId": .string("p2")]),
+  ]).decode([CloudProject].self)
+  func row(_ id: String, project: String, name: String? = nil) -> JSONValue {
+    .object([
+      "workspaceId": .string(id), "projectId": .string(project), "chatId": .string(id),
+      "initialSessionId": .string(id), "state": .string("ready"),
+      "repositoryDisplayName": name.map(JSONValue.string) ?? .null,
+    ])
+  }
+  let chats = try CloudClient.chats(
+    [
+      row("a", project: "p1", name: "acme/own"), row("b", project: "p1"),
+      row("c", project: "p2"), row("d", project: "p1", name: "p1"),
+    ], projects: projects)
+  #expect(
+    chats.map(\.repositoryDisplayName) == ["acme/own", "acme/listed", "Cloud", "acme/listed"])
+}
+
+@Test func cachedChatsNamedByProjectIdReadAsCloud() throws {
+  // Older versions cached the project id as the repository name.
+  let chat = try JSONValue.object([
+    "workspaceId": .string("w"), "projectId": .string("project_3d6b"), "chatId": .string("c"),
+    "initialSessionId": .string("s"), "title": .string("Chat"),
+    "repositoryDisplayName": .string("project_3d6b"), "state": .string("paused"),
+    "desiredState": .string("paused"), "runtimeState": .string("offline"),
+  ]).decode(CloudChat.self)
+  #expect(chat.repositoryName == "Cloud")
+  #expect(chat.branch == nil && chat.lastActivity == nil)
+  #expect(chat.summary() == "Cloud · Paused")
 }
 
 @Test func rustWorkspaceCatalogSeparatesActiveAndArchivedChats() async throws {
@@ -357,9 +458,14 @@ private func body(_ request: URLRequest) throws -> JSONValue {
   _ = try await client.chats()
   _ = try await client.environments()
   let requests = probe.snapshot()
-  #expect(requests[0].value(forHTTPHeaderField: "x-zuse-workspace") == "organization:org_team")
+  func scope(_ path: String) -> String? {
+    requests.first { $0.url?.path == path }?.value(forHTTPHeaderField: "x-zuse-workspace")
+  }
+  #expect(scope("/v1/cloud/workspaces") == "organization:org_team")
+  #expect(scope("/v1/cloud/projects") == "organization:org_team")
   // Personal computers refuse an organization scope (`environment_scope_not_supported`).
-  #expect(requests[1].value(forHTTPHeaderField: "x-zuse-workspace") == nil)
+  #expect(requests.contains { $0.url?.path == "/v1/environments" })
+  #expect(scope("/v1/environments") == nil)
   let (personal, personalSession, personalHost) = fixture { request in
     probe.record(request)
     return (200, .object(["workspaces": .array([])]))

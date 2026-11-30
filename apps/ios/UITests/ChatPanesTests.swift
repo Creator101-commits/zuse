@@ -103,6 +103,36 @@ final class ChatPanesTests: XCTestCase {
     expectDots(app, "Page 1 of 4")
   }
 
+  /// On iPhone, a swipe up from the bottom of any page zooms out to the cards; a short one
+  /// springs back.
+  @MainActor func testSwipingUpFromTheBottomShowsThePanes() throws {
+    try XCTSkipIf(UIDevice.current.userInterfaceIdiom == .pad, "The swipe is iPhone only")
+    let app = XCUIApplication()
+    app.launchArguments = [
+      "--native-preview", "--conversation-preview", "--panes-preview", "--pane=terminal",
+    ]
+    app.launch()
+    // The terminal's close button shrinks with its page when the page becomes a card.
+    let close = app.buttons["Close Terminal"]
+    XCTAssertTrue(close.waitForExistence(timeout: 15))
+    let fullWidth = close.frame.width
+    let window = app.windows.firstMatch
+    // Above the Home edge, inside the strip a pane leaves for the swipe.
+    let start = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 1))
+      .withOffset(CGVector(dx: 0, dy: -42))
+    start.press(
+      forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -24)),
+      withVelocity: .slow, thenHoldForDuration: 0)
+    sleep(1)
+    XCTAssertEqual(close.frame.width, fullWidth, accuracy: 1, "A nudge opened the cards")
+    start.press(
+      forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -320)),
+      withVelocity: .default, thenHoldForDuration: 0)
+    sleep(1)
+    XCTAssertLessThan(close.frame.width, fullWidth * 0.85, "The overview didn't open")
+    capture(app, "panes-swipe-up-overview")
+  }
+
   @MainActor func testPickerOpensAPaneAfterTheOthers() throws {
     let app = XCUIApplication()
     app.launchArguments = [

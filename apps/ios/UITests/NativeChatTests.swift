@@ -41,7 +41,7 @@ final class NativeChatTests: XCTestCase {
     let app = XCUIApplication()
     app.launchArguments = ["--native-preview", "--conversation-preview"]
     app.launch()
-    let transcript = app.collectionViews["chat-transcript"]
+    let transcript = app.scrollViews["chat-transcript"]
     XCTAssertTrue(transcript.waitForExistence(timeout: 15))
     // The latest turn folds its work behind one line saying what it did; how long it took
     // closes the turn beside the reply's actions.
@@ -122,7 +122,7 @@ final class NativeChatTests: XCTestCase {
     let row = app.staticTexts["Polish the mobile navigation"]
     XCTAssertTrue(row.waitForExistence(timeout: 15))
     row.tap()
-    XCTAssertTrue(app.collectionViews["chat-transcript"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.scrollViews["chat-transcript"].waitForExistence(timeout: 10))
     XCTAssertFalse(app.buttons["Send message"].isEnabled)
   }
 
@@ -147,8 +147,45 @@ final class NativeChatTests: XCTestCase {
     XCTAssertLessThan(abs(middleTab.frame.midX - window.midX), 4, "Tab bar is centred")
     XCTAssertFalse(app.staticTexts["Your work, wherever you are"].exists, "No page beside the list")
     row.tap()
-    XCTAssertTrue(app.collectionViews["chat-transcript"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.scrollViews["chat-transcript"].waitForExistence(timeout: 10))
     XCTAssertFalse(app.buttons["tab-prs"].exists, "The chat covers the tab bar")
+  }
+
+  /// Each project shows its first six chats, then "Show N more" opens the rest in place, and
+  /// tapping the project's header folds it away.
+  @MainActor func testChatSectionsShowMoreAndFold() throws {
+    let app = XCUIApplication()
+    app.launchArguments = ["--native-preview", "--home-preview", "--tab=chats"]
+    app.launch()
+    func attach(_ name: String) {
+      let shot = XCTAttachment(screenshot: app.screenshot())
+      shot.name = name
+      shot.lifetime = .keepAlways
+      add(shot)
+    }
+    let first = app.staticTexts["Polish the mobile navigation"]
+    XCTAssertTrue(first.waitForExistence(timeout: 15))
+    let older = app.staticTexts["Trim the onboarding copy"]
+    XCTAssertFalse(older.exists, "Only the first six chats show")
+    let more = app.buttons["chats-show-more-computer|preview-project"]
+    XCTAssertEqual(more.label, "Show 2 more")
+    more.tap()
+    XCTAssertTrue(older.waitForExistence(timeout: 5))
+    XCTAssertEqual(more.label, "Show less")
+    attach("Chats section expanded")
+    more.tap()
+    XCTAssertTrue(older.waitForNonExistence(timeout: 5))
+    let header = app.buttons["chats-section-computer|preview-project"]
+    header.tap()
+    XCTAssertTrue(first.waitForNonExistence(timeout: 5))
+    XCTAssertEqual(header.value as? String, "Collapsed")
+    XCTAssertTrue(app.staticTexts["Refresh the pricing page"].exists, "Other projects stay open")
+    attach("Chats section folded")
+    header.tap()
+    XCTAssertTrue(first.waitForExistence(timeout: 5))
+    // A project's compose button opens the new chat page (in that project once connected).
+    app.buttons["chats-section-new-computer|preview-website"].tap()
+    XCTAssertTrue(app.buttons["new-chat-create"].waitForExistence(timeout: 5))
   }
 
   @MainActor func testTabsFilterChatsAndReachComputers() throws {
@@ -214,7 +251,7 @@ final class NativeChatTests: XCTestCase {
     input.tap()
     input.typeText("Keep this draft")
     XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
-    let transcript = app.collectionViews["chat-transcript"]
+    let transcript = app.scrollViews["chat-transcript"]
     let before = latest.frame.minY
     transcript.swipeDown()
     XCTAssertTrue(!latest.exists || abs(latest.frame.minY - before) > 20)
@@ -231,7 +268,7 @@ final class NativeChatTests: XCTestCase {
     let app = XCUIApplication()
     app.launchArguments = ["--native-preview", "--conversation-preview", "--expand-activity"]
     app.launch()
-    let transcript = app.collectionViews["chat-transcript"]
+    let transcript = app.scrollViews["chat-transcript"]
     XCTAssertTrue(transcript.waitForExistence(timeout: 15))
     addTeardownBlock { @MainActor in XCUIDevice.shared.orientation = .portrait }
     for orientation in [UIDeviceOrientation.landscapeLeft, .portrait] {
@@ -256,7 +293,7 @@ final class NativeChatTests: XCTestCase {
     app.launch()
     XCTAssertTrue(
       app.staticTexts["Review the changes for task 9999."].waitForExistence(timeout: 20))
-    let transcript = app.collectionViews["chat-transcript"]
+    let transcript = app.scrollViews["chat-transcript"]
     XCTAssertTrue(transcript.exists)
     transcript.swipeDown()
     transcript.swipeDown()

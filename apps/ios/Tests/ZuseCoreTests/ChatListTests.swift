@@ -127,7 +127,7 @@ private func cloudChat(_ id: String, title: String = "", repo: String = "acme/we
 
 @Test func homeRowsListComputerChatsThenCloudExcludingZapperChats() {
   let rows = ChatList.homeRows(
-    computerLabel: "Studio", projectNames: ["p": "Zuse"],
+    computerLabel: "Studio", projects: [ProjectRow(id: "p", name: "Zuse")],
     sessions: [sessionRow("local", project: "p"), sessionRow("zapper", project: "p")],
     archivedSessions: [sessionRow("old", project: "p", title: "Done")],
     excludedChatIDs: ["zapper"], lastActivity: ["local": Date(timeIntervalSince1970: 1000)],
@@ -166,4 +166,98 @@ private func sessionRow(_ id: String, project: String = "p", title: String = "Ch
   #expect(ChatList.recent(rows, project: "docs").map(\.chatID) == ["unknown-b"])
   #expect(ChatList.recent(rows, query: "unknown").map(\.chatID) == ["unknown-a", "unknown-b"])
   #expect(ChatList.projectNames(rows + [row("cloud", name: "zuse")]) == ["Zuse", "Docs"])
+}
+
+private func activityRow(
+  _ id: String, minutesAgo: Double?, place: String = ChatList.computerPlace,
+  project: String = "p", name: String? = "Zuse", archived: Bool = false, now: Date
+) -> ChatListRow {
+  ChatListRow(
+    id: place + "|" + id, chatID: id, placeKey: place, placeLabel: "Studio", projectKey: project,
+    projectName: name, title: id, archived: archived,
+    lastActivity: minutesAgo.map { now.addingTimeInterval(-$0 * 60) })
+}
+
+@Test func sectionsGroupChatsByProjectMostRecentFirst() {
+  let now = Date()
+  let rows = [
+    activityRow("zuse-old", minutesAgo: 900, now: now),
+    activityRow("site", minutesAgo: 30, project: "w", name: "Website", now: now),
+    activityRow("zuse-new", minutesAgo: 5, now: now),
+    activityRow("loose", minutesAgo: nil, project: "none", name: nil, now: now),
+    activityRow("zuse-undated", minutesAgo: nil, now: now),
+    activityRow("gone", minutesAgo: 1, archived: true, now: now),
+  ]
+  let sections = ChatList.sections(rows)
+  #expect(sections.map(\.title) == ["Zuse", "Website", ChatList.noProject])
+  #expect(
+    sections.map { $0.rows.map(\.chatID) } == [
+      ["zuse-new", "zuse-old", "zuse-undated"], ["site"], ["loose"],
+    ])
+  #expect(sections.allSatisfy { !$0.isCloud })
+  // The archive and project filters still apply, grouped the same way.
+  #expect(ChatList.sections(rows, archive: .archived).map { $0.rows.map(\.chatID) } == [["gone"]])
+  #expect(ChatList.sections(rows, project: "website").map(\.title) == ["Website"])
+  #expect(ChatList.sections([]).isEmpty)
+}
+
+@Test func unplacedCloudRowsGroupByRepositoryName() {
+  let now = Date()
+  let cloud = ChatList.cloudPlace
+  // Rows built without `homeRows` carry no section: cloud ones group by repository name.
+  let rows = [
+    activityRow("local", minutesAgo: 60, name: "acme/web", now: now),
+    activityRow("c1", minutesAgo: 10, place: cloud, project: "web", name: "acme/web", now: now),
+    activityRow("c2", minutesAgo: 120, place: cloud, project: "api", name: "acme/api", now: now),
+    activityRow("c3", minutesAgo: 20, place: cloud, project: "web2", name: "ACME/web", now: now),
+    activityRow("c4", minutesAgo: 300, place: cloud, project: "x", name: nil, now: now),
+  ]
+  let sections = ChatList.sections(rows)
+  #expect(sections.map(\.title) == ["acme/web", "acme/web", "acme/api", "Cloud"])
+  #expect(sections.map(\.isCloud) == [true, false, true, true])
+  #expect(sections.first?.rows.map(\.chatID) == ["c1", "c3"])
+  #expect(Set(sections.map(\.id)).count == sections.count)
+}
+
+@Test func rowMetaIsShortAndHuman() {
+  let now = Date()
+  let computer = activityRow("a", minutesAgo: 125, now: now)
+  #expect(computer.meta(now: now) == "2h")
+  #expect(computer.meta(showsProject: true, now: now) == "Zuse · 2h")
+  let loose = activityRow("b", minutesAgo: nil, name: nil, now: now)
+  #expect(loose.meta(showsProject: true) == "No project")
+  #expect(loose.meta().isEmpty)
+  let archived = activityRow("c", minutesAgo: 3, archived: true, now: now)
+  #expect(archived.meta(now: now) == "Archived · 3m")
+  var chat = cloudChat("w", title: "Fix flake")
+  chat.branch = "fix-flake"
+  chat.lastActivityAt = Int(now.addingTimeInterval(-3 * 86_400).timeIntervalSince1970 * 1000)
+  let cloud = ChatList.row(cloud: chat)
+  #expect(cloud.projectName == "acme/web")
+  #expect(cloud.meta(now: now) == "fix-flake · Ready · 3d")
+  #expect(cloud.meta(status: "Pause pending", now: now) == "fix-flake · Pause pending · 3d")
+  #expect(chat.summary(now: now) == "acme/web · fix-flake · Ready · 3d")
+  // Raw project ids never reach the list.
+  let unnamed = cloudChat("x", repo: "proj-x")
+  #expect(ChatList.row(cloud: unnamed).projectName == "Cloud")
+  #expect(!unnamed.summary().contains("proj-x"))
+}
+
+@Test func cloudStatesReadAsWords() throws {
+  func chat(_ state: String, desired: String) throws -> CloudChat {
+    try JSONValue.object([
+      "workspaceId": .string("w"), "projectId": .string("p"), "chatId": .string("c"),
+      "initialSessionId": .string("s"), "title": .string("Chat"),
+      "repositoryDisplayName": .string("Repo"), "state": .string(state),
+      "desiredState": .string(desired), "runtimeState": .string("offline"),
+    ]).decode(CloudChat.self)
+  }
+  #expect(try chat("provisioning", desired: "ready").statusLabel == "Starting")
+  #expect(try chat("setup", desired: "ready").statusLabel == "Setting up")
+  #expect(try chat("failed", desired: "ready").statusLabel == "Failed to start")
+  #expect(try chat("paused", desired: "paused").statusLabel == "Paused")
+  #expect(try chat("ready", desired: "ready").statusLabel == "Ready")
+  // Archived chats say "Archived" once, from the row itself; a restore in progress says so.
+  #expect(ChatList.row(cloud: try chat("archived", desired: "archived")).meta() == "Archived")
+  #expect(ChatList.row(cloud: try chat("archived", desired: "ready")).meta() == "Restoring")
 }

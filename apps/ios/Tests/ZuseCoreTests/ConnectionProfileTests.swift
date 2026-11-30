@@ -84,3 +84,19 @@ import Testing
     RemoteConnection.self, from: Data(#"{"address":"wss://mac.example/rpc","token":"t"}"#.utf8))
   #expect(legacy.ssh == nil && legacy.lastRoute == nil)
 }
+
+@Test func pairingAComputerAgainOnANewNetworkReplacesItsOldAddress() throws {
+  // The same engine, paired on one Wi-Fi and then again on another.
+  var before = RemoteConnection(
+    address: "ws://192.168.29.125:27657/api/paired-rpc/a", token: "", pairingLink: "link-a")
+  before.environmentID = "device-1"
+  let unrelated = RemoteConnection(address: "ws://192.168.1.9:27657/api/paired-rpc/c", token: "")
+  var after = RemoteConnection(
+    address: "ws://192.168.0.102:27657/api/paired-rpc/b", token: "", pairingLink: "link-b")
+  after.environmentID = "device-1"
+  let profiles = ConnectionProfiles.saving(after, in: [before, unrelated])
+  #expect(profiles.map(\.address) == [after.address, unrelated.address])
+  // A computer whose identity isn't known yet never removes another entry.
+  let unverified = RemoteConnection(address: "ws://10.0.0.4:27657/api/paired-rpc/d", token: "")
+  #expect(ConnectionProfiles.saving(unverified, in: profiles).count == 3)
+}

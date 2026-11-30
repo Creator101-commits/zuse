@@ -370,13 +370,13 @@ struct ComputerDetailView: View {
   private func reconnect() {
     if let connection {
       if workspace.activeConnectionID == connection.id {
-        workspace.reconnect()
+        workspace.retry()
       } else {
         workspace.openRemote(connection)
       }
     } else if let environment {
       if workspace.activeEnvironmentID == environment.id {
-        workspace.reconnect()
+        workspace.retry()
       } else {
         workspace.openEnvironment(environment)
       }

@@ -43,6 +43,8 @@ public enum PairedNetwork {
 actor PairedTransport {
   private let bridge: NativePairing
   private let link: String
+  /// The computer's identity, so all its pairings share one route memory.
+  private let place: String?
   private let session: URLSession
   private let onRoute: (@Sendable (PairedRouteStatus) -> Void)?
   private var handle: JSONValue = .null
@@ -57,11 +59,15 @@ actor PairedTransport {
   private var starters: [CheckedContinuation<Void, Error>] = []
   private var deliveries: [Data] = []
   private var receiver: CheckedContinuation<Data, Error>?
+  /// Why the link gave up, when it says.
+  private var endedReason: String?
 
   init(
-    link: String, session: URLSession, onRoute: (@Sendable (PairedRouteStatus) -> Void)? = nil
+    link: String, place: String? = nil, session: URLSession,
+    onRoute: (@Sendable (PairedRouteStatus) -> Void)? = nil
   ) throws {
     self.link = link
+    self.place = place
     self.session = session
     self.onRoute = onRoute
     bridge = try NativePairing()
@@ -85,7 +91,12 @@ actor PairedTransport {
     if !started {
       started = true
       var open: [String: JSONValue] = ["op": .string("linkOpen"), "link": .string(link)]
-      if let store = PairedNetwork.routesDirectory { open["store"] = .string(store) }
+      if let store = PairedNetwork.routesDirectory {
+        open["store"] = .string(store)
+        if let place, !place.isEmpty { open["place"] = .string(place) }
+      }
+      ZuseTrace.log(
+        "link", "open invitation=\(ZuseTrace.redact(link)) savedRoutes=\(open["store"] != nil)")
       do {
         let result = try bridge.request(open)
         handle = result["handle"]
@@ -94,6 +105,7 @@ actor PairedTransport {
         }
         apply(result)
       } catch {
+        ZuseTrace.log("link", "linkOpen rejected by bridge: \(error)")
         fail()
         throw ClientError("Paired connection unavailable. Reconnect with a valid invitation.")
       }
@@ -101,14 +113,23 @@ actor PairedTransport {
     if connected { return }
     try await withCheckedThrowingContinuation { starters.append($0) }
   }
-  private func networkChanged() { request("linkNetworkChanged") }
+  private func networkChanged() {
+    ZuseTrace.log("link", "network changed → re-evaluating routes")
+    request("linkNetworkChanged")
+  }
 
   private func apply(_ result: JSONValue) {
     for entry in result["open"].array {
-      if let id = entry["socket"].int, let url = entry["url"].string { open(id, url) }
+      if let id = entry["socket"].int, let url = entry["url"].string {
+        ZuseTrace.log("link", "socket \(id) dial \(ZuseTrace.redact(url))")
+        open(id, url)
+      }
     }
     for entry in result["close"].array {
-      if let id = entry.int { discard(id) }
+      if let id = entry.int {
+        ZuseTrace.log("link", "socket \(id) closed by link")
+        discard(id)
+      }
     }
     for entry in result["write"].array {
       guard let id = entry["socket"].int else { continue }
@@ -131,13 +152,19 @@ actor PairedTransport {
           label: status["label"].string, rttMs: status["rttMs"].int,
           resumable: status["resumable"].bool))
     }
+    if result["connected"].bool, !connected {
+      ZuseTrace.log(
+        "link", "connected kind=\(status["kind"].string ?? "-") \(status["label"].string ?? "")")
+    }
     if result["connected"].bool {
       connected = true
       let waiting = starters
       starters = []
       for starter in waiting { starter.resume() }
     }
-    if result["ended"].string != nil {
+    if let reason = result["ended"].string {
+      ZuseTrace.log("link", "ended: \(reason)")
+      endedReason = reason
       handle = .null
       fail()
       return
@@ -172,6 +199,7 @@ actor PairedTransport {
           await self?.received(id, record)
         }
       } catch {
+        ZuseTrace.log("link", "socket \(id) failed: \(error.localizedDescription)")
         await self?.socketClosed(id)
       }
     }
@@ -227,7 +255,11 @@ actor PairedTransport {
     }
   }
   private func receive() async throws -> Data {
-    do { try await ensureStarted() } catch {
+    do { try await ensureStarted() } catch let error as ClientError
+      where error.code == ClientError.computerUnreachable
+    {
+      throw error
+    } catch {
       throw ClientError("Paired connection unavailable. Reconnect with a valid invitation.")
     }
     if !deliveries.isEmpty { return deliveries.removeFirst() }
@@ -237,12 +269,18 @@ actor PairedTransport {
 
   private func fail() {
     guard !closed else { return }
+    ZuseTrace.log("link", "closed (starters waiting: \(starters.count))")
     closed = true
     if let observer { PairedNetwork.remove(observer) }
     observer = nil
     wake?.cancel()
     for id in Array(sockets.keys) { discard(id) }
-    let error = ClientError("Paired connection closed.")
+    // No route answered: the computer is off, asleep or on another network, not a bad invitation.
+    let error =
+      endedReason == "unreachable"
+      ? ClientError(
+        "No answer from its saved address.", code: ClientError.computerUnreachable)
+      : ClientError("Paired connection closed.")
     let waiting = starters
     starters = []
     for starter in waiting { starter.resume(throwing: error) }

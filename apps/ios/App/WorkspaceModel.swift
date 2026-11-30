@@ -36,15 +36,63 @@ import ZuseCore
   var connectionState = "Not connected" {
     didSet {
       guard connectionState != oldValue else { return }
+      if connectionState == "Connected" {
+        cloudOpenIntent = nil
+        startLiveness()
+      } else if connectionState != "Synchronizing…" {
+        livenessTask?.cancel()
+        livenessTask = nil
+      }
+      ZuseTrace.log(
+        "state", "\(oldValue) → \(connectionState)\(connectionProblem.map { " · " + $0 } ?? "")")
       updateConnectionIssue()
+      updateConnectionNotice()
       // "Last connected" means the last moment the connection worked.
       if oldValue == "Connected" { recordActiveComputer() }
     }
   }
   /// Set only when a failure outlasts automatic retries or needs the user; brief reconnects stay quiet.
   private(set) var connectionIssue = false
+  /// The paired computer answered on none of its known addresses: off, asleep, or on another
+  /// network, where pairing again from there gives the phone its new address.
+  private(set) var computerUnreachable = false
+  /// Set while an automatic retry tears its old attempt down, so the passing "Not connected"
+  /// doesn't hide a problem the user should still see.
+  private var restartingConnection = false
+  /// The reconnect notice, shown only once the connection has been down long enough to notice:
+  /// brief handoffs (a runtime swap, a route move) stay invisible.
+  private(set) var connectionNoticeVisible = false
+  private var connectionNoticeTask: Task<Void, Never>?
+  private func updateConnectionNotice() {
+    switch connectionState {
+    case "Connected", "Preview · offline":
+      connectionNoticeTask?.cancel()
+      connectionNoticeTask = nil
+      connectionNoticeVisible = false
+    case "Not connected":
+      // A retry passes through here; only a real disconnect hides the notice.
+      guard !restartingConnection else { return }
+      connectionNoticeTask?.cancel()
+      connectionNoticeTask = nil
+      connectionNoticeVisible = false
+    case "Connection needs attention":
+      connectionNoticeVisible = true
+    default:
+      guard !connectionNoticeVisible, connectionNoticeTask == nil else { return }
+      connectionNoticeTask = Task { [weak self] in
+        try? await Task.sleep(for: .milliseconds(1500))
+        guard !Task.isCancelled, let self else { return }
+        self.connectionNoticeTask = nil
+        if !["Connected", "Not connected", "Preview · offline"].contains(self.connectionState) {
+          self.connectionNoticeVisible = true
+        }
+      }
+    }
+  }
   private var connectionIssueTask: Task<Void, Never>?
   private func updateConnectionIssue() {
+    if connectionState == "Not connected" && restartingConnection { return }
+    if connectionState == "Connected" { computerUnreachable = false }
     switch connectionState {
     case "Connected", "Not connected", "Preview · offline":
       connectionIssueTask?.cancel()
@@ -67,6 +115,15 @@ import ZuseCore
     }
   }
   var connectionProblem: String?
+  /// The chat the user asked to open whose connection is still coming up. Only this, or a chat
+  /// opened directly, may be put on screen; restores and reconnects never navigate.
+  private(set) var requestedSessionID: String?
+  /// True once for the requested chat, clearing the request.
+  func takeOpenRequest(for sessionID: String) -> Bool {
+    guard requestedSessionID == sessionID else { return false }
+    requestedSessionID = nil
+    return true
+  }
   var loading = false
   var clearingAccount = false
   private var sessionActivity = SessionActivity()
@@ -101,17 +158,64 @@ import ZuseCore
   private var checkpointRevision = UUID()
   private var recoveryTask: Task<Void, Never>?
   private var heartbeatTask: Task<Void, Never>?
+  /// Checks a live connection on return to the foreground instead of replacing it.
+  private var resumeProbeTask: Task<Void, Never>?
+  /// Pings the open connection so a dead socket is noticed in seconds, not on the next send.
+  private var livenessTask: Task<Void, Never>?
+  private var catalogSaveTask: Task<Void, Never>?
+  /// Cloud workspaces whose runtime only takes server-admitted commands.
+  private var admittedWorkspaces = Set<String>()
+  /// Your computer while a cloud chat is open: its connection stays up behind the cloud one, so
+  /// the list keeps its chats and going back needs no reconnect.
+  private struct ParkedComputer {
+    let connection: RemoteConnection
+    var client: RPCClient?
+    let projects: [ProjectRow]
+    let sessions: [SessionRow]
+    let archived: [SessionRow]
+    let archive: ArchiveStore?
+    let name: String?
+  }
+  private var parked: ParkedComputer?
+  /// The cloud workspace you asked to open: its retries keep waking it until it connects.
+  private var cloudOpenIntent: String?
+  private var parkingComputer = false
+  private var parkedLivenessTask: Task<Void, Never>?
+  /// The computer chats the list shows: your computer's, also while a cloud chat is open.
+  var listedProjects: [ProjectRow] { parkedCatalog?.projects ?? projects }
+  var listedSessions: [SessionRow] { parkedCatalog?.sessions ?? sessions }
+  var listedArchivedSessions: [SessionRow] { parkedCatalog?.archived ?? archivedSessions }
+  /// Whether the list has computer chats to show: always, unless a cloud chat is the only place
+  /// connected (its own sessions are not computer chats).
+  var listsComputerChats: Bool { !(source?.isCloud ?? false) || parked != nil }
+  var listedComputerName: String? {
+    parkedCatalog.map { $0.name ?? $0.connection.displayName } ?? connectedComputer
+  }
+  private var parkedCatalog: ParkedComputer? {
+    if case .cloud = source { return parked }
+    return nil
+  }
   private var runtimeExpiryTask: Task<Void, Never>?
   private var canonicalRuntimeRow: JSONValue = .null
   private var hydrationTask: Task<Void, Never>?
   private var sessionGeneration: UUID { sessionActivity.generation }
-  private var recoveryBackoff = RetryBackoff()
+  /// Computers are retried at most every 8 seconds, so one that comes back is picked up quickly.
+  private var recoveryBackoff = RetryBackoff(maximum: 8)
   private var healthySince: ContinuousClock.Instant?
   private var foreground = true
   private var networkAvailable = true
   private let network = NWPathMonitor()
   private(set) var linkRoute: PairedRouteStatus? {
     didSet {
+      if let linkRoute,
+        linkRoute.state != oldValue?.state || linkRoute.kind != oldValue?.kind
+          || linkRoute.label != oldValue?.label
+      {
+        ZuseTrace.log(
+          "route",
+          "\(linkRoute.state) kind=\(linkRoute.kind?.rawValue ?? "-") \(linkRoute.label ?? "")"
+            + " rtt=\(linkRoute.rttMs.map(String.init) ?? "-")")
+      }
       if let kind = linkRoute?.kind, kind != oldValue?.kind, connectionState == "Connected" {
         recordActiveComputer(route: kind)
       }
@@ -191,6 +295,10 @@ import ZuseCore
     case cloud(String)
     case environment(String)
     case remote(RemoteConnection)
+    var isCloud: Bool {
+      if case .cloud = self { return true }
+      return false
+    }
   }
 
   func restoreWorkspace() {
@@ -206,7 +314,18 @@ import ZuseCore
             openRemote(connection)
             return
           }
-        case .cloud, .environment:
+        case .cloud:
+          // Cloud chats are listed over the API and open on demand; the list's live
+          // connection is your computer, so a cloud chat left open doesn't hide it at launch.
+          if let computer = recentComputer {
+            openRemote(computer)
+            return
+          }
+          if account.signedIn, account.archiveIdentity == saved.account {
+            startConnection(.cloud(saved.id), sessionID: nil, wakePausedCloud: false)
+            return
+          }
+        case .environment:
           if account.signedIn, account.archiveIdentity == saved.account {
             startConnection(
               saved.kind == .cloud ? .cloud(saved.id) : .environment(saved.id), sessionID: nil,
@@ -219,6 +338,14 @@ import ZuseCore
     // Nothing to resume (no last place, a cloud chat from another session, a removed
     // computer): reopen the computer you used most recently rather than an empty app.
     if let computer = recentComputer { openRemote(computer) }
+  }
+  /// Leaving a cloud chat goes back to your computer: the list shows its cached chats at once
+  /// and the computer reconnects behind them, instead of the list keeping a cloud workspace's
+  /// connection and losing every computer chat.
+  func returnToComputer() {
+    guard case .cloud = source, let computer = parked?.connection ?? recentComputer else { return }
+    ZuseTrace.log("connect", "left the cloud chat → back to \(computer.displayName)")
+    openRemote(computer)
   }
   /// The saved computer connected to most recently, if any.
   var recentComputer: RemoteConnection? {
@@ -241,6 +368,10 @@ import ZuseCore
     } catch { self.error = error.localizedDescription }
     network.pathUpdateHandler = { [weak self] path in
       let available = path.status == .satisfied
+      ZuseTrace.log(
+        "network",
+        "path \(path.status) wifi=\(path.usesInterfaceType(.wifi)) cell=\(path.usesInterfaceType(.cellular))"
+          + " expensive=\(path.isExpensive)")
       // Fires for Wi-Fi to cellular too, where the old socket is silently dead.
       PairedNetwork.changed()
       Task { @MainActor in
@@ -466,11 +597,23 @@ import ZuseCore
       guard cloudChats.first(where: { $0.workspaceId == workspaceID })?.isArchived != true else {
         throw ClientError("Restore this workspace from Archived before opening it.")
       }
+      ZuseTrace.log("cloud", "open \(workspaceID) session=\(sessionID)")
+      requestedSessionID = sessionID
+      cloudOpenIntent = workspaceID
       startConnection(.cloud(workspaceID), sessionID: sessionID)
-    } catch { self.error = error.localizedDescription }
+    } catch {
+      ZuseTrace.log("cloud", "open \(workspaceID) refused: \(error)")
+      self.error = error.localizedDescription
+    }
   }
   func openCloud(_ chat: CloudChat) {
     openCloud(workspaceID: chat.workspaceId, sessionID: chat.sessionID)
+    // The chat goes on screen at once with what the list knows and its cached messages; it
+    // fills in as its cloud computer wakes and connects, instead of leaving you on the list.
+    guard requestedSessionID == chat.sessionID, selectedSession == nil else { return }
+    selectedSession = SessionRow(
+      id: chat.sessionID, projectId: chat.projectId, title: chat.title, providerId: "",
+      model: "", worktreeId: nil)
   }
   func openEnvironment(_ environment: RemoteEnvironment) {
     startConnection(.environment(environment.id), sessionID: nil)
@@ -595,14 +738,52 @@ import ZuseCore
     let retainedSession = preserving ? selectedSession : nil
     let retainedTranscript = transcript
     let retainedDraft = draft
+    // A reconnect to the same place keeps what is on screen until fresh data replaces it.
+    let retainedCatalog =
+      preserving ? (projects, sessions, archivedSessions, selectedProject) : nil
     persistDraft(immediate: true)
     if let session = selectedSession { drafts[session.id] = draft }
+    // Opening a cloud chat from your computer keeps the computer's connection behind it.
+    if case .cloud = source, case .remote(let computer) = self.source, let rpc,
+      connectionState == "Connected"
+    {
+      dropParkedComputer()
+      parked = ParkedComputer(
+        connection: computer, client: rpc, projects: projects, sessions: sessions,
+        archived: archivedSessions, archive: archive, name: connectedComputer)
+      parkingComputer = true
+      ZuseTrace.log("connect", "parked \(computer.displayName) behind the cloud chat")
+    } else if case .environment = source {
+      dropParkedComputer()
+    } else if case .remote(let computer) = source, parked?.connection.id != computer.id {
+      dropParkedComputer()
+    }
+    restartingConnection = preserving
     disconnect()
+    restartingConnection = false
+    if parkingComputer {
+      parkingComputer = false
+      startParkedLiveness()
+    }
+    if !preserving { computerUnreachable = false }
     self.source = source
+    // Name the computer while it connects, before it describes itself.
+    if case .remote(let connection) = source, connectedComputer == nil {
+      connectedComputer = connection.displayName
+    }
     if let retainedSession {
       selectedSession = retainedSession
       transcript = retainedTranscript
       draft = retainedDraft
+    }
+    if let retainedCatalog {
+      (projects, sessions, archivedSessions, selectedProject) = retainedCatalog
+    }
+    if case .remote(let computer) = source, let parked, parked.connection.id == computer.id,
+      let client = parked.client
+    {
+      adoptParkedComputer(parked, client: client, sessionID: sessionID)
+      return
     }
     let current = selection
     let accountGeneration = account.generation
@@ -611,6 +792,8 @@ import ZuseCore
     connectionState = "Connecting…"
     linkRoute = nil
     connectionProblem = nil
+    let attemptStart = ContinuousClock.now
+    ZuseTrace.log("connect", "start \(Self.traceDescription(source)) session=\(sessionID ?? "-")")
     startConnectWatchdog(source: source, selection: current, generation: accountGeneration)
     connectionTask = Task {
       var pendingClient: RPCClient?
@@ -621,12 +804,19 @@ import ZuseCore
         }
         let store = try makeArchive(for: source)
         archive = store
-        let restoredID: String?
-        if let sessionID {
-          restoredID = sessionID
-        } else {
-          restoredID = try await store.load("__last-session").metadata?["id"].string
+        if projects.isEmpty, sessions.isEmpty,
+          let cached = try? await store.load(Self.catalogKey).metadata
+        {
+          guard current == selection, account.generation == accountGeneration, !Task.isCancelled
+          else { return }
+          projects = (try? cached["projects"].decode([ProjectRow].self)) ?? []
+          sessions = (try? cached["sessions"].decode([SessionRow].self)) ?? []
+          selectedProject = projects.first
+          ZuseTrace.log("cache", "showing \(sessions.count) cached chats before connecting")
         }
+        // Only a chat that was asked for (or was open before a reconnect) is restored; opening
+        // the app or a computer lands on the chat list.
+        let restoredID = sessionID
         if let sessionID = restoredID, !preserving {
           let cached = try await store.load(sessionID)
           guard current == selection, account.generation == accountGeneration, !Task.isCancelled
@@ -646,7 +836,19 @@ import ZuseCore
         let client: RPCClient
         switch source {
         case .cloud(let id):
-          client = try await cloudClient.connect(workspaceID: id, wakeIfPaused: wakePausedCloud)
+          // Each runtime state the server reports while the cloud computer wakes restarts the
+          // connect deadline: a slow wake is progress, only silence is a stall.
+          client = try await cloudClient.connect(
+            workspaceID: id, wakeIfPaused: wakePausedCloud,
+            progress: { [weak self] _ in
+              Task { @MainActor in
+                guard let self, current == self.selection, self.rpc == nil,
+                  self.connectionState == "Connecting…"
+                else { return }
+                self.startConnectWatchdog(
+                  source: source, selection: current, generation: accountGeneration)
+              }
+            })
         case .environment(let id):
           client = try await cloudClient.connectEnvironment(
             id, proof: deviceProof(),
@@ -684,6 +886,9 @@ import ZuseCore
             }
             client = try RPCClient(
               pairingLink: link,
+              // Every pairing with this computer shares the addresses that worked; over an SSH
+              // tunnel the route is the tunnel, so nothing is remembered.
+              place: connection.ssh?.tunnel == true ? nil : connection.environmentID,
               onRoute: { [weak self] status in
                 Task { @MainActor in self?.linkRoute = status }
               })
@@ -737,13 +942,18 @@ import ZuseCore
           return
         }
         rpc = client
+        watchClose(of: client)
+        ZuseTrace.log("connect", "socket up after \(ZuseTrace.ms(since: attemptStart))ms")
         healthySince = .now
         // The socket is up; the post-connect RPC calls carry their own timeouts, so the
         // connect watchdog has done its job.
         connectTimeoutTask?.cancel()
         connectTimeoutTask = nil
-        zappers.attach(client)
-        pullRequests.attach(client)
+        // A cloud chat opened from your computer leaves its Zappers and pull requests there.
+        if !(source.isCloud && parked != nil) {
+          zappers.attach(client)
+          pullRequests.attach(client)
+        }
         if !ProcessInfo.processInfo.arguments.contains("--rpc-fixture") {
           try rememberWorkspace(self.source ?? source)
         }
@@ -763,6 +973,9 @@ import ZuseCore
           return
         }
         projects = loadedProjects
+        ZuseTrace.log(
+          "connect",
+          "projects \(loadedProjects.count) loaded at \(ZuseTrace.ms(since: attemptStart))ms")
         if let sessionID = restoredID {
           do {
             let session =
@@ -784,6 +997,8 @@ import ZuseCore
             guard current == selection, account.generation == accountGeneration, !Task.isCancelled
             else { return }
             selectSession(session)
+            ZuseTrace.log(
+              "connect", "session opened at \(ZuseTrace.ms(since: attemptStart))ms")
           } catch let failure as ClientError where failure.code == "SessionNotFoundError" {
             guard current == selection, account.generation == accountGeneration else { return }
             try await store.saveMetadata(.null, sessionID: "__last-session")
@@ -805,12 +1020,23 @@ import ZuseCore
           }
         }
       } catch {
+        ZuseTrace.log(
+          "connect",
+          "failed at \(ZuseTrace.ms(since: attemptStart))ms cancelled=\(Task.isCancelled): \(error)"
+        )
         if let pendingClient { await pendingClient.close() }
         guard current == selection, account.generation == accountGeneration, !Task.isCancelled
         else { return }
         account.recordAuthenticationFailure(error)
         connectionState = "Offline · reconnecting"
         connectionProblem = error.localizedDescription
+        if (error as? ClientError)?.code == ClientError.computerUnreachable,
+          case .remote(let connection) = source
+        {
+          computerUnreachable = true
+          connectionProblem = Self.unreachableProblem(connection)
+          connectionIssue = true
+        }
         if let rpc { await rpc.close() }
         rpc = nil
         if let failure = error as? ClientError, failure.requiresUserAction {
@@ -867,6 +1093,7 @@ import ZuseCore
       return
     }
     sessions = sessions.filter { $0.projectId != project.id } + result.rows
+    scheduleCatalogSave()
   }
   func refreshSessionCatalog() async {
     guard let rpc else { return }
@@ -880,6 +1107,7 @@ import ZuseCore
         sessions = active.filter { known.contains($0.projectId) }
         archivedSessions = archived.filter { known.contains($0.projectId) }
         catalogProblem = nil
+        scheduleCatalogSave()
       } catch {
         guard current == selection, !Task.isCancelled else { return }
         catalogProblem = "Some project chats could not be loaded. Pull to refresh."
@@ -898,6 +1126,7 @@ import ZuseCore
     sessions = result.rows + sessions.filter { failed.contains($0.projectId) }
     catalogProblem =
       failed.isEmpty ? nil : "Some project chats could not be loaded. Pull to refresh."
+    if failed.isEmpty { scheduleCatalogSave() }
   }
   /// Brings an archived chat on the open computer back to the active list.
   @discardableResult func restoreChat(_ session: SessionRow) async -> Bool {
@@ -1066,15 +1295,30 @@ import ZuseCore
       }
     }
   }
+  /// Automatic recovery: a fresh attempt unless one is already coming up. Several triggers
+  /// (foreground, network change, backoff, a failed probe) can fire together; restarting on each
+  /// cancelled the attempt that was about to succeed.
   func reconnect() {
+    if ["Connecting…", "Synchronizing…"].contains(connectionState) {
+      ZuseTrace.log("connect", "reconnect skipped: an attempt is already in flight")
+      return
+    }
+    retry()
+  }
+  /// The user asked to try again: always a fresh attempt.
+  func retry() {
     guard let source else { return }
     guard !enqueueing else {
       scheduleRecovery()
       return
     }
-    let sessionID = selectedSession?.id
+    let sessionID = selectedSession?.id ?? requestedSessionID
     if let session = selectedSession { drafts[session.id] = draft }
-    startConnection(source, sessionID: sessionID, preserving: true, wakePausedCloud: false)
+    // A cloud chat you asked to open keeps waking across retries; a reconnect of one you were
+    // already in never wakes a computer that went to sleep.
+    var wakes = false
+    if case .cloud(let id) = source { wakes = cloudOpenIntent == id }
+    startConnection(source, sessionID: sessionID, preserving: true, wakePausedCloud: wakes)
   }
   func loadOlder() async {
     guard !paging, let before = transcript.olderSequence, let session = selectedSession, let rpc
@@ -1174,7 +1418,10 @@ import ZuseCore
           continue
         }
         if await rpc.canonical {
-          try await CanonicalWorkspace(rpc).send(attempt)
+          let workspace = CanonicalWorkspace(rpc)
+          try await deliver(
+            try await workspace.runCommand(attempt), chatID: session.id,
+            commandID: "send-" + attempt.messageID, via: workspace)
         } else {
           _ = try await rpc.call("messages.send", attempt.payload)
         }
@@ -1200,7 +1447,11 @@ import ZuseCore
   func stop() async {
     guard let session = selectedSession, let rpc else { return }
     if await rpc.canonical {
-      do { try await CanonicalWorkspace(rpc).stop(chatID: session.id) } catch {
+      do {
+        try await deliver(
+          CanonicalWorkspace.interruptCommand, chatID: session.id,
+          commandID: UUID().uuidString, via: CanonicalWorkspace(rpc))
+      } catch {
         self.error = error.localizedDescription
       }
       return
@@ -1362,9 +1613,10 @@ import ZuseCore
     if let rpc, await rpc.canonical, let session = selectedSession {
       guard let question = transcript.interactions.first(where: { $0["id"].string == itemID })
       else { throw ClientError("This question is no longer pending.") }
-      try await CanonicalWorkspace(rpc).answer(
-        chatID: session.id, requestID: itemID, questions: question["questions"].array,
-        answers: answers)
+      try await deliver(
+        try CanonicalWorkspace.answerCommand(
+          requestID: itemID, questions: question["questions"].array, answers: answers),
+        chatID: session.id, commandID: UUID().uuidString, via: CanonicalWorkspace(rpc))
       return
     }
     try await respondToInteraction(
@@ -1394,6 +1646,7 @@ import ZuseCore
     } catch { self.error = error.localizedDescription }
   }
   func disconnect(clearSaved: Bool = false) {
+    if clearSaved { dropParkedComputer() }
     if clearSaved {
       do { try Vault.write(nil, key: "last-workspace") } catch {
         self.error = error.localizedDescription
@@ -1414,10 +1667,12 @@ import ZuseCore
     catalogProblem = nil
     timelineTask?.cancel()
     if connectionState == "Connected" { recordActiveComputer() }
-    if let rpc { Task { await rpc.close() } }
+    if let rpc, !parkingComputer { Task { await rpc.close() } }
     rpc = nil
-    zappers.detach()
-    pullRequests.detach()
+    if !parkingComputer {
+      zappers.detach()
+      pullRequests.detach()
+    }
     if let lease = sshLease {
       let port = sshForwardPort
       Task {
@@ -1429,7 +1684,7 @@ import ZuseCore
     sshForwardPort = nil
     source = nil
     connectedComputer = nil
-    if let archive { Task { await archive.releaseMemory() } }
+    if let archive, !parkingComputer { Task { await archive.releaseMemory() } }
     archive = nil
     attachments = []
     outbox = []
@@ -1464,7 +1719,7 @@ import ZuseCore
       draft = ""
     }
     await refreshCloud()
-    if source != nil { reconnect() } else { restoreWorkspace() }
+    if source != nil { retry() } else { restoreWorkspace() }
   }
   func signOut() async {
     clearingAccount = true
@@ -1584,11 +1839,27 @@ import ZuseCore
   /// Starts the bounded deadline for a fresh connect. If the socket has not come up by then the
   /// attempt is torn down and resolved to a retryable state, then retried with backoff — a stuck
   /// route or an asleep computer can no longer leave the UI on "Connecting…" forever.
+  private static func unreachableProblem(_ connection: RemoteConnection) -> String {
+    let address = URLComponents(string: connection.address)?.host ?? "its saved address"
+    return "No answer at \(address). If it’s on another Wi‑Fi now, pair it again from there; "
+      + "if it’s asleep, wake it."
+  }
+  private static func traceDescription(_ source: Source) -> String {
+    switch source {
+    case .remote(let connection):
+      return "computer \(ZuseTrace.redact(connection.address))"
+        + " link=\(connection.pairingLink.map(ZuseTrace.redact) ?? "none")"
+        + " lastRoute=\(connection.lastRoute?.rawValue ?? "none") ssh=\(connection.ssh != nil)"
+    case .cloud(let id): return "cloud \(id)"
+    case .environment(let id): return "environment \(id)"
+    }
+  }
   private func startConnectWatchdog(source: Source, selection: UUID, generation: UUID) {
     connectTimeoutTask?.cancel()
     let isCloud: Bool
     if case .cloud = source { isCloud = true } else { isCloud = false }
     let deadline = ConnectionAttempt.timeout(cloud: isCloud)
+    ZuseTrace.log("watchdog", "armed \(deadline)")
     connectTimeoutTask = Task { [weak self] in
       try? await Task.sleep(for: deadline)
       guard !Task.isCancelled else { return }
@@ -1600,6 +1871,7 @@ import ZuseCore
     guard self.selection == selection, account.generation == generation, rpc == nil,
       connectionState == "Connecting…"
     else { return }
+    ZuseTrace.log("watchdog", "fired: attempt still connecting, cancelling it")
     connectTimeoutTask = nil
     // Tear the in-flight attempt down; its catch is skipped because it is cancelled, so this
     // path owns resolving the state and scheduling the retry.
@@ -1611,6 +1883,239 @@ import ZuseCore
     connectionState = ConnectionAttempt.retryableState
     scheduleRecovery()
   }
+  /// Sends one session command. A cloud chat whose runtime only takes server-admitted commands
+  /// gets it through the cloud API instead; the first refusal switches that workspace over.
+  private func deliver(
+    _ command: JSONValue, chatID: String, commandID: String, via workspace: CanonicalWorkspace
+  ) async throws {
+    if case .cloud(let workspaceID) = source, admittedWorkspaces.contains(workspaceID) {
+      try await admit(command, chatID: chatID, commandID: commandID, workspaceID: workspaceID)
+      return
+    }
+    do {
+      try await workspace.queue(chatID: chatID, command: command)
+    } catch  where CloudTaskCommands.requiresAdmission(error) {
+      guard case .cloud(let workspaceID) = source else { throw error }
+      ZuseTrace.log(
+        "cloud", "\(workspaceID) takes server-admitted commands; sending through the API")
+      admittedWorkspaces.insert(workspaceID)
+      try await admit(command, chatID: chatID, commandID: commandID, workspaceID: workspaceID)
+    }
+  }
+  private func admit(
+    _ command: JSONValue, chatID: String, commandID: String, workspaceID: String
+  ) async throws {
+    let started = ContinuousClock.now
+    try await cloud.submitTaskCommand(
+      workspaceID: workspaceID,
+      request: CloudTaskCommands.request(commandID: commandID, sessionID: chatID, command: command))
+    ZuseTrace.log(
+      "cloud",
+      "command \(command["kind"].string ?? "?") admitted in \(ZuseTrace.ms(since: started))ms")
+  }
+  /// Back on your computer after a cloud chat: its connection never closed, so it is used as is
+  /// and checked behind the scenes; only a dead one is replaced.
+  private func adoptParkedComputer(
+    _ computer: ParkedComputer, client: RPCClient, sessionID: String?
+  ) {
+    parked = nil
+    parkedLivenessTask?.cancel()
+    parkedLivenessTask = nil
+    rpc = client
+    archive = computer.archive
+    connectedComputer = computer.name ?? computer.connection.displayName
+    projects = computer.projects
+    sessions = computer.sessions
+    archivedSessions = computer.archived
+    selectedProject = projects.first
+    zappers.attach(client)
+    pullRequests.attach(client)
+    loading = false
+    healthySince = .now
+    connectionState = "Connected"
+    let name = connectedComputer ?? "computer"
+    ZuseTrace.log("connect", "back on \(name): reused its open connection")
+    let current = selection
+    resumeProbeTask?.cancel()
+    resumeProbeTask = Task {
+      let alive = await Self.answers(client, within: .seconds(3))
+      guard !Task.isCancelled, current == selection, rpc === client else { return }
+      guard alive else {
+        ZuseTrace.log("connect", "the kept connection no longer answers → reconnecting")
+        retry()
+        return
+      }
+      if let sessionID {
+        do {
+          let session = try await CanonicalWorkspace(client).session(id: sessionID)
+          guard current == selection, rpc === client else { return }
+          selectedProject = projects.first { $0.id == session.projectId } ?? selectedProject
+          selectSession(session)
+        } catch {
+          self.error = error.localizedDescription
+        }
+      }
+      await refreshSessionCatalog()
+    }
+  }
+  /// A connection that ends on its own is noticed at once instead of at the next ping: the live
+  /// one is replaced, a parked one is let go while the list keeps its snapshot.
+  private func watchClose(of client: RPCClient) {
+    let identity = ObjectIdentifier(client)
+    Task { [weak self] in
+      await client.setOnClose { [weak self] error in
+        Task { @MainActor in self?.connectionClosed(identity, error: error) }
+      }
+    }
+  }
+  private func connectionClosed(_ identity: ObjectIdentifier, error: Error) {
+    if let parkedClient = parked?.client, ObjectIdentifier(parkedClient) == identity {
+      ZuseTrace.log("connect", "parked computer's connection ended; keeping its list")
+      parked?.client = nil
+      return
+    }
+    guard let rpc, ObjectIdentifier(rpc) == identity,
+      ["Connected", "Synchronizing…"].contains(connectionState), !(error is CancellationError)
+    else { return }
+    ZuseTrace.log("connect", "connection ended on its own → reconnecting now")
+    self.rpc = nil
+    connectionProblem = error.localizedDescription
+    connectionState = "Offline · reconnecting"
+    scheduleRecovery()
+  }
+  /// Pings the parked computer; a dead connection is dropped and the list keeps its last
+  /// snapshot until you go back.
+  private func startParkedLiveness() {
+    parkedLivenessTask?.cancel()
+    guard let client = parked?.client else { return }
+    parkedLivenessTask = Task {
+      var misses = 0
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(15))
+        guard !Task.isCancelled, parked?.client === client else { return }
+        guard foreground else { continue }
+        if await Self.answers(client, within: .seconds(5)) {
+          misses = 0
+          continue
+        }
+        misses += 1
+        guard misses >= 2, parked?.client === client else { continue }
+        ZuseTrace.log("connect", "parked computer stopped answering; keeping its list")
+        Task { await client.close() }
+        parked?.client = nil
+        return
+      }
+    }
+  }
+  private func dropParkedComputer() {
+    parkedLivenessTask?.cancel()
+    parkedLivenessTask = nil
+    if let client = parked?.client { Task { await client.close() } }
+    parked = nil
+  }
+  /// A chat of your computer picked while a cloud chat is open goes back to the computer.
+  func openComputerChat(_ session: SessionRow) -> Bool {
+    guard case .cloud = source, let parked, parked.sessions.contains(where: { $0.id == session.id })
+    else { return false }
+    requestedSessionID = session.id
+    startConnection(.remote(parked.connection), sessionID: session.id)
+    return true
+  }
+  /// Where a computer's project and chat list are kept, so the next launch shows them at once.
+  private static let catalogKey = "__catalog"
+  /// Saves the current computer's list shortly after it changes, only from live data.
+  private func scheduleCatalogSave() {
+    catalogSaveTask?.cancel()
+    guard let archive, rpc != nil else { return }
+    let current = selection
+    let snapshot = (projects, sessions)
+    catalogSaveTask = Task {
+      try? await Task.sleep(for: .milliseconds(500))
+      guard !Task.isCancelled, current == selection else { return }
+      do {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let value: JSONValue = .object([
+          "projects": try decoder.decode(JSONValue.self, from: encoder.encode(snapshot.0)),
+          "sessions": try decoder.decode(JSONValue.self, from: encoder.encode(snapshot.1)),
+        ])
+        try await archive.saveMetadata(value, sessionID: Self.catalogKey)
+      } catch {
+        ZuseTrace.log("cache", "save failed: \(error)")
+      }
+    }
+  }
+  /// Back in the foreground: keep a connection that still answers, finish one that is still
+  /// coming up, and only replace one that is gone. Replacing a healthy link threw its session
+  /// away and blanked the list on every return to the app.
+  private func resumeConnection() {
+    guard source != nil else { return }
+    if ["Connecting…", "Synchronizing…"].contains(connectionState) {
+      ZuseTrace.log("resume", "attempt in flight, left running")
+      return
+    }
+    guard let rpc, connectionState == "Connected" else {
+      reconnect()
+      return
+    }
+    resumeProbeTask?.cancel()
+    let current = selection
+    resumeProbeTask = Task {
+      let alive = await Self.answers(rpc, within: .seconds(3))
+      guard !Task.isCancelled, current == selection, self.rpc === rpc else { return }
+      ZuseTrace.log("resume", alive ? "connection still answers, kept" : "no answer → reconnecting")
+      if alive {
+        startLiveness()
+      } else if connectionState == "Connected" {
+        // Unless a failed stream already started its own reconnect.
+        reconnect()
+      }
+    }
+  }
+  /// While the app is open, a ping every 10 seconds; two misses in a row replace the connection.
+  private func startLiveness() {
+    livenessTask?.cancel()
+    guard foreground, let rpc else { return }
+    let current = selection
+    livenessTask = Task {
+      var misses = 0
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(10))
+        guard !Task.isCancelled, current == selection, self.rpc === rpc,
+          connectionState == "Connected"
+        else { return }
+        if await Self.answers(rpc, within: .seconds(5)) {
+          misses = 0
+          continue
+        }
+        misses += 1
+        ZuseTrace.log("liveness", "no answer (\(misses) in a row)")
+        guard misses >= 2, !Task.isCancelled, current == selection, self.rpc === rpc else {
+          continue
+        }
+        connectionProblem = "The connection stopped answering. Reconnecting…"
+        connectionState = "Offline · reconnecting"
+        reconnect()
+        return
+      }
+    }
+  }
+  /// One cheap round trip, bounded: true only if the engine answered in time.
+  private nonisolated static func answers(_ rpc: RPCClient, within limit: Duration) async -> Bool {
+    await withTaskGroup(of: Bool.self) { group in
+      group.addTask {
+        let method = await rpc.canonical ? "EngineInfo" : "connect.describe"
+        return (try? await rpc.call(method)) != nil
+      }
+      group.addTask {
+        try? await Task.sleep(for: limit)
+        return false
+      }
+      let first = await group.next() ?? false
+      group.cancelAll()
+      return first
+    }
+  }
   private func scheduleRecovery() {
     recoveryTask?.cancel()
     heartbeatTask?.cancel()
@@ -1618,6 +2123,7 @@ import ZuseCore
     guard foreground, networkAvailable, source != nil else { return }
     let healthyFor = healthySince.map { Double($0.duration(to: .now).components.seconds) } ?? 0
     let delay = recoveryBackoff.nextDelay(healthyForSeconds: healthyFor)
+    ZuseTrace.log("recovery", "reconnect in \(delay)s")
     healthySince = nil
     recoveryTask = Task {
       try? await Task.sleep(for: .seconds(delay))
@@ -1697,13 +2203,16 @@ import ZuseCore
       // The computer reconnect and the cloud refresh are independent: a stuck computer must not
       // delay cloud chats, and a slow cloud fetch must not delay the computer. A cloud failure
       // stays as a retryable notice rather than a one-shot alert.
-      if source != nil { reconnect() }
+      resumeConnection()
       Task { await refreshCloud(reportErrors: false) }
     } else {
       persistDraft(immediate: true)
       recoveryTask?.cancel()
       heartbeatTask?.cancel()
       runtimeExpiryTask?.cancel()
+      resumeProbeTask?.cancel()
+      livenessTask?.cancel()
+      livenessTask = nil
     }
   }
 

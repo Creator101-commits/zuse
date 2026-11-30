@@ -223,12 +223,21 @@ impl RouteTable {
         self.best_by_network.truncate_to(MAX_NETWORKS);
         self.learn(saved.learned);
     }
+    /// True for an address that last won on some network. It outlives the
+    /// host's reports, so returning to that network dials it first again.
+    fn remembered(&self, route: &Route) -> bool {
+        self.best_by_network
+            .values()
+            .any(|origin| *origin == route.origin)
+    }
+    /// Learned routes plus every address that won somewhere, the invitation's
+    /// included, so a later invitation to the same host can start from them.
     pub fn saved(&self) -> SavedRoutes {
         SavedRoutes {
             learned: self
                 .entries
                 .iter()
-                .filter(|entry| entry.learned)
+                .filter(|entry| entry.learned || self.remembered(&entry.route))
                 .map(|entry| entry.route.clone())
                 .collect(),
             best_by_network: self.best_by_network.clone(),
@@ -238,11 +247,22 @@ impl RouteTable {
         self.entries.iter().map(|e| e.route.clone()).collect()
     }
     /// Replace learned routes with the host's current report, so a changed
-    /// address replaces the old one. Measurements of surviving routes stay.
+    /// address replaces the old one, except addresses that won on some network:
+    /// the host only reports where it is now, and both devices may go back.
+    /// Measurements of surviving routes stay.
     pub fn learn(&mut self, reported: Vec<Route>) -> bool {
         let before = self.routes();
-        self.entries
-            .retain(|entry| !entry.learned || reported.contains(&entry.route));
+        let remembered: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|entry| self.remembered(&entry.route))
+            .collect();
+        let mut index = 0;
+        self.entries.retain(|entry| {
+            let keep = !entry.learned || reported.contains(&entry.route) || remembered[index];
+            index += 1;
+            keep
+        });
         for route in reported {
             if normalized_route_origin(&route.origin).ok().as_deref() != Some(route.origin.as_str())
             {
@@ -466,6 +486,37 @@ mod tests {
         assert!(table.learn(vec![moved.clone()]));
         assert_eq!(table.routes(), vec![relay(), moved]);
         assert!(!table.learn(table.saved().learned));
+    }
+
+    #[test]
+    fn an_address_that_won_on_a_network_survives_the_host_moving() {
+        let mut table = table();
+        table.network_changed("home");
+        table.record_connected(&lan(), 0);
+        let office = route(RouteKind::Lan, "http://10.0.0.8:27657");
+        table.network_changed("office");
+        table.learn(vec![office.clone(), tailnet()]);
+        table.record_connected(&office, 0);
+        assert!(table.routes().contains(&lan()));
+        table.network_changed("home");
+        assert_eq!(table.dial_order(false)[0], lan());
+    }
+
+    #[test]
+    fn a_new_invitation_starts_from_every_address_that_worked() {
+        let home = route(RouteKind::Lan, "http://192.168.29.125:27657");
+        let mut first = RouteTable::new(home.clone());
+        first.network_changed("home");
+        first.record_connected(&home, 0);
+        let office = route(RouteKind::Lan, "http://10.0.0.8:27657");
+        let mut second = RouteTable::new(office.clone());
+        second.restore(first.saved());
+        second.network_changed("office");
+        second.record_connected(&office, 0);
+        second.learn(vec![office.clone()]);
+        assert!(second.routes().contains(&home));
+        second.network_changed("home");
+        assert_eq!(second.dial_order(false)[0], home);
     }
 
     #[test]

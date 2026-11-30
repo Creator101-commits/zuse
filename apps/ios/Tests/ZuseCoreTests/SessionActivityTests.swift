@@ -83,3 +83,9 @@ extension SessionActivity.Operation {
     #expect(ConnectionAttempt.retryableState != "Connecting…")
   }
 }
+
+@Test func connectionRetriesStayWithinTheirCap() {
+  var retry = RetryBackoff(maximum: 8)
+  _ = retry.nextDelay(jitter: 1)
+  for _ in 0..<20 { #expect(retry.nextDelay(jitter: 1.25) <= 8) }
+}
