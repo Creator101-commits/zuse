@@ -62,6 +62,7 @@ pub const METHODS: &[&str] = &[
     "SearchWorkspaceFiles",
     "SearchWorkspaceContent",
     "ReadWorkspaceFile",
+    "ReadWorkspaceFileChunk",
     "WriteWorkspaceFile",
     "MoveWorkspaceEntry",
     "DeleteWorkspaceEntry",

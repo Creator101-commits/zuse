@@ -1945,6 +1945,7 @@ fn forwardable(method: &str) -> bool {
             | methods::SEARCH_WORKSPACE_CONTENT
             | methods::READ_WORKSPACE_IMAGE
             | methods::READ_WORKSPACE_FILE
+            | methods::READ_WORKSPACE_FILE_CHUNK
             | methods::DELETE_WORKSPACE_ENTRY
             | methods::MOVE_WORKSPACE_ENTRY
             | methods::WRITE_WORKSPACE_FILE
@@ -6350,6 +6351,17 @@ impl EngineRpc {
                 )
                 .await
                 .map_err(|_| RpcError::Failed("Workspace image read timed out".into()))?
+                .map_err(RpcError::from)?;
+                RpcReply::value(&chunk)
+            }
+            methods::READ_WORKSPACE_FILE_CHUNK => {
+                let request: zuse_protocol::ReadWorkspaceFileChunkRequest = parse_params(params)?;
+                let chunk = tokio::time::timeout(
+                    crate::workspace_files::WORKSPACE_FILE_RPC_TIMEOUT,
+                    self.workspace_files.read_file_chunk(request),
+                )
+                .await
+                .map_err(|_| RpcError::Failed("File preview read timed out".into()))?
                 .map_err(RpcError::from)?;
                 RpcReply::value(&chunk)
             }
