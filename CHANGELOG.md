@@ -14,6 +14,7 @@
 - Zapper characters keep their retro pixel art on desktop and web, and their pixel faces now show what the Zapper is doing: idle, working, threads working, needs you, a failed turn, done, paused or offline. Every expression changes whole pixels, idle faces hold still between blinks and glances, and reduced motion shows a still face for each state. The web app now draws the same characters as desktop instead of its older sprites.
 - The desktop transcript's agent activity is back to the live layout: the group header names and shimmers the step running now ("Running command…") instead of a static "Ran 1 command", and the "Working for…" / "Worked for…" line above replies is gone. Thoughts show a brain icon; commands read "Running" / "Ran".
 - Desktop read, edit and write rows show the file in a soft pill with its file-type icon and `+N −N`; patches across several files read "Edited N files". File types the tree icon set lacks (`.toml`, `.env`, …) use the full theme's icon instead of a blank page.
+- Sign-in and integration pages in the browser now show an animated Zapper mascot that smiles when it worked and looks worried when it didn't, following your pointer. Every callback page drops the dithered background for a plain one.
 - The web app's working line rotates through a refreshed set of anime loading phrases.
 - Steering a running Devin turn sends your message straight into it instead of cancelling and re-prompting, and an idle Devin chat stays warm for 30 minutes so the next message skips a full conversation reload.
 
