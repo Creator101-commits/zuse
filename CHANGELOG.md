@@ -20,6 +20,8 @@
 
 ### Fixed
 
+- Racing command drains can no longer apply an input answer twice and then mark the successful answer as rejected.
+- New worktrees start from the freshly fetched remote default branch instead of the project folder's current branch. Failed fetches stop creation, and retries keep the worktree requirement across restarts so later messages cannot run in the original checkout.
 - A chat's Files tab stays open when you switch away and come back (for example between cloud chats). Before, the pane could fall back to its launcher with no Files entry, leaving no way back to the tree.
 - Desktop: the agent-updates card draws above the conversation again instead of underneath it, so chat bubbles, dividers and the scroll rail no longer show through it and it no longer looks faded.
 - Desktop: Claude `MultiEdit` and `NotebookEdit` calls show as edits of their file, with a diff for MultiEdit, instead of a generic tool row.

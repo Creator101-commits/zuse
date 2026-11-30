@@ -158,8 +158,7 @@ pub enum CheckoutPlan {
     /// Reuse the picked ref's existing worktree (a cwd override; no git).
     ReuseWorktree { path: String, branch: String },
     /// `CreateWorktree` off `base` on send (zuse mints a `zuse/<name>`
-    /// branch). `base: None` = refs never loaded — send falls back to the
-    /// space folder rather than failing.
+    /// branch). `base: None` asks the engine to resolve the remote default.
     NewWorktree { base: Option<String> },
 }
 
@@ -2948,7 +2947,8 @@ impl Pickers {
 
     /// Index of the highlighted-by-default row in the (filtered) ref list:
     /// the session's branch on an existing chat, the draft pick on a new one,
-    /// else the current branch. Capped to the displayed window.
+    /// else the default base for a new worktree or the current local branch.
+    /// Capped to the displayed window.
     fn selected_ref_index(&self, cx: &App) -> usize {
         let rows = self.filtered_ref_rows(cx);
         let selected = self
@@ -2959,21 +2959,26 @@ impl Pickers {
             .or_else(|| self.config.branch.clone());
         let index = match selected {
             Some(name) => rows.iter().position(|r| r.name == name).unwrap_or(0),
-            None => rows.iter().position(|r| r.current).unwrap_or(0),
+            None => self
+                .selected_ref()
+                .and_then(|selected| rows.iter().position(|r| r.name == selected.name))
+                .unwrap_or(0),
         };
         index.min(MAX_REF_ROWS.saturating_sub(1))
     }
 
-    /// The picked ref's row, else the repo's current branch's row.
+    /// The explicit pick, else the first (default) base for new worktrees or
+    /// the current branch for local mode.
     fn selected_ref(&self) -> Option<&RepoRef> {
         let refs = self.refs.ready()?;
         match self.config.branch.as_deref() {
             Some(name) => refs.iter().find(|r| r.name == name),
+            None if self.config.checkout == CheckoutKind::NewWorktree => refs.first(),
             None => refs.iter().find(|r| r.current),
         }
     }
 
-    /// The picked (or current) ref's name.
+    /// The explicit pick or the mode's default ref name, for display.
     fn effective_ref_name(&self) -> Option<String> {
         self.config
             .branch
@@ -3000,7 +3005,9 @@ impl Pickers {
         }
         match self.config.checkout {
             CheckoutKind::NewWorktree => CheckoutPlan::NewWorktree {
-                base: self.effective_ref_name(),
+                // None stays implicit so the engine resolves the remote default,
+                // even if refs have not loaded yet.
+                base: self.config.branch.clone(),
             },
             CheckoutKind::Local => match self.selected_ref_worktree() {
                 Some(path) => CheckoutPlan::ReuseWorktree {
@@ -7954,6 +7961,56 @@ mod tests {
                 pickers.models.get(&HarnessId::Codex),
                 Some(Loadable::Ready(_))
             ));
+        });
+    }
+
+    #[gpui::test]
+    fn new_worktree_defaults_to_first_base_but_keeps_explicit_picks_and_local_mode(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let state = cx.new(|_| AppState::new());
+        let pickers = cx.new(|cx| Pickers::new(state, cx));
+        pickers.update(cx, |pickers, cx| {
+            pickers.config.checkout = CheckoutKind::NewWorktree;
+            pickers.config.branch = None;
+            pickers.refs = Loadable::Ready(vec![
+                repo_ref("main", false, None),
+                repo_ref("feature", true, None),
+            ]);
+            assert_eq!(pickers.selected_ref_index(cx), 0);
+            assert_eq!(pickers.effective_ref_name().as_deref(), Some("main"));
+            assert_eq!(
+                pickers.checkout_plan(cx),
+                CheckoutPlan::NewWorktree { base: None }
+            );
+            for name in ["feature", "snapshot", "abc123"] {
+                pickers.config.branch = Some(name.into());
+                assert_eq!(pickers.effective_ref_name().as_deref(), Some(name));
+                assert_eq!(
+                    pickers.checkout_plan(cx),
+                    CheckoutPlan::NewWorktree {
+                        base: Some(name.into())
+                    }
+                );
+            }
+            pickers.config.branch = Some("feature".into());
+            assert_eq!(pickers.selected_ref_index(cx), 1);
+            pickers.config.branch = None;
+            pickers.config.checkout = CheckoutKind::Local;
+            assert_eq!(pickers.selected_ref_index(cx), 1);
+            assert_eq!(pickers.effective_ref_name().as_deref(), Some("feature"));
+            assert_eq!(
+                pickers.checkout_plan(cx),
+                CheckoutPlan::CurrentCheckout {
+                    branch: Some("feature".into())
+                }
+            );
+            pickers.config.checkout = CheckoutKind::NewWorktree;
+            pickers.refs = Loadable::Idle;
+            assert_eq!(
+                pickers.checkout_plan(cx),
+                CheckoutPlan::NewWorktree { base: None }
+            );
         });
     }
 

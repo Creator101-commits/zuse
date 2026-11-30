@@ -6187,19 +6187,23 @@ impl DocHost {
                     continue;
                 }
             }
-            // In-flight claim: guards the dead-command sweep (an id in
-            // `executing` is alive, not crashed) and serializes racing
-            // drains on the same entry.
-            if !lock(&self.inner.executing).insert(entry.id.clone()) {
-                skipped.insert(entry.id.clone());
-                continue;
-            }
-            // Mark BEFORE executing: a crash mid-execution must never double-run a
-            // command whose side effect may already have happened.
-            if let Err(err) = self.inner.store.mark_processed(&entry.id) {
-                tracing::error!(chat = %handle.chat_id, error = %err, "processed-ledger write failed; halting drain");
-                lock(&self.inner.executing).remove(&entry.id);
-                return;
+            match self.claim_command_execution(&entry.id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Another drain may have completed after this snapshot
+                    // was selected. Preserve its receipt, or quarantine a
+                    // genuinely consumed command without an outcome.
+                    if let Err(error) = self.reject_consumed_pending(handle, &entry) {
+                        tracing::warn!(chat = %handle.chat_id, %error, "command receipt recheck failed; halting drain");
+                        return;
+                    }
+                    skipped.insert(entry.id.clone());
+                    continue;
+                }
+                Err(err) => {
+                    tracing::error!(chat = %handle.chat_id, error = %err, "processed-ledger write failed; halting drain");
+                    return;
+                }
             }
             match disposition {
                 CommandDisposition::Skip => {
@@ -6358,6 +6362,26 @@ impl DocHost {
             }
         }
         out
+    }
+
+    /// Claim both the live execution slot and the durable ledger. A stale
+    /// Pending snapshot must not execute after its first drainer has finished
+    /// and released the live slot.
+    fn claim_command_execution(&self, command: &str) -> Result<bool, EngineError> {
+        if !lock(&self.inner.executing).insert(command.to_string()) {
+            return Ok(false);
+        }
+        match self.inner.store.mark_processed(command) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                lock(&self.inner.executing).remove(command);
+                Ok(false)
+            }
+            Err(error) => {
+                lock(&self.inner.executing).remove(command);
+                Err(error.into())
+            }
+        }
     }
 
     /// A drain may hold a Pending snapshot while another drain completes it.
@@ -6582,15 +6606,55 @@ impl DocHost {
                 // `take()` resolves the request before dispatch, so the journal
                 // and steer→new-turn fallbacks reuse the created path instead of
                 // minting another checkout.
-                let worktree_spec = request.worktree.take();
+                let worktree_spec = match request.worktree.take() {
+                    Some(spec) => Some(spec),
+                    None => self.unresolved_worktree_spec(handle, entry)?,
+                };
                 let fresh_worktree = match &worktree_spec {
                     Some(spec) => {
                         let (cwd, fresh) =
-                            self.materialize_worktree(&entry.id, chat_id, spec).await?;
+                            match self.materialize_worktree(&entry.id, chat_id, spec).await {
+                                Ok(materialized) => materialized,
+                                Err(error) => {
+                                    if spec.space_id.is_some()
+                                        && let Some((project_actions, _)) =
+                                            self.inner.project_action_runtime.get()
+                                    {
+                                        project_actions.complete_setup_handoff(
+                                            &entry.id,
+                                            chat_id,
+                                            ProjectActionSetupHandoff {
+                                                setup_action: None,
+                                                setup_error: Some(error.to_string()),
+                                            },
+                                        );
+                                    }
+                                    return Ok((
+                                        SessionCommandStatus::Rejected,
+                                        Some(error.to_string()),
+                                    ));
+                                }
+                            };
                         request.cwd = cwd;
                         fresh
                     }
-                    None => None,
+                    None => {
+                        // A send queued before materialization still names the
+                        // repository. Follow the chat's established worktree;
+                        // an explicit move back to the repository has no linked
+                        // cwd here and keeps the user's chosen checkout.
+                        if let Some(ws) = self.workspace()
+                            && let Some(chat) = ws.chat(chat_id)?
+                            && let Some(cwd) = chat.cwd
+                            && crate::workspace_host::linked_worktree_root(Path::new(&cwd))
+                                .is_some_and(|root| {
+                                    same_file::is_same_file(&root, &request.cwd).unwrap_or(false)
+                                })
+                        {
+                            request.cwd = cwd;
+                        }
+                        None
+                    }
                 };
                 // Claim-on-first-command: a run for a chat with no workspace row
                 // creates the row under our device id (we are about to host it).
@@ -7043,6 +7107,55 @@ impl DocHost {
         sessions
             .dispatch(chat_id, harness, request, message_id)
             .await
+    }
+
+    /// A rejected first send must not turn a later ordinary send into a run
+    /// in the repository. Recover its isolation directive from the durable
+    /// ledger, including after restart, until a run succeeds or the chat moves.
+    fn unresolved_worktree_spec(
+        &self,
+        handle: &Arc<ChatDocHandle>,
+        entry: &SessionCommandEntry,
+    ) -> Result<Option<zuse_protocol::WorktreeSpec>, EngineError> {
+        let commands = handle.doc.read_commands()?;
+        let Some(at) = commands.iter().position(|command| command.id == entry.id) else {
+            return Ok(None);
+        };
+        for command in commands[..at].iter().rev() {
+            let SessionCommandPayload::Run { request, .. } = &command.payload else {
+                continue;
+            };
+            // Cancelled-by-Stop runs are Applied too, but never dispatch and
+            // therefore cannot discharge an earlier isolation requirement.
+            if command.status == SessionCommandStatus::Applied && command.resolution.is_none() {
+                return Ok(None);
+            }
+            let Some(spec) = &request.worktree else {
+                continue;
+            };
+            if !matches!(
+                command.status,
+                SessionCommandStatus::Rejected | SessionCommandStatus::Pending
+            ) {
+                continue;
+            }
+            if let Some(ws) = self.workspace()
+                && let Some(chat) = ws.chat(&handle.chat_id)?
+                && let Some(cwd) = chat.cwd
+            {
+                let cwd = Path::new(&cwd);
+                let repo = Path::new(&spec.repo_path);
+                let in_repo = cwd == repo || same_file::is_same_file(cwd, repo).unwrap_or(false);
+                let in_worktree = crate::workspace_host::linked_worktree_root(cwd)
+                    .is_some_and(|root| same_file::is_same_file(root, repo).unwrap_or(false));
+                if !in_repo && !in_worktree {
+                    // The user explicitly selected a different checkout.
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(spec.clone()));
+        }
+        Ok(None)
     }
 
     async fn materialize_worktree(
@@ -8469,12 +8582,18 @@ mod consumed_pending_tests {
             .insert(entry.id.clone());
         store.mark_processed(&entry.id).unwrap();
         assert!(!host.reject_consumed_pending(&handle, &stale[0]).unwrap());
+        assert!(!host.claim_command_execution(&stale[0].id).unwrap());
+        assert!(lock(&host.inner.executing).contains(&entry.id));
         handle
             .doc
             .set_command_status(&entry.id, SessionCommandStatus::Applied, None)
             .unwrap();
         host.inner.executing.lock().unwrap().remove(&entry.id);
         assert!(!host.reject_consumed_pending(&handle, &stale[0]).unwrap());
+        // The first drain is finished: the live slot is free, but a second
+        // drain holding the old Pending snapshot must still lose the claim.
+        assert!(!host.claim_command_execution(&stale[0].id).unwrap());
+        assert!(!lock(&host.inner.executing).contains(&entry.id));
         assert_eq!(
             handle.doc.read_commands().unwrap()[0].status,
             SessionCommandStatus::Applied
@@ -8494,6 +8613,14 @@ mod consumed_pending_tests {
                 .unwrap()
                 .starts_with("Outcome unknown")
         );
+        // A genuinely new command owns the slot until its executor releases
+        // it; a losing contender must not clear that ownership.
+        assert!(host.claim_command_execution("fresh-command").unwrap());
+        assert!(!host.claim_command_execution("fresh-command").unwrap());
+        assert!(lock(&host.inner.executing).contains("fresh-command"));
+        lock(&host.inner.executing).remove("fresh-command");
+        assert!(!host.claim_command_execution("fresh-command").unwrap());
+        assert!(!lock(&host.inner.executing).contains("fresh-command"));
         host.shutdown_workers().await;
     }
 }

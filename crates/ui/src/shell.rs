@@ -6171,7 +6171,7 @@ impl Shell {
         self.pane_resize_dragging = Some(PaneResizeKind::Sidebar);
         self.sidebar_tween = None; // live drag tracks the pointer directly
         if sample.starts_bounce {
-            self.sidebar_edge_bounce = sample.edge.map(motion::ResizeEdgeBounce::new);
+            self.sidebar_edge_bounce = sample.edge.map(|edge| self.resize_edge_bounce(edge));
         } else if sample.edge.is_none() {
             self.sidebar_edge_bounce = None;
         }
@@ -6250,7 +6250,7 @@ impl Shell {
         self.settings.right_pane_width = sample.width;
         self.pane_resize_dragging = Some(PaneResizeKind::Right);
         if sample.starts_bounce {
-            self.right_edge_bounce = sample.edge.map(motion::ResizeEdgeBounce::new);
+            self.right_edge_bounce = sample.edge.map(|edge| self.resize_edge_bounce(edge));
         } else if sample.edge.is_none() {
             self.right_edge_bounce = None;
         }
@@ -8598,6 +8598,15 @@ impl Shell {
         WidthTween {
             started: self.render_time.unwrap_or_else(|| self.motion_time()),
             ..WidthTween::panel(from, to)
+        }
+    }
+
+    /// Edge feedback shares the panel frame clock, including synthetic test
+    /// frames that can advance independently of rendering wall time.
+    fn resize_edge_bounce(&self, edge: motion::ResizeEdge) -> motion::ResizeEdgeBounce {
+        motion::ResizeEdgeBounce {
+            edge,
+            started: self.render_time.unwrap_or_else(|| self.motion_time()),
         }
     }
 
