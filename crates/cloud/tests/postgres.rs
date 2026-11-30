@@ -3109,10 +3109,26 @@ for line in sys.stdin:
         // serving one; clients reconnect once, as the desktop does.
         client.closed.cancel();
         drop(client);
-        let client = api.client().await;
-        client.client.call(zuse_rpc::methods::RELAY_COMMAND,json!({"chatId":"session-bob","entry":{"id":"explicit-run-after-grant","issuedBy":"cloud-ui","issuedAt":chrono::Utc::now().timestamp_millis(),"status":"pending","payload":{"kind":"run","messageId":"explicit-provider-message","request":{"prompt":"Run with the account credential","harness":"claude-code","model":"fixture","cwd":checkout,"sandbox":"workspace-write","autoApprove":false}}}})).await.unwrap();
-        client.closed.cancel();
-        drop(client);
+        // A runtime still preparing turns the run away; an older runtime can
+        // take longer than the pause above to finish, so retry on a fresh
+        // connection until it serves, as a reconnecting client would.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let client = api.client().await;
+            let sent = client.client.call(zuse_rpc::methods::RELAY_COMMAND,json!({"chatId":"session-bob","entry":{"id":"explicit-run-after-grant","issuedBy":"cloud-ui","issuedAt":chrono::Utc::now().timestamp_millis(),"status":"pending","payload":{"kind":"run","messageId":"explicit-provider-message","request":{"prompt":"Run with the account credential","harness":"claude-code","model":"fixture","cwd":checkout,"sandbox":"workspace-write","autoApprove":false}}}})).await;
+            client.closed.cancel();
+            drop(client);
+            match sent {
+                Ok(_) => break,
+                Err(error)
+                    if format!("{error:?}").contains("runtime_preparation_pending")
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => panic!("run after grant: {error:?}"),
+            }
+        }
         let ran = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if seen.exists() {

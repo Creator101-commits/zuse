@@ -14,17 +14,39 @@
 - Zapper characters keep their retro pixel art on desktop and web, and their pixel faces now show what the Zapper is doing: idle, working, threads working, needs you, a failed turn, done, paused or offline. Every expression changes whole pixels, idle faces hold still between blinks and glances, and reduced motion shows a still face for each state. The web app now draws the same characters as desktop instead of its older sprites.
 - The desktop transcript's agent activity is back to the live layout: the group header names and shimmers the step running now ("Running command…") instead of a static "Ran 1 command", and the "Working for…" / "Worked for…" line above replies is gone. Thoughts show a brain icon; commands read "Running" / "Ran".
 - Desktop read, edit and write rows show the file in a soft pill with its file-type icon and `+N −N`; patches across several files read "Edited N files". File types the tree icon set lacks (`.toml`, `.env`, …) use the full theme's icon instead of a blank page.
+- Sign-in and integration pages in the browser now show an animated Zapper mascot that smiles when it worked and looks worried when it didn't, following your pointer. Every callback page drops the dithered background for a plain one.
 - The web app's working line rotates through a refreshed set of anime loading phrases.
 - Steering a running Devin turn sends your message straight into it instead of cancelling and re-prompting, and an idle Devin chat stays warm for 30 minutes so the next message skips a full conversation reload.
 
 ### Fixed
 
+- A chat's Files tab stays open when you switch away and come back (for example between cloud chats). Before, the pane could fall back to its launcher with no Files entry, leaving no way back to the tree.
 - Desktop: the agent-updates card draws above the conversation again instead of underneath it, so chat bubbles, dividers and the scroll rail no longer show through it and it no longer looks faded.
 - Desktop: Claude `MultiEdit` and `NotebookEdit` calls show as edits of their file, with a diff for MultiEdit, instead of a generic tool row.
 - Desktop: clicking a subagent in a cloud chat (its spawn chip or the composer's background-work tray) opens its conversation in the right pane again, read from the cloud computer.
 - Devin chats no longer show a stray "Waiting for 1 subagent" from the lead's own usage updates, and sidekick chips settle before the turn ends.
 - A steered Devin turn no longer leaves the running command's chip stuck before the steer.
 - Devin retries reopening a conversation another process still holds for about five seconds before starting a fresh session; if it stays locked, the new session starts without the earlier context.
+
+## 0.27.13 - 2026-11-30
+
+### Added
+
+- Desktop for cloud computers: watch and control your cloud computer's screen from the right sidebar (+ → Desktop). New cloud computers come with it; existing ones show "Desktop isn't on this computer yet" until they move to the new image.
+- Plan mode ends with a "Plan ready" bar for Codex and Claude chats. Approve (⌘/Ctrl+Enter) turns plan mode off and asks the agent to implement the plan; Keep planning (Escape) keeps plan mode on so you can give feedback.
+- Choose a saved Codex or Claude account per chat. Accounts show as separate tabs in the model picker, each chat keeps its choice, and two accounts can run at the same time.
+
+### Changed
+
+- The Desktop switch moved from Settings → General to Settings → Cloud computer → Overview. If you turned it on before, it stays on.
+- The Desktop pane shows clear states: asleep (with Wake computer), waking, connecting, not on this computer yet, and couldn't open (with the reason and Try again).
+- Projects shared across your computers show once in the sidebar, with one combined chat list and an icon for where each chat runs: this computer, another computer or the cloud. The bottom computer switcher is gone.
+- The PR view links a chat's own pull request automatically when the PR's branch is the chat's branch. Its settings live in a menu behind a gear instead of spilling over the header, and the "Link to this chat" chip is gone.
+
+### Fixed
+
+- A plan-mode Claude chat no longer refuses to leave plan mode with "Turn plan mode off before allowing this action"; the plan shows in the chat above the Plan ready bar.
+- Hovering a chat that runs on another computer no longer says "this computer".
 
 ## 0.27.12 - 2026-11-29
 

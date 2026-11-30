@@ -617,13 +617,18 @@ mod tests {
     #[tokio::test]
     async fn credential_helper_socket_only_delivers_the_pinned_repository_and_does_not_store() {
         let recipient_key = recipient();
-        let credential = Arc::new(Credential {
-            token: Zeroizing::new("scoped-token".into()),
-            expiry: now_ms() + 600000,
-            admitted_at: now_ms(),
-            login: "actor".into(),
-            email: "42+actor@users.noreply.github.com".into(),
-        });
+        // Stamped as it is cached: a cached grant only counts as fresh for ten
+        // seconds, and generating the RSA keys below can take that long on a
+        // busy CI runner, which would send the broker to the network.
+        let credential = || {
+            Arc::new(Credential {
+                token: Zeroizing::new("scoped-token".into()),
+                expiry: now_ms() + 600000,
+                admitted_at: now_ms(),
+                login: "actor".into(),
+                email: "42+actor@users.noreply.github.com".into(),
+            })
+        };
         let (_, updates) = watch::channel(bootstrap());
         let auth = GithubAuth::start(
             recipient(),
@@ -633,7 +638,7 @@ mod tests {
             &std::env::current_exe().unwrap(),
         )
         .unwrap();
-        *auth.broker.cached.lock().await = Some(credential.clone());
+        *auth.broker.cached.lock().await = Some(credential());
         let input = b"protocol=https\nhost=github.com\npath=team/project.git\n\n";
         let over_socket = helper(&auth.socket, "get", input).await.unwrap();
         assert_eq!(
@@ -660,7 +665,7 @@ mod tests {
             authority: Authority::new("https://api.example.test/").unwrap(),
             bootstrap: updates,
             repository: "team/project".into(),
-            cached: Mutex::new(Some(credential)),
+            cached: Mutex::new(Some(credential())),
             // Nothing listens here: a fork lookup fails closed.
             forks: fork::ForkPolicy::with_api("http://127.0.0.1:9/".parse().unwrap()).unwrap(),
             #[cfg(feature = "engine")]

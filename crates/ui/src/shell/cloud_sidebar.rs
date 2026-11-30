@@ -154,11 +154,15 @@ impl Shell {
             .map(zuse_protocol::view::project_key);
         let projects = state.cloud_sidebar_projects();
         let labels = state.project_labels(&projects);
+        let catalog = projects.clone();
         projects
             .into_iter()
             .filter_map(|project| {
-                let mut identity =
-                    zuse_protocol::presentation::cloud_project_group(&project, &state.spaces)?;
+                let mut identity = zuse_protocol::presentation::cloud_project_group(
+                    &project,
+                    &catalog,
+                    &state.spaces,
+                )?;
                 if let Some(label) = labels.cloud.get(&identity.project_id) {
                     identity.name = label.clone();
                 }
@@ -472,12 +476,12 @@ impl Shell {
     pub(super) fn cloud_row_project_name(&self, row: &Value, cx: &App) -> String {
         let state = self.state.read(cx);
         let project_id = row["projectId"].as_str().unwrap_or_default();
-        state
-            .cloud_sidebar_projects()
-            .into_iter()
+        let catalog = state.cloud_sidebar_projects();
+        catalog
+            .iter()
             .find(|project| project["projectId"].as_str() == Some(project_id))
             .and_then(|project| {
-                zuse_protocol::presentation::cloud_project_group(&project, &state.spaces)
+                zuse_protocol::presentation::cloud_project_group(project, &catalog, &state.spaces)
                     .map(|group| group.name)
             })
             .unwrap_or_else(|| "Cloud".into())
@@ -907,6 +911,29 @@ mod tests {
             crate::shell::SETUP_CHAT_TIP,
             "Setup chat — can change the machine image"
         );
+    }
+
+    /// Cloud projects without chats stay out of the sidebar, as local ones
+    /// do; the project holding chats keeps its heading.
+    #[gpui::test]
+    fn cloud_projects_without_chats_have_no_sidebar_heading(cx: &mut TestAppContext) {
+        let (_shell, cx) = owner_account_sidebar(cx);
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(
+            cx.debug_bounds("sidebar-group-new-chat-project:repo:github.com/opcodehq/zuse")
+                .is_some()
+        );
+        for selector in [
+            "sidebar-group-new-chat-project:cloud-project:project_review",
+            "sidebar-group-new-chat-project:cloud-project:project_zkit",
+            "sidebar-group-new-chat-project:cloud-project:project_delulu",
+            "sidebar-group-new-chat-project:cloud-project:project_brokeboy",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_none(),
+                "{selector}: a project without chats kept its heading"
+            );
+        }
     }
 
     /// Records archive requests and acknowledges them like the controller.

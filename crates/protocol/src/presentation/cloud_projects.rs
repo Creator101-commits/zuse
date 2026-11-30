@@ -118,8 +118,12 @@ pub struct CloudProjectGroup {
     pub local_space: Option<String>,
 }
 
+/// `project`'s sidebar group. `catalog` is every cloud project the account
+/// lists (`project` among them); a name match needs it to rule out another
+/// cloud repository of the same name.
 pub fn cloud_project_group(
     project: &serde_json::Value,
+    catalog: &[serde_json::Value],
     spaces: &[Space],
 ) -> Option<CloudProjectGroup> {
     let project_id = project["projectId"].as_str().filter(|id| !id.is_empty())?;
@@ -140,7 +144,13 @@ pub fn cloud_project_group(
             .any(|spelling| repository_key(spelling).as_ref() == Some(wanted))
         })
     };
-    let matched = spaces.iter().find(matches);
+    // A monorepo subfolder carries the repository's remote too; the
+    // repository's root checkout is the project the cloud repository is.
+    let matched = spaces
+        .iter()
+        .filter(matches)
+        .min_by_key(|space| (in_repository_subfolder(space), space.created_at, &space.id))
+        .or_else(|| unremoted_namesake(project, catalog, spaces));
     let representative = matched.map(|space| crate::view::representative_space(spaces, space));
     Some(CloudProjectGroup {
         key: matched
@@ -152,6 +162,63 @@ pub fn cloud_project_group(
         project_id: project_id.to_owned(),
         local_space: representative.map(|space| space.id.clone()),
     })
+}
+
+/// A space below its repository's top level: its identity carries the
+/// in-repository path (`commit:<sha>:apps/web`, `host/owner/repo:apps/web`).
+fn in_repository_subfolder(space: &Space) -> bool {
+    space.repository_id.as_deref().is_some_and(|id| {
+        id.strip_prefix("commit:")
+            .or_else(|| id.strip_prefix("local:"))
+            .unwrap_or(id)
+            .contains(':')
+    })
+}
+
+/// The one local repository project named like the cloud project when no
+/// checkout of it says which repository it is (no remote stamped yet, an
+/// older engine on another device, no `origin`). A project whose remote
+/// names any repository never joins by name, and neither does a name two
+/// local projects or two cloud repositories share.
+fn unremoted_namesake<'a>(
+    project: &serde_json::Value,
+    catalog: &[serde_json::Value],
+    spaces: &'a [Space],
+) -> Option<&'a Space> {
+    let name = cloud_project_short_name(project);
+    if catalog.iter().any(|other| {
+        other["projectId"] != project["projectId"]
+            && cloud_project_short_name(other).eq_ignore_ascii_case(&name)
+    }) {
+        return None;
+    }
+    let mut found: Option<&Space> = None;
+    for space in spaces.iter().filter(|space| {
+        !crate::projectless::is_projectless_cwd(Some(&space.path))
+            && crate::view::representative_space(spaces, space)
+                .display_name()
+                .eq_ignore_ascii_case(&name)
+    }) {
+        // Any stamped remote is known, even one `repository_key` cannot
+        // read (a dotless SSH alias such as `gitlab/team/app`).
+        let remote = space.remote_repository.is_some()
+            || space
+                .repository_id
+                .as_deref()
+                .and_then(repository_key)
+                .is_some();
+        if remote || !space.git_detected || in_repository_subfolder(space) {
+            return None;
+        }
+        match found {
+            Some(other) if crate::view::project_key(other) != crate::view::project_key(space) => {
+                return None;
+            }
+            Some(_) => {}
+            None => found = Some(space),
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -229,7 +296,7 @@ mod tests {
             .unwrap(),
         ];
         let project = json!({"projectId":"cloud-project","repositoryIdentity":"github.com/owner/app","displayName":"App"});
-        let group = cloud_project_group(&project, &spaces).unwrap();
+        let group = cloud_project_group(&project, std::slice::from_ref(&project), &spaces).unwrap();
         assert_eq!(group.key, crate::view::project_key(&spaces[0]));
         assert_eq!(group.local_space.as_deref(), Some("local-project"));
         assert_eq!(group.name, "my-app");
@@ -239,13 +306,112 @@ mod tests {
     #[test]
     fn cloud_only_projects_are_visible_and_matching_names_do_not_merge_unrelated_repositories() {
         let cloud = json!({"projectId":"cloud-id","repositoryIdentity":"github.com/owner/app","displayName":"app"});
-        let no_local = cloud_project_group(&cloud, &[]).unwrap();
+        let no_local = cloud_project_group(&cloud, std::slice::from_ref(&cloud), &[]).unwrap();
         assert_eq!(no_local.key, "cloud-project:cloud-id");
         let unrelated =
             vec![serde_json::from_value::<Space>(json!({
             "id":"local","deviceId":"mac","path":"/work/app","repositoryId":"commit:another",
             "remoteRepository":"github.com/another/app","createdAt":"2026-01-01T00:00:00Z"
         })).unwrap()];
-        assert_eq!(cloud_project_group(&cloud, &unrelated).unwrap(), no_local);
+        assert_eq!(
+            cloud_project_group(&cloud, std::slice::from_ref(&cloud), &unrelated).unwrap(),
+            no_local
+        );
+    }
+
+    fn space(id: &str, path: &str, repository: Option<&str>, remote: Option<&str>) -> Space {
+        serde_json::from_value(json!({
+            "id": id, "deviceId": "mac", "path": path, "gitDetected": true,
+            "repositoryId": repository, "remoteRepository": remote,
+            "createdAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_repository_root_wins_over_a_monorepo_subfolder() {
+        let spaces = vec![
+            space(
+                "web",
+                "/work/app/apps/web",
+                Some("commit:root:apps/web"),
+                Some("github.com/owner/app"),
+            ),
+            space(
+                "root",
+                "/work/app",
+                Some("commit:root"),
+                Some("github.com/owner/app"),
+            ),
+        ];
+        let project = json!({"projectId":"p","repositoryIdentity":"github.com/owner/app","displayName":"app"});
+        let group = cloud_project_group(&project, std::slice::from_ref(&project), &spaces).unwrap();
+        assert_eq!(group.local_space.as_deref(), Some("root"));
+        assert_eq!(group.key, "repo:commit:root");
+    }
+
+    #[test]
+    fn a_checkout_without_a_known_remote_joins_its_namesake_only_when_unambiguous() {
+        let project = json!({"projectId":"p","repositoryIdentity":"github.com/opcodehq/delulu","displayName":"opcodehq/delulu"});
+        // No remote stamped: the one local "delulu" is this repository.
+        let unstamped = vec![
+            space("a", "/work/delulu", Some("commit:root"), None),
+            space("b", "/other/delulu", Some("commit:root"), None),
+        ];
+        let group =
+            cloud_project_group(&project, std::slice::from_ref(&project), &unstamped).unwrap();
+        assert_eq!(group.key, "repo:commit:root");
+        assert_eq!(group.name, "delulu");
+        // A remote naming another repository never joins by name.
+        let fork = vec![space(
+            "a",
+            "/work/delulu",
+            Some("commit:root"),
+            Some("github.com/someone/delulu"),
+        )];
+        assert_eq!(
+            cloud_project_group(&project, std::slice::from_ref(&project), &fork)
+                .unwrap()
+                .key,
+            "cloud-project:p"
+        );
+        // Two unrelated local projects of that name: no guess.
+        let two = vec![
+            space("a", "/work/delulu", Some("commit:one"), None),
+            space("b", "/old/delulu", Some("commit:two"), None),
+        ];
+        assert_eq!(
+            cloud_project_group(&project, std::slice::from_ref(&project), &two)
+                .unwrap()
+                .key,
+            "cloud-project:p"
+        );
+        // Two cloud repositories of that name: neither claims the checkout.
+        let other = json!({"projectId":"q","repositoryIdentity":"github.com/someone/delulu","displayName":"delulu"});
+        let catalog = [project.clone(), other];
+        for cloud in &catalog {
+            let group = cloud_project_group(cloud, &catalog, &unstamped).unwrap();
+            assert!(group.key.starts_with("cloud-project:"), "{}", group.key);
+        }
+        // A remote `repository_key` cannot read is still a known remote.
+        let alias = vec![space(
+            "a",
+            "/work/delulu",
+            Some("commit:root"),
+            Some("gitlab/team/delulu"),
+        )];
+        assert_eq!(
+            cloud_project_group(&project, std::slice::from_ref(&project), &alias)
+                .unwrap()
+                .key,
+            "cloud-project:p"
+        );
+        // Home and scratch folders are never projects.
+        assert_eq!(
+            cloud_project_group(&project, std::slice::from_ref(&project), &[])
+                .unwrap()
+                .key,
+            "cloud-project:p"
+        );
     }
 }
