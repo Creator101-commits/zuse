@@ -1,0 +1,28 @@
+name: Native client core
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/ios/**
+      - .github/workflows/native-client-core.yml
+  pull_request:
+    paths:
+      - apps/ios/**
+      - .github/workflows/native-client-core.yml
+  workflow_dispatch:
+
+concurrency:
+  group: native-client-core-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash apps/ios/scripts/test-portable.sh
