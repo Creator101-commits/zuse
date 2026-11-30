@@ -252,12 +252,13 @@ fn tint_ink(release: &Release, theme: &Theme) -> gpui::Hsla {
 
 /// Scene names usable in `whats-new.json`; each needs an arm in [`stage`].
 #[cfg(test)]
-pub(super) const SCENES: [&str; 5] = [
+pub(super) const SCENES: [&str; 6] = [
     "update-channel",
     "model-picker",
     "computer-approval",
     "machine-setup",
     "image-build",
+    "cloud-desktop",
 ];
 
 /// Sizes scaled for the dialog (`k = 1`), a narrow dialog, or the sidebar card.
@@ -1190,6 +1191,263 @@ fn image_build_scene(theme: &Theme, k: Scale) -> AnyElement {
         .into_any_element()
 }
 
+/// Width and height of the cloud desktop scene's window in scene units, and
+/// the width of its chat column.
+const DESKTOP_WINDOW_WIDTH: f32 = 456.0;
+const DESKTOP_WINDOW_HEIGHT: f32 = 196.0;
+const DESKTOP_CHAT_WIDTH: f32 = 168.0;
+
+/// A cloud chat with the Desktop pane open on the right, laid out like the
+/// real right pane (`desktop_panel`): the chat that asked on the left, and
+/// the cloud computer's screen with a browser on the app and a terminal.
+/// The screen is the remote machine's own, so its colours don't follow the
+/// theme.
+fn cloud_desktop_scene(theme: &Theme, k: Scale) -> AnyElement {
+    let bubble = div()
+        .flex_none()
+        .self_end()
+        .px(k.px(10.0))
+        .py(k.px(4.0))
+        .rounded(k.px(10.0))
+        .bg(theme.muted_fill())
+        .text_size(k.px(11.0))
+        .line_height(k.px(16.0))
+        .text_color(theme.text)
+        .child("Check the sign-in page");
+    let reply = div()
+        .text_size(k.px(11.0))
+        .line_height(k.px(16.0))
+        .text_color(theme.text_muted)
+        .child("Opened it in the browser on the desktop. The form loads and signs in.");
+    let composer = div()
+        .flex_none()
+        .h(k.px(28.0))
+        .px(k.px(10.0))
+        .flex()
+        .items_center()
+        .rounded(k.px(8.0))
+        .border_1()
+        .border_color(theme.border)
+        .text_size(k.px(11.0))
+        .text_color(theme.text_faint)
+        .child("Do anything…");
+    let chat = div()
+        .flex_none()
+        .w(k.px(DESKTOP_CHAT_WIDTH))
+        .h_full()
+        .p(k.px(10.0))
+        .flex()
+        .flex_col()
+        .gap(k.px(8.0))
+        .child(bubble)
+        .child(reply)
+        .child(div().flex_1())
+        .child(composer);
+    let tab = div()
+        .flex_none()
+        .h(k.px(20.0))
+        .px(k.px(8.0))
+        .flex()
+        .items_center()
+        .gap(k.px(5.0))
+        .rounded(k.px(6.0))
+        .bg(theme.muted_fill())
+        .text_size(k.px(11.0))
+        .text_color(theme.text)
+        .child(
+            icon(icons::MONITOR)
+                .size(k.px(12.0))
+                .text_color(theme.text_muted),
+        )
+        .child("Desktop");
+    let tabs = div()
+        .flex_none()
+        .h(k.px(30.0))
+        .px(k.px(6.0))
+        .flex()
+        .items_center()
+        .gap(k.px(6.0))
+        .border_b_1()
+        .border_color(theme.border)
+        .child(tab)
+        .child(
+            icon(icons::PLUS)
+                .size(k.px(12.0))
+                .text_color(theme.text_faint),
+        );
+    // The remote screen: a browser on the app's sign-in page, a terminal
+    // running it, and a taskbar.
+    let line = |width: f32, color: u32| {
+        div()
+            .flex_none()
+            .w(k.px(width))
+            .h(k.px(5.0))
+            .rounded(k.px(2.0))
+            .bg(gpui::rgb(color))
+    };
+    let field = || {
+        div()
+            .flex_none()
+            .w(k.px(96.0))
+            .h(k.px(11.0))
+            .rounded(k.px(3.0))
+            .border_1()
+            .border_color(gpui::rgb(0xd4d7de))
+    };
+    let window_dot = |color: u32| div().size(k.px(4.0)).rounded_full().bg(gpui::rgb(color));
+    let browser = div()
+        .absolute()
+        .left(k.px(10.0))
+        .top(k.px(10.0))
+        .w(k.px(178.0))
+        .h(k.px(112.0))
+        .flex()
+        .flex_col()
+        .rounded(k.px(5.0))
+        .overflow_hidden()
+        .bg(gpui::white())
+        .shadow_md()
+        .child(
+            div()
+                .flex_none()
+                .h(k.px(15.0))
+                .px(k.px(5.0))
+                .flex()
+                .items_center()
+                .gap(k.px(3.0))
+                .bg(gpui::rgb(0xe6e8ec))
+                .child(window_dot(0xe0675c))
+                .child(window_dot(0xe3b341))
+                .child(window_dot(0x5fb36b))
+                .child(
+                    div()
+                        .ml(k.px(5.0))
+                        .flex_1()
+                        .h(k.px(9.0))
+                        .px(k.px(4.0))
+                        .flex()
+                        .items_center()
+                        .rounded(k.px(3.0))
+                        .bg(gpui::white())
+                        .text_size(k.px(6.5))
+                        .text_color(gpui::rgb(0x6b7180))
+                        .child("localhost:3000"),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(k.px(5.0))
+                .child(
+                    div()
+                        .text_size(k.px(9.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(gpui::rgb(0x23262e))
+                        .child("Sign in"),
+                )
+                .child(field())
+                .child(field())
+                .child(
+                    div()
+                        .flex_none()
+                        .w(k.px(96.0))
+                        .h(k.px(12.0))
+                        .rounded(k.px(3.0))
+                        .bg(gpui::rgb(0x56aaa0)),
+                ),
+        );
+    let prompt = |text: &'static str| {
+        div()
+            .flex()
+            .gap(k.px(3.0))
+            .child(div().text_color(gpui::rgb(0x6fcf7f)).child("$"))
+            .child(text)
+    };
+    let terminal = div()
+        .absolute()
+        .right(k.px(10.0))
+        .bottom(k.px(24.0))
+        .w(k.px(124.0))
+        .h(k.px(62.0))
+        .p(k.px(6.0))
+        .flex()
+        .flex_col()
+        .rounded(k.px(5.0))
+        .overflow_hidden()
+        .bg(gpui::rgb(0x15171c))
+        .shadow_md()
+        .font_family(theme.font_mono.clone())
+        .text_size(k.px(7.0))
+        .line_height(k.px(10.0))
+        .text_color(gpui::rgb(0xc9ced8))
+        .child(prompt("npm run dev"))
+        .child(
+            div()
+                .text_color(gpui::rgb(0x8a91a0))
+                .child("ready on :3000"),
+        )
+        .child(
+            div()
+                .text_color(gpui::rgb(0x8a91a0))
+                .child("GET /sign-in 200"),
+        )
+        .child(prompt(""));
+    let taskbar = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(k.px(14.0))
+        .px(k.px(6.0))
+        .flex()
+        .items_center()
+        .gap(k.px(4.0))
+        .bg(gpui::rgb(0x1e222c))
+        .child(line(14.0, 0x56aaa0))
+        .child(line(14.0, 0x5b6274))
+        .child(line(14.0, 0x5b6274));
+    let screen = div()
+        .relative()
+        .flex_1()
+        .m(k.px(8.0))
+        .rounded(k.px(6.0))
+        .overflow_hidden()
+        .bg(gpui::rgb(0x3a4560))
+        .child(browser)
+        .child(terminal)
+        .child(taskbar);
+    let pane = div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .border_l_1()
+        .border_color(theme.border)
+        .child(tabs)
+        .child(screen);
+    let window = scene_panel(theme, k, DESKTOP_WINDOW_WIDTH, 12.0)
+        .flex_none()
+        .flex_row()
+        .h(k.px(DESKTOP_WINDOW_HEIGHT))
+        .overflow_hidden()
+        .child(chat)
+        .child(pane);
+    div()
+        .w(k.px(DESKTOP_WINDOW_WIDTH))
+        .h_full()
+        .pb(k.px(APPROVAL_MARGIN))
+        .flex()
+        .flex_col()
+        .justify_end()
+        .child(window)
+        .into_any_element()
+}
+
 /// The release's stage, or `None` when its notes name no scene: the scene
 /// rising from the bottom edge of a grain field in the release's tint. `top_radius` and `bottom_radius` are the frame's rounding, which
 /// the field's cells stay inside.
@@ -1214,6 +1472,10 @@ fn stage(
         ),
         "image-build" => (
             image_build_scene(theme, fit_scale(k, height, IMAGE_BUILD_HEIGHT)),
+            None,
+        ),
+        "cloud-desktop" => (
+            cloud_desktop_scene(theme, fit_scale(k, height, DESKTOP_WINDOW_HEIGHT)),
             None,
         ),
         _ => return None,
@@ -1974,6 +2236,25 @@ mod tests {
         assert!(
             (IMAGE_BUILD_HEIGHT + APPROVAL_MARGIN) * compact <= CARD_THUMB_HEIGHT,
             "build card and bar overflow the sidebar thumbnail"
+        );
+    }
+
+    #[test]
+    fn cloud_desktop_scene_keeps_the_whole_window_on_short_stages() {
+        assert_eq!(
+            fit_scale(Scale(1.0), STAGE_HEIGHT, DESKTOP_WINDOW_HEIGHT).0,
+            1.0
+        );
+        let compact = fit_scale(
+            Scale(COMPACT_SCALE),
+            CARD_THUMB_HEIGHT,
+            DESKTOP_WINDOW_HEIGHT,
+        )
+        .0;
+        assert!(compact < COMPACT_SCALE);
+        assert!(
+            (DESKTOP_WINDOW_HEIGHT + APPROVAL_MARGIN) * compact <= CARD_THUMB_HEIGHT,
+            "desktop window overflows the sidebar thumbnail"
         );
     }
 
