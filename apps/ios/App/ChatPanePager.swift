@@ -140,10 +140,10 @@ struct ChatPanePager<Page: View>: View {
       .offset(y: -24 * progress + lifted)
       .opacity(leaving == page.id ? 0 : 1)
       .contentShape(Rectangle())
-      .onTapGesture {
-        guard overview, page != .selection else { return }
-        bringForward(page.id)
-      }
+      .gesture(
+        TapGesture().onEnded { bringForward(page.id) },
+        including: overview && page != .selection ? .all : .subviews
+      )
       .modifier(
         CardLift(
           enabled: overview && page.isClosable,

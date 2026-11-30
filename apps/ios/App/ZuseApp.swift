@@ -54,7 +54,11 @@ struct WorkspaceView: View {
   @State private var composerHeight: CGFloat = 80
   @State private var modelCatalog: [ModelProvider] = []
   @State private var branchName: String?
-  @FocusState private var composerFocused: Bool
+  #if os(iOS)
+    @State private var composerFocused = false
+  #else
+    @FocusState private var composerFocused: Bool
+  #endif
   @SceneStorage("native.tab") private var tab: AppTab = .chats
   /// The Pull requests tab's stack, and a pull request opened from a link elsewhere.
   @State private var pullRequestPath: [PullRequestRoute] = []
