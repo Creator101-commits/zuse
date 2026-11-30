@@ -819,6 +819,95 @@ mod pinned_session_tests {
     }
 
     #[gpui::test]
+    fn pinned_drag_validates_the_rendered_computer_with_account_pins(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+        struct PinnedRows {
+            shell: Entity<Shell>,
+            visible_ids: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        }
+        impl Render for PinnedRows {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.shell.update(cx, |shell, cx| {
+                    let rows = shell.render_active_rows(&Theme::default(), cx);
+                    assert_eq!(rows.pinned_count, 2);
+                    // Capture the drag snapshot from the rendered pinned rows.
+                    *self.visible_ids.borrow_mut() = rows.rows[..rows.pinned_count]
+                        .iter()
+                        .map(|(key, _, _)| key.strip_prefix("c:").unwrap().to_owned())
+                        .collect();
+                    div().children(rows.rows.into_iter().map(|(_, _, element)| element))
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let owner = pin_test_shell(cx, dir.path());
+        let owner = owner.update(cx, |_, _, cx| cx.entity()).unwrap();
+        let window = pin_test_shell(cx, dir.path());
+        window
+            .update(cx, |shell, _, cx| {
+                // A child computer shares account pins, but renders its own chats.
+                shell.sidebar_owner = Some(owner.downgrade());
+                shell.settings.space_filter = None;
+                shell.settings.sidebar_organization = SidebarOrganization::InOneList;
+                shell.pinned_open = true;
+                shell.state.update(cx, |state, _| {
+                    remote_pin_state(state, true, true);
+                    state.local_device_id = Some("local".into());
+                    state.sidebar_preferences = pin_snapshot(1, &["local-a", "remote", "local-b"]);
+                    state.chats = ["local-a", "remote", "local-b"]
+                        .into_iter()
+                        .map(|id| {
+                            let mut chat = pin_test_chat(id);
+                            if id == "remote" {
+                                chat.device_id = "other-computer".into();
+                            }
+                            chat
+                        })
+                        .collect();
+                });
+            })
+            .unwrap();
+        let shell = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+        let visible_ids = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let host = cx.add_window(|_, _| PinnedRows {
+            shell,
+            visible_ids: visible_ids.clone(),
+        });
+        cx.update_window(host.into(), |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        let visible_ids = visible_ids.borrow().clone();
+        window
+            .update(cx, |shell, _, cx| {
+                assert_eq!(visible_ids, ids(&["local-a", "local-b"]));
+                assert_eq!(
+                    shell.active_sidebar_pins(cx),
+                    ids(&["local-a", "remote", "local-b"])
+                );
+                let payload = SidebarSessionDrag {
+                    chat_id: "local-a".into(),
+                    visible_ids: std::sync::Arc::new(visible_ids),
+                    filter: None,
+                    profile_key: shell.active_sidebar_pin_profile_key(cx).unwrap(),
+                };
+                shell.update_pinned_session_drag(&payload, 1, cx);
+                assert!(
+                    shell.pinned_session_drag_is_valid(cx),
+                    "another computer's pin must not cancel this computer's drag"
+                );
+                shell.state.update(cx, |state, _| {
+                    state.sidebar_preferences = pin_snapshot(2, &["remote", "local-b", "local-a"]);
+                });
+                assert!(
+                    !shell.pinned_session_drag_is_valid(cx),
+                    "reordering visible account pins must still invalidate the snapshot"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn sidebar_validation_preserves_offline_edits_and_rejects_stale_profiles(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -4064,11 +4153,9 @@ impl Shell {
         }
         let current_pins = self.sidebar_pins_for_profile(&drag.profile_key, cx);
         let state = self.state.read(cx);
-        let in_filter = state.project_filter(drag.filter.as_deref());
-        let visible_ids: HashSet<String> = state
-            .overview_chats(Utc::now())
+        let visible_ids: HashSet<String> = self
+            .computer_sidebar_chats(state, Utc::now(), drag.filter.as_deref())
             .into_iter()
-            .filter(|(_, chat)| in_filter(chat))
             .map(|(_, chat)| chat.id.clone())
             .collect();
         let current_ids = current_pins
