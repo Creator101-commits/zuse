@@ -1,5 +1,6 @@
 //! Isolated native sidebar review fixture. ZUSE_SIDEBAR_COMPACT / ZUSE_SIDEBAR_HIDE_LABEL select layout;
 //! ZUSE_SIDEBAR_BY_PROJECT groups by project, with a remote clone of the local repository.
+//! ZUSE_SIDEBAR_CONNECTED uses separate computer shells to review the unified sidebar.
 //! ZUSE_SIDEBAR_WHATS_NEW opens the "What's new" dialog (a number picks a release, 0 = newest).
 //! ZUSE_SIDEBAR_WINDOW=WIDTHxHEIGHT sizes the window.
 use gpui::{AppContext, Bounds, WindowBounds, WindowOptions, px, size};
@@ -16,11 +17,16 @@ fn main() -> anyhow::Result<()> {
         let mut settings = settings::UiSettings::default();
         settings.sidebar_show_branch = true;
         settings.sidebar_compact = std::env::var_os("ZUSE_SIDEBAR_COMPACT").is_some();
+        if settings.sidebar_compact {
+            settings.sidebar_project_density = settings::SidebarDensity::Compact;
+        }
         settings.sidebar_show_project_label = std::env::var_os("ZUSE_SIDEBAR_HIDE_LABEL").is_none();
         let by_project = std::env::var_os("ZUSE_SIDEBAR_BY_PROJECT").is_some();
         settings.sidebar_organization = if by_project { settings::SidebarOrganization::ByProject } else { settings::SidebarOrganization::InOneList };
         settings.sidebar_width = 310.0;
-        settings.sidebar_pins_mut("local".into()).extend(["chat-0".into(), "chat-1".into()]);
+        if std::env::var_os("ZUSE_SIDEBAR_CONNECTED").is_none() {
+            settings.sidebar_pins_mut("local".into()).extend(["chat-0".into(), "chat-1".into()]);
+        }
         let project_path = data.join("fieldnotes");
         std::fs::create_dir_all(project_path.join("public")).unwrap();
         std::fs::write(project_path.join("public/favicon.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="6" fill="#668cf5"/><path d="M7 6h11v3h-8v3h6v3h-6v4H7Z" fill="white"/></svg>"##).unwrap();
@@ -105,6 +111,10 @@ fn main() -> anyhow::Result<()> {
             ..Default::default()
         }, |_, cx| cx.new(|cx| {
             let mut shell = shell::Shell::new(state.clone(), boot, cx);
+            #[cfg(feature = "appshots-fixture")]
+            if std::env::var_os("ZUSE_SIDEBAR_CONNECTED").is_some() {
+                shell.fixture_connected_sidebar(cx);
+            }
             // ZUSE_SIDEBAR_WHATS_NEW opens the release notes dialog; a number picks a release (0 = newest).
             match std::env::var("ZUSE_SIDEBAR_WHATS_NEW").ok().map(|v| v.parse::<usize>()) {
                 Some(Ok(index)) => shell.show_whats_new_at(index, cx),

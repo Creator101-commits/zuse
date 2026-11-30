@@ -201,7 +201,22 @@ impl Shell {
                 let project = Some(self.cloud_row_project_name(row, cx));
                 Some(cloud_peek(row, project, status, time_ago))
             }
-            None => local_peek(self.state.read(cx), id, status, time_ago),
+            None => {
+                let mut peek = local_peek(self.state.read(cx), id, status, time_ago)?;
+                if self.sidebar_owner.is_some() {
+                    let state = self.state.read(cx);
+                    let device = state
+                        .local_device_id
+                        .as_deref()
+                        .and_then(|id| state.device_name(id))
+                        .unwrap_or("Other computer")
+                        .to_owned();
+                    peek.place = PeekPlace::Local {
+                        device: Some(device),
+                    };
+                }
+                Some(peek)
+            }
         }
     }
 
