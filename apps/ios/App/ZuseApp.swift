@@ -1073,11 +1073,8 @@ struct WorkspaceView: View {
           }
           .buttonStyle(.plain)
           .accessibilityLabel("\(zapper.config.name) overview")
-          // On iPhone the dots live in the handle under the page.
-          if !isCompact {
-            ChatPageDots(count: deck.pageIDs.count, index: deck.focusIndex) {
-              togglePaneOverview(session)
-            }
+          ChatPageDots(count: deck.pageIDs.count, index: deck.focusIndex) {
+            togglePaneOverview(session)
           }
         }
       }
@@ -1108,7 +1105,7 @@ struct WorkspaceView: View {
           ].compactMap { $0 }.joined(separator: " · "),
           pullRequest: chatPullRequest,
           openPullRequest: { openPullRequestLink($0.url) },
-          pages: isCompact ? nil : (deck.pageIDs.count, deck.focusIndex),
+          pages: (deck.pageIDs.count, deck.focusIndex),
           openPanes: { togglePaneOverview(session) })
       }
       if !isCompact && !workspace.zappers.keepsChat(session.id) {

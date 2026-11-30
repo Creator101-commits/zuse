@@ -95,7 +95,7 @@ struct ChatPanePager<Page: View>: View {
     }
     .overlay(alignment: .trailing) { hint }
     #if os(iOS)
-      .overlay(alignment: .bottom) { handle }
+      .simultaneousGesture(swipeUp, including: showsSwipeUp ? .all : .subviews)
       .onReceive(KeyboardNotes.shows) { _ in keyboardUp = true }
       .onReceive(KeyboardNotes.hides) { _ in keyboardUp = false }
     #endif
@@ -174,8 +174,6 @@ struct ChatPanePager<Page: View>: View {
     // As a card, the page draws a little inside its edges so its content gets a margin.
     let inset = picker ? 1 : 1 - 0.07 * progress
     return self.page(page)
-      // Clear of the page handle, so a chat's composer or a list's last row sits above it.
-      .safeAreaPadding(.bottom, handleSpace)
       .frame(width: size.width, height: size.height)
       .scaleEffect(inset)
       .background(fill)
@@ -285,47 +283,55 @@ struct ChatPanePager<Page: View>: View {
     }
   }
 
-  // MARK: Handle
+  // MARK: Swipe up
 
-  /// iPhone pages carry the handle; iPad and Mac zoom out with the header dots or a pinch.
-  private var showsHandle: Bool {
+  /// On iPhone a swipe up from the bottom of any page zooms out to the cards, the pages
+  /// shrinking under the finger, the way the Home Screen opens the app switcher. Nothing is
+  /// drawn for it. It starts above the system's Home edge and is off while typing, when that
+  /// strip belongs to the keyboard.
+  private var showsSwipeUp: Bool {
     #if os(iOS)
-      return sizeClass == .compact && !store.deck(chatID).pages.isEmpty
+      return sizeClass == .compact && !keyboardUp && !store.isOverview(chatID)
     #else
       return false
     #endif
   }
 
-  private var handleSpace: CGFloat {
-    #if os(iOS)
-      return showsHandle && !keyboardUp ? PaneHandle.height : 0
-    #else
-      return 0
-    #endif
+  /// On the chat, tall enough for a swipe to start on the composer; on a pane, a thin strip,
+  /// so scrolling a list from near its bottom stays a scroll.
+  private var swipeZone: CGFloat {
+    store.deck(chatID).focus == ChatPaneDeck.mainID ? 96 : 48
   }
 
-  #if os(iOS)
-    @ViewBuilder private var handle: some View {
-      if showsHandle && !keyboardUp {
-        let deck = store.deck(chatID)
-        let overview = store.isOverview(chatID)
-        PaneHandle(
-          count: deck.pageIDs.count, index: deck.focusIndex,
-          // About 250 points of travel brings the cards to their overview size.
-          dragged: { distance in if !overview { magnification = 1 - distance / 720 } },
-          released: { opens in if !overview { endPinch(opens ? 0.5 : 1, overview: false) } },
-          // Over the cards, a tap brings the page in front back.
-          tapped: {
-            withAnimation(
-              reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.42, bounce: 0.12)
-            ) { store.setOverview(chatID, !overview) }
-          }
-        )
-        .opacity(magnification.map { max(0, ($0 - 0.85) / 0.15) } ?? 1)
-        .transition(.opacity)
+  private var swipeUp: some Gesture {
+    DragGesture(minimumDistance: 12, coordinateSpace: .global)
+      .onChanged { value in
+        guard showsSwipeUp, startsInSwipeZone(value.startLocation) else { return }
+        let rise = -value.translation.height
+        guard rise > 0, rise > abs(value.translation.width) else { return }
+        // About 250 points of travel brings the cards to their overview size.
+        magnification = 1 - rise / 720
       }
-    }
-  #endif
+      .onEnded { value in
+        guard magnification != nil else { return }
+        let rise = -value.translation.height
+        let flung = -value.predictedEndTranslation.height
+        // Past a third of the way, or flicked up after a real start.
+        let opens = rise > 90 || (rise > 40 && flung > 220)
+        endPinch(opens ? 0.5 : 1, overview: false)
+      }
+  }
+
+  private func startsInSwipeZone(_ point: CGPoint) -> Bool {
+    #if os(iOS)
+      let screen =
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        .first?.screen.bounds.height ?? 0
+      return screen > 0 && point.y > screen - swipeZone
+    #else
+      return false
+    #endif
+  }
 
   // MARK: Hint
 

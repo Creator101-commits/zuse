@@ -23,7 +23,7 @@ import ZuseCore
 
     var body: some View {
       TranscriptScroll(
-        items: ChatTimeline.project(messages, running: running), rpc: rpc,
+        sessionID: sessionID, items: ChatTimeline.project(messages, running: running), rpc: rpc,
         bottomInset: bottomInset, respond: respond, openChanges: openChanges
       )
       // Each chat keeps its own scroll state and opens at its latest message.
@@ -51,6 +51,7 @@ import ZuseCore
   }
 
   private struct TranscriptScroll: View {
+    let sessionID: String
     let items: [TimelineItem]
     let rpc: RPCClient?
     let bottomInset: CGFloat
@@ -61,8 +62,10 @@ import ZuseCore
     /// Whether new content scrolls into view: true at the latest message, false once the reader
     /// takes hold of the list, and true again when they let go at the bottom.
     @State private var following = !TranscriptPreviewFlags.startAtTop
-    /// Hidden while the page settles on appearing, then faded in.
+    /// Hidden while a chat settles the first time it opens, then faded in. A chat already shown
+    /// once in this run is never hidden again, even if its view is rebuilt mid-conversation.
     @State private var settled = false
+    @MainActor private static var shown = Set<String>()
     @State private var geometryChanges = 0
 
     var body: some View {
@@ -111,17 +114,22 @@ import ZuseCore
       .onChange(of: items.last) { followLatest() }
       .onChange(of: bottomInset) { followLatest() }
       .accessibilityIdentifier("chat-transcript")
-      .opacity(settled ? 1 : 0)
+      .opacity(settled || Self.shown.contains(sessionID) ? 1 : 0)
       .task {
-        // Shown once the geometry has been still for 200 ms, and after 1.5 s at the latest.
+        if Self.shown.contains(sessionID) {
+          settled = true
+          return
+        }
+        // Shown once the geometry has been still for 150 ms, and after 0.6 s at the latest.
         let opened = ContinuousClock.now
         var seen = -1
-        while !settled, ContinuousClock.now - opened < .milliseconds(1500) {
-          if seen == geometryChanges, ContinuousClock.now - opened > .milliseconds(200) { break }
+        while !settled, !Task.isCancelled, ContinuousClock.now - opened < .milliseconds(600) {
+          if seen == geometryChanges, ContinuousClock.now - opened > .milliseconds(150) { break }
           seen = geometryChanges
-          try? await Task.sleep(for: .milliseconds(200))
+          try? await Task.sleep(for: .milliseconds(150))
         }
         followLatest()
+        Self.shown.insert(sessionID)
         withAnimation(.easeOut(duration: 0.15)) { settled = true }
       }
     }
