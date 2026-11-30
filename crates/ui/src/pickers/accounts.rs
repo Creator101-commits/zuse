@@ -13,8 +13,7 @@ pub(super) struct State {
 }
 
 fn selectable(account: &AgentAccount) -> bool {
-    matches!(account.harness, HarnessId::ClaudeCode | HarnessId::Codex)
-        && (account.switchable || account.active)
+    matches!(account.harness, HarnessId::ClaudeCode | HarnessId::Codex) && account.switchable
 }
 
 pub(super) fn expand_rows(rows: Vec<ModelRowData>, accounts: &[AgentAccount]) -> Vec<ModelRowData> {
@@ -88,12 +87,19 @@ impl Pickers {
                 if let Ok(value) = result
                     && let Ok(snapshot) = serde_json::from_value::<AgentAccountsSnapshot>(value)
                 {
-                    this.accounts.rows = snapshot.accounts;
-                    this.catalog_rev += 1;
+                    this.apply_account_rows(snapshot.accounts, cx);
                 }
                 cx.notify();
             });
         }));
+    }
+
+    fn apply_account_rows(&mut self, rows: Vec<AgentAccount>, cx: &mut Context<Self>) {
+        self.accounts.rows = rows;
+        self.catalog_rev += 1;
+        self.model_menu.hover.reset();
+        self.config_row = None;
+        self.active = self.selected_model_index(cx);
     }
 
     pub(super) fn account_model_label(&self, row: &ModelRowData) -> String {
@@ -289,6 +295,125 @@ mod tests {
                         .and_then(|v| v.as_str()),
                     Some("work")
                 );
+            })
+            .unwrap();
+    }
+    #[test]
+    fn unreadable_active_login_never_attaches_an_unresolvable_account_id() {
+        for harness in [HarnessId::ClaudeCode, HarnessId::Codex] {
+            let mut unreadable = account("unreadable", harness, true);
+            unreadable.switchable = false;
+            let mut row = model_row();
+            row.harness = harness;
+            let rows = expand_rows(vec![row.clone()], &[unreadable.clone()]);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].account_id.is_none());
+            let rows = expand_rows(vec![row], &[unreadable, account("saved", harness, false)]);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].account_id.as_deref(), Some("saved"));
+        }
+    }
+
+    fn prepare_picker(picker: &mut Pickers) {
+        picker.defaults = ComposerDefaults::default();
+        picker.config.harness = Some(HarnessId::ClaudeCode);
+        picker.harnesses = Loadable::Ready(vec![super::super::tests::descriptor(
+            HarnessId::ClaudeCode,
+            "Claude Code",
+        )]);
+        picker.models.insert(
+            HarnessId::ClaudeCode,
+            Loadable::Ready(vec![
+                model_row().model,
+                super::super::tests::bare_model("sonnet", "Sonnet"),
+            ]),
+        );
+        picker.open.open(PickerKind::HarnessModel);
+    }
+
+    #[gpui::test]
+    fn loading_accounts_keeps_enter_on_the_saved_account_and_model(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            crate::composer::init(cx, Default::default());
+        });
+        let handle = cx.add_window(|_, cx| {
+            let state = cx.new(|_| {
+                let mut state = AppState::new();
+                state.chats.push(serde_json::from_value(serde_json::json!({
+                    "id":"saved-chat", "deviceId":"device", "archived":false, "createdAt":"2026-09-01T00:00:00Z",
+                    "config":{"harness":"claude-code", "model":"sonnet", "sandbox":"workspace-write", "modelOptions":{(OPTION):"work"}}
+                })).unwrap());
+                state.selected_chat = Some("saved-chat".into());
+                state
+            });
+            Pickers::new(state, cx)
+        });
+        handle
+            .update(cx, |picker, _, cx| {
+                prepare_picker(picker);
+                picker.active = picker.selected_model_index(cx);
+                assert_eq!(picker.active, 1);
+                picker.apply_account_rows(
+                    vec![
+                        account("personal", HarnessId::ClaudeCode, true),
+                        account("work", HarnessId::ClaudeCode, false),
+                    ],
+                    cx,
+                );
+                assert_eq!(picker.active, 3);
+                let row = &picker.model_rows(cx)[picker.active];
+                assert_eq!(row.account_id.as_deref(), Some("work"));
+                assert_eq!(row.model.id, "sonnet");
+                picker.activate_model_index(picker.active, cx);
+                let run = picker.resolved(cx);
+                assert_eq!(run.model.as_deref(), Some("sonnet"));
+                assert_eq!(
+                    run.model_options.get(OPTION).and_then(|v| v.as_str()),
+                    Some("work")
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn detail_favorite_keeps_the_hovered_account_without_changing_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            crate::composer::init(cx, Default::default());
+        });
+        let handle = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            Pickers::new(state, cx)
+        });
+        handle
+            .update(cx, |picker, _, cx| {
+                prepare_picker(picker);
+                picker.apply_account_rows(
+                    vec![
+                        account("personal", HarnessId::ClaudeCode, true),
+                        account("work", HarnessId::ClaudeCode, false),
+                    ],
+                    cx,
+                );
+                picker.activate_model_index(0, cx);
+                picker.open.open(PickerKind::HarnessModel);
+                picker.active = 3;
+                for favorite in [true, false] {
+                    picker.toggle_detail_favorite(HarnessId::ClaudeCode, "sonnet", cx);
+                    let detail = picker.model_detail(cx).unwrap();
+                    assert_eq!(detail.row.account_id.as_deref(), Some("work"));
+                    assert_eq!(detail.row.model.id, "sonnet");
+                    assert_eq!(detail.favorite, favorite);
+                    assert_eq!(
+                        picker
+                            .effective_account_id(HarnessId::ClaudeCode, cx)
+                            .as_deref(),
+                        Some("personal")
+                    );
+                }
             })
             .unwrap();
     }
