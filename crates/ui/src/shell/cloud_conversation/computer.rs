@@ -222,6 +222,10 @@ pub(super) struct State {
     ssh_task: Option<Task<()>>,
     ssh_error: Option<String>,
     monitor_connecting: bool,
+    /// The last Desktop attach found no `zuse-monitor` on this image.
+    monitor_missing: bool,
+    /// Desktop asked this computer to wake and is waiting for it.
+    desktop_wake: bool,
     monitor: Option<super::monitor::Connection>,
     monitor_browser: Option<Entity<crate::browser::BrowserSurface>>,
     /// The apps this computer can open a folder in (the shell detects them).
@@ -918,35 +922,51 @@ impl CloudConversation {
     pub(in crate::shell) fn connect_desktop(&mut self, cx: &mut Context<Self>) {
         if self.authorized && !self.access_revoked {
             if self.domain_sleeping() || self.status["state"] == "paused" {
+                self.computer.desktop_wake = true;
+                self.state
+                    .update(cx, |state, _| state.cloud_wake_failure = None);
                 self.watch_environment(true, cx);
             } else {
+                self.computer.ssh_error = None;
+                self.computer.monitor_missing = false;
                 self.open_ssh(SshAction::Monitor, cx);
             }
+            cx.notify();
         }
     }
-    pub(in crate::shell) fn desktop_status(&self) -> (&str, Option<&'static str>) {
-        if !self.authorized || self.access_revoked {
-            return ("Waiting for cloud access", None);
+    /// Wake the computer for Desktop only if it sleeps; a running one
+    /// connects as soon as the pane shows.
+    pub(in crate::shell) fn wake_for_desktop(&mut self, cx: &mut Context<Self>) {
+        if self.domain_sleeping() || self.status["state"] == "paused" {
+            self.connect_desktop(cx);
         }
-        if !self.computer_running() {
-            let wake = (self.domain_sleeping() || self.status["state"] == "paused")
-                && self.operation.is_none()
-                && self.computer.execution_controls_enabled();
-            return (
-                "The cloud computer is offline",
-                wake.then_some("Wake computer"),
-            );
+    }
+    pub(in crate::shell) fn desktop_status(
+        &self,
+        cx: &App,
+    ) -> crate::shell::desktop_panel::DesktopState {
+        let summary = self.computer_summary();
+        let sleeping = self.domain_sleeping() || self.status["state"] == "paused";
+        let state = self.computer.metadata["state"].as_str().unwrap_or_default();
+        crate::shell::desktop_panel::DesktopFacts {
+            access: self.authorized && !self.access_revoked,
+            running: self.computer_running(),
+            sleeping,
+            deleted: matches!(state, "deleting" | "deleted"),
+            needs_attention: matches!(summary.tone, Tone::Failed),
+            can_wake: self.operation.is_none() && self.computer.execution_controls_enabled(),
+            wake_requested: self.computer.desktop_wake,
+            wake_failure: self
+                .computer
+                .desktop_wake
+                .then(|| self.state.read(cx).cloud_wake_failure.clone())
+                .flatten()
+                .map(|failure| failure.to_string()),
+            connecting: self.computer.ssh_task.is_some() && self.computer.monitor_connecting,
+            monitor_missing: self.computer.monitor_missing,
+            error: self.computer.ssh_error.clone(),
         }
-        if self.computer.ssh_task.is_some() {
-            return ("Connecting to desktop…", None);
-        }
-        (
-            self.computer
-                .ssh_error
-                .as_deref()
-                .unwrap_or("Open this computer’s desktop"),
-            Some("Connect"),
-        )
+        .state()
     }
     pub(in crate::shell) fn disconnect_desktop(&mut self, cx: &mut Context<Self>) {
         if self.computer.monitor_connecting {
@@ -1032,6 +1052,10 @@ impl CloudConversation {
         let port = self.boot.ipc_port;
         self.computer.ssh_error = None;
         self.computer.monitor_connecting = action == SshAction::Monitor;
+        if action == SshAction::Monitor {
+            self.computer.monitor_missing = false;
+            self.computer.desktop_wake = false;
+        }
         self.computer.ssh_task = Some(cx.spawn(async move |this, cx| {
             let result: Result<crate::cloud_ssh::Prepared, String> = async {
                 let key = cx
@@ -1054,7 +1078,7 @@ impl CloudConversation {
                     .to_owned();
                 let host_key = prepared["hostKey"].as_str().map(str::to_owned);
                 if action == SshAction::Monitor && host_key.is_none() {
-                    return Err("Monitor requires a verified SSH host key.".into());
+                    return Err("Couldn't verify this computer's SSH identity.".into());
                 }
                 let host_workspace = workspace.clone();
                 let host_user = user.clone();
@@ -1081,7 +1105,7 @@ impl CloudConversation {
                             super::monitor::Connection::open(&host).await
                         })
                         .await
-                        .unwrap_or_else(|_| Err("Monitor connection was interrupted.".into())),
+                        .unwrap_or(Err(super::monitor::AttachError::Failed)),
                     )
                 } else {
                     None
@@ -1101,7 +1125,11 @@ impl CloudConversation {
                                     this.computer.monitor = Some(connection);
                                     this.close_computer(cx);
                                 }
-                                Err(error) => this.computer.ssh_error = Some(error),
+                                Err(error) => {
+                                    this.computer.monitor_missing =
+                                        error == super::monitor::AttachError::Missing;
+                                    this.computer.ssh_error = Some(error.message().into());
+                                }
                             },
                             SshAction::Copy => {
                                 cx.write_to_clipboard(ClipboardItem::new_string(format!(

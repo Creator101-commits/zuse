@@ -6,16 +6,61 @@ use tokio::{
     process::{Child, Command},
 };
 
+/// The guest command the viewer attaches with. Images built before Desktop
+/// don't have it; the shell then exits 127 (command not found).
+const ATTACH: &str = "/usr/local/bin/zuse-monitor attach-control";
+
 pub(super) struct Connection {
     _ssh: Child,
     pub(super) url: String,
 }
 
+/// Why the desktop did not attach.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum AttachError {
+    /// This computer's image has no `zuse-monitor`.
+    Missing,
+    /// SSH itself failed: no connection, or the key or host key was refused.
+    Ssh,
+    /// The handshake didn't arrive in time.
+    Timeout,
+    /// `zuse-monitor` ran but the desktop didn't start.
+    Failed,
+}
+
+impl AttachError {
+    /// One plain sentence for the Desktop pane.
+    pub(in crate::shell) fn message(&self) -> &'static str {
+        match self {
+            Self::Missing => "Desktop isn't on this computer yet.",
+            Self::Ssh => "Couldn't connect to the computer over SSH.",
+            Self::Timeout => "The desktop took too long to start.",
+            Self::Failed => "The desktop couldn't start on this computer.",
+        }
+    }
+}
+
+/// Map how `ssh … zuse-monitor attach-control` ended to an [`AttachError`].
+/// `ssh` exits 255 for its own failures and otherwise with the remote
+/// command's status; a shell that can't find the command exits 127, or 126
+/// when it isn't executable.
+pub(in crate::shell) fn classify(exit: Option<i32>, stderr: &str) -> AttachError {
+    let stderr = stderr.to_ascii_lowercase();
+    let not_found = stderr.contains("zuse-monitor")
+        && (stderr.contains("not found") || stderr.contains("no such file"));
+    match exit {
+        Some(127 | 126) => AttachError::Missing,
+        _ if not_found => AttachError::Missing,
+        Some(255) => AttachError::Ssh,
+        _ => AttachError::Failed,
+    }
+}
+
 impl Connection {
-    pub(super) async fn open(host: &str) -> Result<Self, String> {
+    pub(super) async fn open(host: &str) -> Result<Self, AttachError> {
         let port = TcpListener::bind(("127.0.0.1", 0))
             .and_then(|listener| listener.local_addr())
-            .map_err(|_| "Could not reserve a local monitor port.")?
+            .map_err(|_| AttachError::Failed)?
             .port();
         let forward = format!("127.0.0.1:{port}:127.0.0.1:6912");
         let mut ssh = Command::new("ssh")
@@ -35,40 +80,88 @@ impl Connection {
                 &forward,
                 "--",
                 host,
-                "/usr/local/bin/zuse-monitor attach-control",
+                ATTACH,
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| "Could not start SSH for Monitor.")?;
-        let output = ssh
-            .stdout
-            .take()
-            .ok_or("Could not read the monitor handshake.")?;
+            .map_err(|_| AttachError::Ssh)?;
+        let output = ssh.stdout.take().ok_or(AttachError::Failed)?;
+        let errors = ssh.stderr.take();
         let mut token = String::new();
-        tokio::time::timeout(
+        let read = tokio::time::timeout(
             Duration::from_secs(45),
             BufReader::new(output.take(64)).read_line(&mut token),
         )
-        .await
-        .map_err(|_| "Monitor timed out while connecting.")?
-        .map_err(|_| "Monitor connection failed.")?;
+        .await;
+        if read.is_err() {
+            return Err(AttachError::Timeout);
+        }
         let token = token.trim_end();
         if token.len() != 43
             || !token
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
-            return Err(
-                "Monitor could not start. Check SSH access and update the guest image to a version with Desktop."
-                    .into(),
-            );
+            // The remote side ended without a handshake: its status and
+            // first error lines say whether the monitor exists at all.
+            let mut stderr = String::new();
+            if let Some(errors) = errors {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    errors.take(4096).read_to_string(&mut stderr),
+                )
+                .await;
+            }
+            let exit = tokio::time::timeout(Duration::from_secs(2), ssh.wait())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|status| status.code());
+            return Err(classify(exit, &stderr));
+        }
+        // Keep draining SSH's diagnostics so a full pipe never stalls it.
+        if let Some(mut errors) = errors {
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut errors, &mut tokio::io::sink()).await;
+            });
         }
         Ok(Self {
             _ssh: ssh,
             url: format!("http://127.0.0.1:{port}/#{token}"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_monitor_is_told_apart_from_other_failures() {
+        assert_eq!(classify(Some(127), ""), AttachError::Missing);
+        assert_eq!(classify(Some(126), ""), AttachError::Missing);
+        assert_eq!(
+            classify(
+                Some(1),
+                "bash: line 1: /usr/local/bin/zuse-monitor: No such file or directory\n"
+            ),
+            AttachError::Missing
+        );
+        assert_eq!(
+            classify(None, "sh: 1: /usr/local/bin/zuse-monitor: not found"),
+            AttachError::Missing
+        );
+        assert_eq!(
+            classify(Some(255), "ssh: connect to host x: Connection refused"),
+            AttachError::Ssh
+        );
+        assert_eq!(
+            classify(Some(1), "monitor startup failed; check server.log"),
+            AttachError::Failed
+        );
+        assert_eq!(classify(None, ""), AttachError::Failed);
     }
 }

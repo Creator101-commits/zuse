@@ -14,6 +14,8 @@ struct Fake {
     agent_survives: bool,
     runtime_never_answers: bool,
     no_node: bool,
+    /// The fresh check's `desktopStartMs`; -1 when the monitor is missing.
+    desktop_ms: i64,
     deleted: Mutex<bool>,
     log: Arc<Mutex<Vec<String>>>,
 }
@@ -90,10 +92,11 @@ impl Provider for Fake {
         }
         match command.rsplit(' ').next().unwrap_or_default() {
             "fresh" => output(&format!(
-                r#"{{"runtimeSha256":"{}","runtimeVersion":"zuse-cloud-runtime 0.26.0","claudeAnswers":true,"codexInitializeMs":180,"git":true,"node":{},"nodeVersion":"{}","sudo":true,"sshd":false,"taskUser":true,"cpus":2}}"#,
+                r#"{{"runtimeSha256":"{}","runtimeVersion":"zuse-cloud-runtime 0.26.0","claudeAnswers":true,"codexInitializeMs":180,"git":true,"node":{},"nodeVersion":"{}","sudo":true,"sshd":false,"taskUser":true,"cpus":2,"desktopStartMs":{}}}"#,
                 self.installed_sha,
                 !self.no_node,
-                if self.no_node { "" } else { "v24.22.3" }
+                if self.no_node { "" } else { "v24.22.3" },
+                self.desktop_ms
             )),
             "before" => output(r#"{"agentRunning":true}"#),
             "resume" => output(&format!(
@@ -185,6 +188,38 @@ async fn a_root_base_without_node_fails() {
     };
     let report = certify(&fake, &target(true), &Options::default()).await;
     assert_eq!(failed(&report), ["nodeAvailable"]);
+}
+
+#[tokio::test]
+async fn a_boxd_base_must_start_and_stop_the_desktop_headlessly() {
+    let boxd = Target {
+        provider: ProviderId::Boxd,
+        ..target(true)
+    };
+    let working = Fake {
+        installed_sha: RUNTIME_SHA.into(),
+        agent_survives: true,
+        desktop_ms: 1800,
+        ..Fake::default()
+    };
+    let report = certify(&working, &boxd, &Options::default()).await;
+    assert!(report.passed, "{:?}", failed(&report));
+    assert_eq!(report.traits["desktopAvailable"], true);
+    assert_eq!(report.traits["desktopStartMs"], 1800);
+
+    let missing = Fake {
+        installed_sha: RUNTIME_SHA.into(),
+        agent_survives: true,
+        desktop_ms: -1,
+        ..Fake::default()
+    };
+    let report = certify(&missing, &boxd, &Options::default()).await;
+    assert_eq!(failed(&report), ["desktopStarts"]);
+    // Other providers' bases don't install it yet: recorded, not required.
+    let report = certify(&missing, &target(true), &Options::default()).await;
+    assert!(report.passed, "{:?}", failed(&report));
+    assert_eq!(report.traits["desktopAvailable"], false);
+    assert!(report.traits.get("desktopStartMs").is_none());
 }
 
 #[tokio::test]

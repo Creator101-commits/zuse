@@ -1085,6 +1085,13 @@ impl Render for CloudBillingPage {
                 let onboarding = self.repository_panel.read(cx).onboarding_active();
                 div()
                     .child(self.repository_panel.clone())
+                    .when(self.view == CloudView::Overview && !onboarding, |d| {
+                        d.child(
+                            div()
+                                .mt(px(zuse_viewport::cloud_settings::kit::SECTION_GAP))
+                                .child(desktop_preference(&theme, cx)),
+                        )
+                    })
                     // Slack connections start cloud tasks, so they sit with the
                     // computer overview, once first-run setup is out of the way.
                     .when(
@@ -1154,6 +1161,91 @@ impl CloudBillingPage {
                 ))
             })
             .collect()
+    }
+}
+
+/// Settings → Cloud computer: the Desktop switch, in the same section and
+/// row style as the rest of the overview.
+pub(crate) fn desktop_preference(theme: &Theme, cx: &App) -> Div {
+    use zuse_viewport::cloud_settings::kit;
+    let enabled = crate::settings::current(cx).cloud_desktop_enabled;
+    let switch = widgets::toggle_switch(theme, enabled, "cloud-desktop-enabled")
+        .id("cloud-desktop-enabled")
+        .debug_selector(|| "cloud-desktop-enabled".to_owned())
+        .role(Role::Switch)
+        .tab_index(0)
+        .aria_label("Desktop")
+        .aria_toggled(if enabled {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .cursor_pointer()
+        .on_key_down(|event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+            }
+        })
+        .on_click(|_, _, cx| {
+            crate::settings::update(crate::settings::SavePolicy::Immediate, cx, |s| {
+                s.cloud_desktop_enabled = !s.cloud_desktop_enabled
+            });
+            cx.refresh_windows();
+        });
+    kit::section(
+        "Computer",
+        "Optional apps on your cloud computers.",
+        None,
+        kit::row_item(
+            true,
+            Some(kit::icon_tile("dither-monitor", 28.).into_any_element()),
+            "Desktop",
+            "Watch and control your cloud computer's screen",
+            Some(switch.into_any_element()),
+        ),
+    )
+}
+
+#[cfg(test)]
+mod desktop_preference_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use std::prelude::v1::test;
+
+    struct Host;
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(desktop_preference(&Theme::of(cx).clone(), cx))
+        }
+    }
+
+    #[gpui::test]
+    fn the_cloud_overview_switch_turns_desktop_on_and_off(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Theme::default());
+            crate::settings::init(crate::settings::UiSettings::default(), dir.path(), cx);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Host);
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear();
+            })
+        };
+        draw(cx);
+        let switch = cx
+            .debug_bounds("cloud-desktop-enabled")
+            .expect("Desktop row");
+        assert!(!cx.update(|_, cx| crate::settings::current(cx).cloud_desktop_enabled));
+        cx.simulate_click(switch.center(), Modifiers::none());
+        draw(cx);
+        assert!(cx.update(|_, cx| crate::settings::current(cx).cloud_desktop_enabled));
+        cx.simulate_click(switch.center(), Modifiers::none());
+        assert!(!cx.update(|_, cx| crate::settings::current(cx).cloud_desktop_enabled));
     }
 }
 

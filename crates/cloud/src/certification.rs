@@ -368,6 +368,21 @@ async fn lifecycle(run: &mut Run<'_>, target: &Target, options: &Options, starte
         );
     }
     run.trait_("nodeVersion", fresh["nodeVersion"].clone());
+    // Cloud Desktop: `zuse-monitor` starts and stops a display headlessly.
+    // Required on Boxd, whose bases install it (managed-base-install.sh);
+    // recorded elsewhere.
+    let desktop_ms = fresh["desktopStartMs"].as_i64().unwrap_or(-1);
+    run.trait_("desktopAvailable", json!(desktop_ms >= 0));
+    if desktop_ms >= 0 {
+        run.trait_("desktopStartMs", json!(desktop_ms));
+    }
+    if target.provider == ProviderId::Boxd {
+        run.check(
+            "desktopStarts",
+            desktop_ms >= 0,
+            json!({"startMs":desktop_ms}),
+        );
+    }
     run.trait_("sshAvailable", fresh["sshd"].clone());
     run.trait_("cpus", fresh["cpus"].clone());
     // Providers that resize after create must hand over the plan's CPUs, as

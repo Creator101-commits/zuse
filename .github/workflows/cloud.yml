@@ -134,6 +134,7 @@ jobs:
       - run: python3 infra/cloud/tests/runtime-recreation.py
       - run: python3 infra/cloud/tests/recovery-launcher.py
       - run: python3 infra/cloud/tests/managed-base-release.py
+      - run: python3 infra/cloud/tests/monitor-bundle.py
       - run: python3 infra/cloud/tests/fetch-harness-candidates.py
       - run: python3 infra/cloud/tests/authority-launcher.py
       - run: python3 -W error::ResourceWarning infra/cloud/tests/user-image-guest.py

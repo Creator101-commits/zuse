@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Package the cloud Desktop (zuse-monitor) for managed bases.
+
+`build` compiles the two native programs from infra/cloud/monitor with Docker
+(the same `streamer` stage as monitor/Dockerfile, Debian bookworm glibc) and
+writes one deterministic archive with `archive`. `verify` checks an archive
+against its fixed member list and digests. `install` runs on a fresh base
+builder as root and places each file at its fixed path; it never extracts a
+path from the archive. The X11 packages and the browser are installed by
+managed-base-install.sh, not from here.
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+MONITOR = ROOT / 'monitor'
+VERSION = 1
+# Archive member -> (installed path, mode, source in the checkout or None
+# for a compiled program).
+MEMBERS = {
+    'bin/zuse-capture': ('/usr/local/bin/zuse-capture', 0o755, None),
+    'bin/zuse-display': ('/usr/local/bin/zuse-display', 0o755, None),
+    'bin/zuse-monitor': ('/usr/local/bin/zuse-monitor', 0o755, 'guest/zuse-monitor'),
+    'bin/zuse-apps': ('/usr/local/bin/zuse-apps', 0o755, 'guest/zuse-apps'),
+    'lib/control.py': ('/usr/local/lib/poof/control.py', 0o644, 'demo/control.py'),
+    'lib/control.js': ('/usr/local/lib/poof/control.js', 0o644, 'demo/control.js'),
+    'share/wallpaper.jpg': ('/usr/local/share/zuse-monitor/wallpaper.jpg', 0o644, 'guest/assets/wallpaper.jpg'),
+}
+MANIFEST = 'manifest.json'
+MAX_MEMBER = 64 * 1024 * 1024
+ELF = b'\x7fELF'
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def archive(capture, display, output):
+    """Write the archive: fixed members, root-owned, zero mtimes."""
+    if output.exists():
+        raise ValueError('new_archive_path_required')
+    contents = {}
+    for name, (_, _, source) in MEMBERS.items():
+        path = MONITOR / source if source else (capture if name == 'bin/zuse-capture' else display)
+        data = Path(path).read_bytes()
+        if source is None and not data.startswith(ELF):
+            raise ValueError('native_monitor_program_required')
+        contents[name] = data
+    manifest = dict(schema=1, monitorVersion=VERSION,
+                    files={name: dict(sha256=sha(data), bytes=len(data)) for name, data in contents.items()})
+    contents[MANIFEST] = json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode() + b'\n'
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode='w', format=tarfile.PAX_FORMAT) as tar:
+        for name in sorted(contents):
+            info = tarfile.TarInfo(name)
+            info.size = len(contents[name])
+            info.mode = MEMBERS[name][1] if name in MEMBERS else 0o644
+            info.uid = info.gid = 0
+            info.uname = info.gname = 'root'
+            info.mtime = 0
+            tar.addfile(info, io.BytesIO(contents[name]))
+    output.write_bytes(buffer.getvalue())
+    return dict(path=str(output), sha256=sha(buffer.getvalue()), bytes=len(buffer.getvalue()))
+
+
+def read(path):
+    """Every member's bytes, after the member list, types and digests check."""
+    found = {}
+    try:
+        with tarfile.open(path, mode='r:') as tar:
+            for info in tar:
+                if not info.isreg() or info.name in found or info.size > MAX_MEMBER:
+                    raise ValueError('monitor_archive_member_invalid')
+                if info.name not in MEMBERS and info.name != MANIFEST:
+                    raise ValueError('monitor_archive_member_unexpected')
+                found[info.name] = tar.extractfile(info).read()
+    except tarfile.TarError as error:
+        raise ValueError('monitor_archive_invalid') from error
+    if set(found) != set(MEMBERS) | {MANIFEST}:
+        raise ValueError('monitor_archive_incomplete')
+    manifest = json.loads(found.pop(MANIFEST))
+    if manifest.get('schema') != 1 or manifest.get('monitorVersion') != VERSION \
+            or set(manifest.get('files', {})) != set(MEMBERS):
+        raise ValueError('monitor_archive_manifest_invalid')
+    for name, data in found.items():
+        if manifest['files'][name] != dict(sha256=sha(data), bytes=len(data)):
+            raise ValueError('monitor_archive_digest_mismatch')
+        if MEMBERS[name][2] is None and not data.startswith(ELF):
+            raise ValueError('native_monitor_program_required')
+    return found
+
+
+def verify(path):
+    found = read(path)
+    return dict(monitorVersion=VERSION, sha256=sha(Path(path).read_bytes()),
+                files={name: sha(data) for name, data in sorted(found.items())})
+
+
+def install(path, root):
+    """Place each member at its fixed path under `root`, root-owned."""
+    found = read(path)
+    for name, (target, mode, _) in MEMBERS.items():
+        destination = Path(root) / target.lstrip('/')
+        # The installer runs under umask 077; the task user must still read
+        # these directories, so new ones get their mode explicitly.
+        missing = [p for p in [destination.parent, *destination.parent.parents] if not p.exists()]
+        for directory in reversed(missing):
+            directory.mkdir(mode=0o755)
+            os.chmod(directory, 0o755)
+        if destination.is_symlink():
+            raise ValueError('monitor_install_target_symlink')
+        fd, temporary = tempfile.mkstemp(prefix='.monitor-', dir=destination.parent)
+        try:
+            with os.fdopen(fd, 'wb') as out:
+                out.write(found[name])
+                out.flush()
+                os.fchmod(out.fileno(), mode)
+                if os.geteuid() == 0:
+                    os.fchown(out.fileno(), 0, 0)
+                os.fsync(out.fileno())
+            os.replace(temporary, destination)
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+    return dict(installed=sorted(target for target, _, _ in MEMBERS.values()))
+
+
+def build(output, docker):
+    """Compile zuse-capture and zuse-display in Docker, then archive them."""
+    if output.exists():
+        raise ValueError('new_archive_path_required')
+    tag = 'zuse-monitor-streamer:bundle-' + os.urandom(6).hex()
+    with tempfile.TemporaryDirectory(prefix='zuse-monitor-bundle-') as work:
+        work = Path(work)
+        subprocess.run([docker, 'build', '--target', 'streamer', '--tag', tag,
+                        '--file', str(MONITOR / 'Dockerfile'), str(MONITOR)], check=True)
+        container = subprocess.run([docker, 'create', tag], check=True, capture_output=True,
+                                   text=True).stdout.strip()
+        try:
+            for source, name in (('/usr/local/bin/zuse-capture', 'zuse-capture'),
+                                 ('/src/target/release/zuse-display', 'zuse-display')):
+                subprocess.run([docker, 'cp', f'{container}:{source}', str(work / name)], check=True)
+        finally:
+            subprocess.run([docker, 'rm', container], check=False, capture_output=True)
+            subprocess.run([docker, 'image', 'rm', tag], check=False, capture_output=True)
+        return archive(work / 'zuse-capture', work / 'zuse-display', output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='action', required=True)
+    command = commands.add_parser('build')
+    command.add_argument('--output', required=True, type=Path)
+    command.add_argument('--docker', default=shutil.which('docker') or 'docker')
+    command = commands.add_parser('archive')
+    command.add_argument('--capture', required=True, type=Path)
+    command.add_argument('--display', required=True, type=Path)
+    command.add_argument('--output', required=True, type=Path)
+    command = commands.add_parser('verify')
+    command.add_argument('--archive', required=True, type=Path)
+    command = commands.add_parser('install')
+    command.add_argument('--archive', required=True, type=Path)
+    command.add_argument('--root', default=Path('/'), type=Path)
+    args = parser.parse_args()
+    try:
+        if args.action == 'build':
+            result = build(args.output, args.docker)
+        elif args.action == 'archive':
+            result = archive(args.capture, args.display, args.output)
+        elif args.action == 'verify':
+            result = verify(args.archive)
+        else:
+            result = install(args.archive, args.root)
+    except (ValueError, OSError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        print(json.dumps(dict(error=str(error) if isinstance(error, ValueError) else type(error).__name__)),
+              file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

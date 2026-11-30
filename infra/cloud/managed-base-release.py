@@ -117,6 +117,12 @@ def context(args):
         return result
 
 
+def monitor_bundle():
+    spec = importlib.util.spec_from_file_location('monitor_bundle', Path(__file__).with_name('monitor-bundle.py'))
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+
 def bundle(args):
     if not DIGEST.fullmatch(args.runtime_sha256) or file_sha(args.runtime) != args.runtime_sha256:
         raise ValueError('verified_runtime_digest_required')
@@ -152,6 +158,12 @@ def bundle(args):
             files['managed-base-fresh-boot.py'] = Path(__file__).with_name('managed-base-fresh-boot.py')
             # Root runtime swap helper; pinned as runtimeUpdateHelperSha256.
             files['runtime-update.py'] = Path(__file__).with_name('runtime-update.py')
+        monitor_archive = getattr(args, 'monitor_archive', None)
+        if monitor_archive is not None:
+            # Cloud Desktop: a verified monitor-bundle.py archive and its installer.
+            monitor_bundle().verify(monitor_archive)
+            files['monitor.tar'] = monitor_archive
+            files['monitor-bundle.py'] = Path(__file__).with_name('monitor-bundle.py')
         identifier = 'zuse-base-' + sha(canonical({'runtime':args.runtime_sha256,'harness':args.harness_release,'files':{n:file_sha(p) for n,p in files.items()}}))[:32]
         plan = dict(managedBase=True,rustRuntimeSupervisorVersion=1,buildId=identifier,templateVersion=identifier,configurationDigest=identifier,
                     home='/home/zuse',cacheRoot='/home/zuse/.zuse-image/cache',statusDirectory='/opt/zuse/preparation/status',
@@ -163,6 +175,8 @@ def bundle(args):
         entries=[dict(path=p.name,sha256=file_sha(p),bytes=p.stat().st_size) for p in sorted(args.output.iterdir())]
         result=dict(schema=1,status='candidate-only',releaseId=identifier,harnessRelease=args.harness_release,
                     runtimeSha256=args.runtime_sha256,runtimeVersion=manifest['runtimeVersion'],platform=manifest['platform'],files=entries)
+        if monitor_archive is not None:
+            result['managedBaseMonitorVersion'] = 1
         if fresh_boot:
             result['managedBaseFreshBootVersion'] = 1
             result['managedBaseRuntimeUpdateVersion'] = 1
@@ -534,6 +548,8 @@ def candidate(args):
     elif 'managedBaseFreshBootVersion' in bundle:raise ValueError('candidate_fresh_boot_version_invalid')
     if bundle.get('managedBaseRuntimeUpdateVersion') == 1 and bundle.get('managedBaseFreshBootVersion') == 1:allowed.add('runtime-update.py')
     elif 'managedBaseRuntimeUpdateVersion' in bundle:raise ValueError('candidate_runtime_update_version_invalid')
+    if bundle.get('managedBaseMonitorVersion') == 1:allowed |= {'monitor.tar','monitor-bundle.py'}
+    elif 'managedBaseMonitorVersion' in bundle:raise ValueError('candidate_monitor_version_invalid')
     if bundle.get('managedBaseFreshBootMode') not in (None,'post-hydration-first-start-v1') or 'managedBaseFreshBootMode' in bundle and bundle.get('managedBaseFreshBootVersion')!=1:raise ValueError('candidate_fresh_boot_mode_invalid')
     legacy=allowed-{'runtime-repair.py','runtime-recreation.py'}
     derived = bundle.get('managedBaseDerivationVersion') == 1
@@ -639,6 +655,7 @@ def main():
     native.add_argument('--output',required=True,type=Path)
     native.add_argument('--fresh-memory-bootstrap',action='store_true')
     native.add_argument('--boat-post-hydration-bootstrap',action='store_true')
+    native.add_argument('--monitor-archive',type=Path,help='cloud Desktop archive from monitor-bundle.py')
     canary = commands.add_parser('candidate')
     canary.add_argument('--build-report',required=True,type=Path)
     canary.add_argument('--proof',required=True,type=Path)

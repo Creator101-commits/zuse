@@ -43,6 +43,20 @@ test('immutable legacy bundles remain usable without advertising new helper file
   await assert.rejects(verifyBundle(root),/InvalidBundle/);
  }finally{await rm(root,{recursive:true});}
 });
+test('cloud Desktop files are uploaded only under their explicit bundle version',async()=>{
+ const root=await fixture();try{
+  const path=join(root,'bundle.json');const value=JSON.parse(await readFile(path,'utf8'));
+  for(const name of ['monitor.tar','monitor-bundle.py']){const bytes=Buffer.from('synthetic '+name);await writeFile(join(root,name),bytes);value.files.push({path:name,bytes:bytes.length,sha256:sha(bytes)});}
+  await writeFile(path,JSON.stringify(value));
+  await assert.rejects(verifyBundle(root),/InvalidBundle/);
+  value.managedBaseMonitorVersion=1;await writeFile(path,JSON.stringify(value));
+  assert.equal((await verifyBundle(root)).files.length,15);
+  value.managedBaseMonitorVersion=2;await writeFile(path,JSON.stringify(value));
+  await assert.rejects(verifyBundle(root),/UnsupportedMonitorVersion/);
+  value.managedBaseMonitorVersion=1;value.files=value.files.filter(file=>file.path!=='monitor.tar');await writeFile(path,JSON.stringify(value));
+  await assert.rejects(verifyBundle(root),/InvalidBundle/);
+ }finally{await rm(root,{recursive:true});}
+});
 test('corrupt bundle fails before any allocation',async()=>{
  const root=await fixture();try{await writeFile(join(root,'runtime'),'modified');await assert.rejects(verifyBundle(root),/Bundle(Size|Integrity)Mismatch/);}finally{await rm(root,{recursive:true});}
 });

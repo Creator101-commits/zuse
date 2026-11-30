@@ -440,3 +440,15 @@ fn desktop_respects_preference_and_chat_panel_scope(cx: &mut TestAppContext) {
         assert_ne!(shell.resolved_right_active(cx), RightSurface::Desktop);
     });
 }
+
+#[gpui::test]
+fn general_settings_no_longer_hold_the_desktop_switch(cx: &mut TestAppContext) {
+    let (_dir, shell, cx) = setup(cx);
+    change(&shell, cx, |s, _, cx| {
+        s.open_settings(SettingsSection::General, cx)
+    });
+    draw(&shell, cx, 0);
+    assert!(cx.debug_bounds("conversation-column").is_none());
+    // It lives in Settings → Cloud computer now (see `desktop_preference`).
+    assert!(cx.debug_bounds("cloud-desktop-enabled").is_none());
+}
