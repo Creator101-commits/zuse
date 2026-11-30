@@ -19,6 +19,8 @@ mod cloud_models;
 #[cfg(test)]
 pub(crate) use cloud_models::configurable_cloud_context_for_test;
 mod compact;
+mod computers;
+pub(crate) use computers::{ComputerChoice, ComputerPicked};
 mod creation_sources;
 mod import_chat;
 mod model_detail;
@@ -610,6 +612,8 @@ struct DeviceRow {
     name: String,
     /// The project's space on this device; `None` when no project is picked.
     space: Option<Space>,
+    /// A separate engine connection, selected by the owning shell.
+    computer: Option<String>,
 }
 
 /// What names the selected model, shared by the composer chip and the
@@ -801,6 +805,7 @@ struct SettingGroup {
 
 pub struct Pickers {
     cloud: cloud::Cloud,
+    computers: Vec<ComputerChoice>,
     state: Entity<AppState>,
     config: DraftConfig,
     source_picker: Entity<zuse_viewport::creation_sources::SourcePicker>,
@@ -1121,6 +1126,7 @@ impl Pickers {
             .is_some_and(|s| s.git_detected);
         Self {
             cloud: Default::default(),
+            computers: Vec::new(),
             state,
             space_owner,
             device_owner,
@@ -3110,8 +3116,10 @@ impl Pickers {
 
     fn pick_device(&mut self, device_id: String, cx: &mut Context<Self>) {
         self.leave_cloud(cx);
-        self.state
-            .update(cx, |s, cx| s.select_device(device_id, cx));
+        self.state.update(cx, |s, cx| {
+            s.auto_selected = true;
+            s.select_device(device_id, cx);
+        });
         self.remember_target(cx);
         self.close(cx);
     }
@@ -3137,12 +3145,36 @@ impl Pickers {
         }
     }
 
-    /// The device picker's rows. With a project picked: one row per device
-    /// holding a checkout of it (this device first). A device with several
-    /// checkouts is still one computer: its row keeps the checkout in use,
-    /// else its first. Without a project: every device — project-less
-    /// sessions run in its home.
+    /// Every known computer, keeping a matching project checkout when present.
     fn device_rows(&self, cx: &App) -> Vec<DeviceRow> {
+        let mut rows = self.engine_device_rows(cx);
+        let local = self.state.read(cx).local_device_id.as_deref();
+        for computer in &self.computers {
+            if local == Some(computer.device_id.as_str()) {
+                if !rows.iter().any(|row| row.device_id == computer.device_id) {
+                    rows.push(DeviceRow {
+                        device_id: computer.device_id.clone(),
+                        name: computer.label.clone(),
+                        space: None,
+                        computer: None,
+                    });
+                }
+                continue;
+            }
+            // The authenticated connection owns execution even when this
+            // engine also has synced metadata for the same device.
+            rows.retain(|row| row.device_id != computer.device_id);
+            rows.push(DeviceRow {
+                device_id: computer.device_id.clone(),
+                name: computer.label.clone(),
+                space: None,
+                computer: Some(computer.key.clone()),
+            });
+        }
+        rows
+    }
+
+    fn engine_device_rows(&self, cx: &App) -> Vec<DeviceRow> {
         let state = self.state.read(cx);
         let local = state.local_device_id.clone();
         let device_name = |id: &str| {
@@ -3151,7 +3183,7 @@ impl Pickers {
                 .unwrap_or("Unknown device")
                 .to_string()
         };
-        if let Some(space) = state.selected_space_row() {
+        let mut rows = if let Some(space) = state.selected_space_row() {
             let mut rows: Vec<DeviceRow> = Vec::new();
             for member in state.project_members(space) {
                 if let Some(row) = rows
@@ -3167,10 +3199,13 @@ impl Pickers {
                     device_id: member.device_id.clone(),
                     name: device_name(&member.device_id),
                     space: Some(member.clone()),
+                    computer: None,
                 });
             }
-            return rows;
-        }
+            rows
+        } else {
+            Vec::new()
+        };
         let mut devices: Vec<&zuse_protocol::Device> = state.devices.iter().collect();
         devices.sort_by_key(|d| {
             (
@@ -3179,14 +3214,18 @@ impl Pickers {
                 d.id.clone(),
             )
         });
-        devices
-            .into_iter()
-            .map(|device| DeviceRow {
+        for device in devices {
+            if rows.iter().any(|row| row.device_id == device.id) {
+                continue;
+            }
+            rows.push(DeviceRow {
                 device_id: device.id.clone(),
                 name: device.name.clone(),
                 space: None,
-            })
-            .collect()
+                computer: None,
+            });
+        }
+        rows
     }
 
     /// [`Self::device_rows`] filtered by the search box (same ranked
@@ -3225,18 +3264,22 @@ impl Pickers {
     /// A device row picks the project's checkout there, or — without a
     /// project — the device itself.
     fn pick_device_row(&mut self, row: DeviceRow, cx: &mut Context<Self>) {
+        if let Some(computer) = row.computer {
+            self.dismiss(cx);
+            cx.emit(ComputerPicked(computer));
+            return;
+        }
         match row.space {
             Some(space) => self.pick_space(space.id, cx),
             None => self.pick_device(row.device_id, cx),
         }
     }
 
-    /// Project-scoped computers, followed by the prepared Cloud destination.
+    /// Known computers, followed by the prepared Cloud destination.
     fn render_device_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).for_popup();
         let rows = self.filtered_device_rows(cx);
         let state = self.state.read(cx);
-        let local = state.local_device_id.clone();
         let selected_space = state.selected_space_row().map(|s| s.id.clone());
         let effective = state.effective_device_id();
         let cloud = state.cloud_project.is_some();
@@ -3247,12 +3290,15 @@ impl Pickers {
                     Some(space) => selected_space.as_deref() == Some(&space.id),
                     None => effective.as_deref() == Some(&row.device_id),
                 };
-            let online = state.device_online(&row.device_id, chrono::Utc::now());
-            let label = if local.as_deref() == Some(&row.device_id) {
-                "This computer".to_owned()
-            } else {
-                row.name.clone()
-            };
+            let online = self
+                .computers
+                .iter()
+                .find(|c| c.device_id == row.device_id)
+                .map_or_else(
+                    || state.device_online(&row.device_id, chrono::Utc::now()),
+                    |c| c.online,
+                );
+            let label = self.computer_label(&row.device_id, &row.name, cx);
             body = body.child(
                 zuse_viewport::creation_style::option(
                     ("device-row", i),
@@ -3260,6 +3306,10 @@ impl Pickers {
                     "monitor",
                     selected,
                 )
+                .debug_selector({
+                    let id = row.device_id.clone();
+                    move || format!("creation-computer-{id}")
+                })
                 .when(self.active == i, |v| v.bg(theme.element_hover))
                 .when(!online, |v| {
                     v.child(zuse_viewport::creation_style::meta("Offline"))
@@ -4001,8 +4051,8 @@ impl Pickers {
                 .into();
             (device_label, project_label, offline)
         };
-        if self.state.read(cx).effective_device_id() == self.state.read(cx).local_device_id {
-            device_label = "This computer".into();
+        if let Some(device) = self.state.read(cx).effective_device_id() {
+            device_label = self.computer_label(&device, &device_label, cx).into();
         }
         if let Some(project) = &self.state.read(cx).cloud_project {
             device_label = SharedString::from("Cloud");
