@@ -1043,6 +1043,7 @@ impl PullRequestDetailPage {
                 cx,
             )
         }));
+        self.offer_head_to_link(cx);
         self.watch_control = Some(cx.new(|cx| {
             crate::pr_watch::PrWatchControl::new(
                 self.state.clone(),
@@ -1053,6 +1054,15 @@ impl PullRequestDetailPage {
                 cx,
             )
         }));
+    }
+
+    /// Hand the chat's link control the pull request's head branch, so it
+    /// can link the chat's own pull request without asking.
+    fn offer_head_to_link(&self, cx: &mut Context<Self>) {
+        if let (Some(control), Some(detail)) = (&self.link_control, &self.detail) {
+            let head = detail.head_ref_name.clone();
+            control.update(cx, |control, cx| control.offer_head(head, cx));
+        }
     }
 
     /// The pane's toolbar row: state and number on the left, the overflow
@@ -1663,6 +1673,7 @@ impl PullRequestDetailPage {
                 self.body = Some(snapshot.body.clone());
                 self.activity_bodies = snapshot.activity.clone();
                 self.detail = Some(snapshot.detail.clone());
+                self.offer_head_to_link(cx);
                 self.cache
                     .borrow_mut()
                     .put(self.target.clone(), self.url.clone(), snapshot);

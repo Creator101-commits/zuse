@@ -1,9 +1,15 @@
 //! Which chat a pull request is linked to. The linked chat hears about the
 //! pull request's comments, reviews, check results and conflicts.
 //!
+//! Linking is automatic: the engine links a pull request to the chat that
+//! opened or pushed to it, and opening a chat's own pull request (its head is
+//! the chat's branch) links it when no chat has it yet. The toolbar shows
+//! only the linked chat's settings, what reaches it.
+//!
 //! Backed by this computer's engine, whose list covers every chat of the
 //! account. A link change goes to the engine hosting the chat; a cloud
 //! chat's goes through this engine, naming the chat's cloud computer.
+use crate::tooltip::TooltipExt as _;
 use crate::{state::AppState, theme::Theme};
 use gpui::{Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use std::time::Duration;
@@ -21,6 +27,12 @@ pub(crate) struct PullRequestLinkControl {
     owned: Vec<OwnedPullRequest>,
     connected: bool,
     busy: bool,
+    /// The pull request's head branch, once its detail has loaded.
+    head: Option<String>,
+    /// The automatic link was tried; it is not retried for this view.
+    auto_linked: bool,
+    /// The settings menu listing what reaches the linked chat.
+    policy_menu: crate::popover::Popup<()>,
     error: Option<String>,
     _watch: Option<Task<()>>,
     action: Option<Task<()>>,
@@ -134,6 +146,9 @@ impl PullRequestLinkControl {
             owned: Vec::new(),
             connected: false,
             busy: false,
+            head: None,
+            auto_linked: false,
+            policy_menu: Default::default(),
             error: None,
             _watch: None,
             action: None,
@@ -166,6 +181,7 @@ impl PullRequestLinkControl {
                                 .update(cx, |control, cx| {
                                     control.owned = owned;
                                     control.connected = true;
+                                    control.auto_link(cx);
                                     cx.notify();
                                 })
                                 .is_err()
@@ -194,6 +210,48 @@ impl PullRequestLinkControl {
                 delay = (delay * 2).min(60);
             }
         }));
+    }
+
+    /// The pull request's head branch, from its loaded detail.
+    pub(crate) fn offer_head(&mut self, head: String, cx: &mut Context<Self>) {
+        self.head = Some(head).filter(|head| !head.is_empty());
+        self.auto_link(cx);
+    }
+
+    /// Link the chat's own pull request when no chat has it yet. A branch
+    /// claim never takes a pull request from another chat.
+    fn auto_link(&mut self, cx: &mut Context<Self>) {
+        if self.auto_linked || !self.connected || self.busy || self.owner().is_some() {
+            return;
+        }
+        let Some(head) = self.head.as_deref() else {
+            return;
+        };
+        let state = self.state.read(cx);
+        let Some(chat) = state.chats.iter().find(|c| c.id == self.chat_id) else {
+            return;
+        };
+        let branch = chat
+            .source_context
+            .as_ref()
+            .map(|source| source.branch.as_str())
+            .or(chat.branch.as_deref());
+        if branch != Some(head) {
+            return;
+        }
+        self.auto_linked = true;
+        self.call(
+            methods::CLAIM_PULL_REQUEST,
+            serde_json::json!({"source": "branch"}),
+            cx,
+        );
+    }
+
+    fn close_policy_menu(&mut self, cx: &mut Context<Self>) {
+        if self.policy_menu.begin_close() {
+            crate::popover::reap_popup(cx, |control: &mut Self| &mut control.policy_menu);
+        }
+        cx.notify();
     }
 
     fn owner(&self) -> Option<&OwnedPullRequest> {
@@ -234,81 +292,23 @@ impl PullRequestLinkControl {
             });
         }));
     }
-
-    fn chat_title(&self, chat_key: &str, cx: &Context<Self>) -> SharedString {
-        let id = chat_key.strip_prefix("chat:").unwrap_or(chat_key);
-        self.state
-            .read(cx)
-            .chats
-            .iter()
-            .find(|c| c.id == id)
-            .and_then(|c| c.title.clone())
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| "another chat".into())
-            .into()
-    }
 }
 
 impl Render for PullRequestLinkControl {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
-        if !self.connected {
-            return div().into_any_element();
-        }
         let owner = self.owner().cloned();
-        let mine = owner
-            .as_ref()
-            .is_some_and(|o| o.chat_id() == Some(self.chat_id.as_str()));
-        let label: SharedString = match &owner {
-            Some(_) if mine => "Linked to this chat".into(),
-            Some(owner) => format!("Linked to {}", self.chat_title(&owner.chat_key, cx)).into(),
-            None => "Link to this chat".into(),
+        let Some(owner) =
+            owner.filter(|o| self.connected && o.chat_id() == Some(self.chat_id.as_str()))
+        else {
+            return div().into_any_element();
         };
-        let tooltip: SharedString = self
+        let tip: SharedString = self
             .error
             .clone()
-            .unwrap_or_else(|| {
-                if mine {
-                    "Comments, reviews, check results and conflicts on this pull request come to this chat. Click to unlink.".into()
-                } else if owner.is_some() {
-                    "Click to link it to this chat instead.".into()
-                } else {
-                    "Send this pull request's comments, reviews, check results and conflicts to this chat.".into()
-                }
-            })
+            .unwrap_or_else(|| "What reaches this chat".into())
             .into();
-        let ready = !self.busy;
-        let chip = crate::pull_request_card::retro_chip(&theme, cx)
-            .id("pr-link-chat")
-            .debug_selector(|| "pr-link-chat".into())
-            .role(gpui::Role::Button)
-            .aria_label(label.clone())
-            .text_color(if mine { theme.text } else { theme.text_muted })
-            .when(!ready, |el| el.opacity(0.5))
-            .tooltip(crate::settings::widgets::text_tooltip(tooltip))
-            .child(crate::pull_request_card::pixel_light(if mine {
-                theme.loader_glyph().mid
-            } else {
-                theme.text_muted.opacity(0.35)
-            }))
-            .child(label)
-            .when(ready, |el| {
-                el.cursor_pointer()
-                    .hover(|style| style.bg(theme.element_active))
-                    .on_click(cx.listener(move |control, _, _, cx| {
-                        cx.stop_propagation();
-                        if mine {
-                            control.call(methods::RELEASE_PULL_REQUEST, serde_json::json!({}), cx);
-                        } else {
-                            control.call(
-                                methods::CLAIM_PULL_REQUEST,
-                                serde_json::json!({"source": "manual"}),
-                                cx,
-                            );
-                        }
-                    }))
-            });
-        let settings = owner.filter(|_| mine).map(|owner| {
+        let settings = {
             let policy = owner.policy.clone();
             let rows = GROUPS
                 .iter()
@@ -321,16 +321,18 @@ impl Render for PullRequestLinkControl {
                         None => policy.action(PullRequestEventKind::Comment, true),
                     };
                     let next = cycled(&policy, &kinds);
-                    div()
+                    crate::popover::menu_row(&theme, false, name)
                         .id(("pr-link-policy", ix))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .text_size(crate::typography::text_xs())
-                        .text_color(theme.text_muted)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.element_active))
-                        .child(format!("{name}: {}", action_label(current)))
+                        .role(gpui::Role::MenuItem)
+                        .tab_index(0)
+                        .text_size(crate::typography::text_sm())
+                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.text_muted)
+                                .child(action_label(current)),
+                        )
                         .on_click(cx.listener(move |control, _, _, cx| {
                             cx.stop_propagation();
                             control.call(
@@ -339,23 +341,70 @@ impl Render for PullRequestLinkControl {
                                 cx,
                             );
                         }))
-                })
-                .collect::<Vec<_>>();
+                });
+            let menu = self.policy_menu.is_open().then(|| {
+                gpui::deferred(
+                    crate::popover::popover_card(&theme)
+                        .id("pr-link-policy-menu")
+                        .absolute()
+                        .top_full()
+                        .right_0()
+                        .mt(px(4.0))
+                        .w(px(300.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .bg(crate::popover::surface_bg(&theme))
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|control, _, _, cx| {
+                            control.close_policy_menu(cx);
+                        }))
+                        .children(rows),
+                )
+            });
             div()
-                .id("pr-link-policy-rows")
-                .flex()
-                .flex_wrap()
-                .gap(px(2.0))
-                .children(rows)
-        });
-        div()
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(2.0))
-            .child(chip)
-            .children(settings)
-            .into_any_element()
+                .relative()
+                .flex_none()
+                .child(
+                    crate::settings::widgets::ghost_action(&theme)
+                        .id("pr-link-policy")
+                        .debug_selector(|| "pr-link-policy".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("What reaches this chat")
+                        .tab_index(0)
+                        .size(px(24.0))
+                        .px_0()
+                        .py_0()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .tip(tip)
+                        .child(
+                            crate::icons::icon(crate::icons::SETTINGS)
+                                .size(px(14.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|control, _, _, cx| {
+                                cx.stop_propagation();
+                                control.policy_menu.note_trigger_press();
+                            }),
+                        )
+                        .on_click(cx.listener(|control, _, _, cx| {
+                            cx.stop_propagation();
+                            // A press that found the menu open dismissed it; stay closed.
+                            if control.policy_menu.take_press_was_open() {
+                                control.close_policy_menu(cx);
+                            } else {
+                                control.policy_menu.open(());
+                                cx.notify();
+                            }
+                        })),
+                )
+                .children(menu)
+        };
+        settings.into_any_element()
     }
 }
 
