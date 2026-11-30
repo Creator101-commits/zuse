@@ -886,6 +886,9 @@ import ZuseCore
             }
             client = try RPCClient(
               pairingLink: link,
+              // Every pairing with this computer shares the addresses that worked; over an SSH
+              // tunnel the route is the tunnel, so nothing is remembered.
+              place: connection.ssh?.tunnel == true ? nil : connection.environmentID,
               onRoute: { [weak self] status in
                 Task { @MainActor in self?.linkRoute = status }
               })

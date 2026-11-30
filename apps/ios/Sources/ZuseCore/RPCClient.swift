@@ -35,10 +35,11 @@ public actor RPCClient {
   private var readinessTimer: Task<Void, Never>?
 
   public init(
-    pairingLink: String, session: URLSession = .shared,
+    pairingLink: String, place: String? = nil, session: URLSession = .shared,
     onRoute: (@Sendable (PairedRouteStatus) -> Void)? = nil
   ) throws {
-    let paired = try PairedTransport(link: pairingLink, session: session, onRoute: onRoute)
+    let paired = try PairedTransport(
+      link: pairingLink, place: place, session: session, onRoute: onRoute)
     transport = paired.transport
     canonical = true
     available = true

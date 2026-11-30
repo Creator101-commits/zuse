@@ -43,6 +43,8 @@ public enum PairedNetwork {
 actor PairedTransport {
   private let bridge: NativePairing
   private let link: String
+  /// The computer's identity, so all its pairings share one route memory.
+  private let place: String?
   private let session: URLSession
   private let onRoute: (@Sendable (PairedRouteStatus) -> Void)?
   private var handle: JSONValue = .null
@@ -61,9 +63,11 @@ actor PairedTransport {
   private var endedReason: String?
 
   init(
-    link: String, session: URLSession, onRoute: (@Sendable (PairedRouteStatus) -> Void)? = nil
+    link: String, place: String? = nil, session: URLSession,
+    onRoute: (@Sendable (PairedRouteStatus) -> Void)? = nil
   ) throws {
     self.link = link
+    self.place = place
     self.session = session
     self.onRoute = onRoute
     bridge = try NativePairing()
@@ -87,7 +91,10 @@ actor PairedTransport {
     if !started {
       started = true
       var open: [String: JSONValue] = ["op": .string("linkOpen"), "link": .string(link)]
-      if let store = PairedNetwork.routesDirectory { open["store"] = .string(store) }
+      if let store = PairedNetwork.routesDirectory {
+        open["store"] = .string(store)
+        if let place, !place.isEmpty { open["place"] = .string(place) }
+      }
       ZuseTrace.log(
         "link", "open invitation=\(ZuseTrace.redact(link)) savedRoutes=\(open["store"] != nil)")
       do {

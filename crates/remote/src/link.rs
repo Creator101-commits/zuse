@@ -1240,7 +1240,8 @@ mod tests {
         let id = link.current.unwrap();
         let record = host.seal(&session::routes_frame(&[lan()]).unwrap());
         let effects = link.record(id, record, 10);
-        assert_eq!(effects.saved.unwrap().learned, vec![lan()]);
+        // The invitation's address connected here, so it is kept beside what the host reported.
+        assert_eq!(effects.saved.unwrap().learned, vec![relay(), lan()]);
     }
 
     /// Drive one probe socket through Noise and a heartbeat with this latency.

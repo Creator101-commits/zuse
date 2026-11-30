@@ -61,6 +61,10 @@ enum Request {
         link: String,
         #[serde(default)]
         store: Option<String>,
+        /// The host's identity, when known: every invitation to it shares one
+        /// route memory, so pairing again keeps the addresses that worked.
+        #[serde(default)]
+        place: Option<String>,
     },
     LinkSocketOpened {
         handle: u64,
@@ -315,11 +319,35 @@ fn link_output(entry: Option<&LinkEntry>, effects: Effects) -> Value {
     output
 }
 
-fn open_link(link: &str, store: Option<&str>) -> Result<Value, ()> {
+/// A file name for a host's route memory. Identities are plain ids; anything
+/// else is reduced to safe characters so it can't name another path.
+fn place_file(place: &str) -> String {
+    let safe: String = place
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(96)
+        .collect();
+    format!("host-{safe}.json")
+}
+
+fn open_link(link: &str, store: Option<&str>, place: Option<&str>) -> Result<Value, ()> {
     let target = PairedTarget::parse_link(link).map_err(|_| ())?;
     let invitation = target.invitation().clone();
-    let store = store
-        .map(|directory| Path::new(directory).join(format!("{}.json", invitation.id.as_str())));
+    let invitation_file = format!("{}.json", invitation.id.as_str());
+    let store = store.map(|directory| {
+        let directory = Path::new(directory);
+        let file = place.map(place_file).filter(|file| file != "host-.json");
+        let Some(file) = file else {
+            return directory.join(&invitation_file);
+        };
+        let shared = directory.join(file);
+        // Routes this invitation learned before its host was known carry over once.
+        let own = directory.join(&invitation_file);
+        if !shared.exists() && own.exists() {
+            let _ = std::fs::rename(&own, &shared);
+        }
+        shared
+    });
     let (link, effects) = Link::open_target(&target, read_saved(&store), &network_id(), 0);
     let entry = LinkEntry {
         link,
@@ -356,7 +384,9 @@ fn link_request(request: &Request) -> Option<Result<Value, ()>> {
         Ok(output)
     };
     Some(match request {
-        Request::LinkOpen { link, store } => open_link(link, store.as_deref()),
+        Request::LinkOpen { link, store, place } => {
+            open_link(link, store.as_deref(), place.as_deref())
+        }
         Request::LinkSocketOpened { handle, socket } => run(*handle, &mut |e| {
             let now = e.now();
             Ok((e.link.socket_opened(*socket, now), None))
@@ -490,6 +520,25 @@ mod tests {
                 .is_some()
         );
         call(json!({"op":"close", "handle":handle}));
+    }
+    #[test]
+    fn invitations_to_one_host_share_its_route_memory() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().to_str().unwrap();
+        let invitation = zuse_remote::Invitation::generate().unwrap();
+        let target = PairedTarget::new("https://host.example", invitation.clone()).unwrap();
+        // Learned before the host was known: moves under the host once it is.
+        let own = directory
+            .path()
+            .join(format!("{}.json", invitation.id.as_str()));
+        std::fs::write(&own, br#"{"learned":[],"bestByNetwork":{}}"#).unwrap();
+        let open = call(json!({
+            "op":"linkOpen", "link":target.export_link().unwrap(), "store":store,
+            "place":"env-1/../x",
+        }));
+        assert!(!own.exists());
+        assert!(directory.path().join("host-env-1x.json").exists());
+        call(json!({"op":"linkClose", "handle":open["handle"]}));
     }
     #[test]
     fn a_link_connects_exchanges_messages_and_saves_routes() {
