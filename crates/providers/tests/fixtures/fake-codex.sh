@@ -163,6 +163,18 @@ case "$turnline" in
   ;;
 
 
+*scenario:plan-review*)
+  # A plan-mode turn: read-only, a checklist, then the plan as the final
+  # message (Codex's Default collaboration mode has no separate plan item).
+  has "$thread_line" '"sandbox":"read-only"' || { fail_turn "$tid" "plan turn not read-only"; exit 0; }
+  emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
+  emit '{"method":"turn/started","params":{"turn":{"id":"t-1"}}}'
+  emit '{"method":"turn/plan/updated","params":{"threadId":"th-1","turnId":"t-1","explanation":null,"plan":[{"step":"Read the composer","status":"completed"}]}}'
+  emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","itemId":"m-1","delta":"This is the implementation plan; no source changes or tests have run."}}'
+  emit '{"method":"item/completed","params":{"threadId":"th-1","item":{"id":"m-1","type":"agentMessage","text":"This is the implementation plan; no source changes or tests have run."}}}'
+  emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1","status":"completed"}}}'
+  ;;
+
 *scenario:lease-shutdown*)
   # Keep the child alive until the harness escalates and reaps it. The update
   # writer must not acquire its gate just because the host drops the stream.

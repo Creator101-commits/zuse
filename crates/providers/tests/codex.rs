@@ -175,6 +175,46 @@ async fn run_to_end(
     .expect("run finished in time")
 }
 
+/// The owner's report: a Codex plan-mode turn ended with its plan and no way
+/// to approve it. The finished turn, folded the way the doc stores it, must
+/// read as a plan awaiting review.
+#[tokio::test]
+async fn a_finished_plan_mode_turn_folds_into_a_plan_awaiting_review() {
+    let (controls, _steer, _token) = controls("Yes");
+    let mut req = request("scenario:plan-review");
+    req.plan = true;
+    let events = run_to_end(&harness(), req, controls).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Done {
+                status: DoneStatus::Completed,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    let mut parts = Vec::new();
+    for event in &events {
+        zuse_model::fold_event_into_parts(&mut parts, event);
+    }
+    let transcript = vec![zuse_model::SessionMessageEntry {
+        id: "plan-turn".into(),
+        role: zuse_model::MessageRole::Assistant,
+        parts,
+        created_at: 0,
+        device_id: "local".into(),
+        status: Some(zuse_model::MessageStatus::Complete),
+        continuation_of: None,
+        duration_ms: None,
+    }];
+    let review = zuse_model::plan_awaiting_review(&transcript).expect("plan awaits review");
+    assert!(review.parts.iter().any(|part| matches!(
+        part,
+        zuse_model::MessagePart::Text { text, .. } if text.contains("implementation plan")
+    )));
+}
+
 #[tokio::test]
 async fn reasoning_preserves_summary_parts_and_item_boundaries_per_thread() {
     let (controls, _steer, _token) = controls("Yes");
