@@ -99,15 +99,12 @@ impl Pickers {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::of(cx).for_popup();
-        let selected = self.effective_harness(cx) == Some(row.harness)
-            && self
-                .selected_model(cx)
-                .is_some_and(|model| model.id == row.model.id);
+        let selected = self.row_is_selected(row, cx);
         let favorite = self.defaults.is_favorite(row.harness, &row.model.id);
         let (icon, tint) = harness_brand_icon(row.harness);
         let harness = row.harness;
         let model = row.model.id.clone();
-        let label: SharedString = row.model.label.clone().into();
+        let label: SharedString = self.account_model_label(row).into();
         // The brand mark names the provider; a description appears only to
         // tell identically named rows apart.
         let attribution: Option<SharedString> = row

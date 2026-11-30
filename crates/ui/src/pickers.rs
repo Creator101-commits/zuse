@@ -13,6 +13,7 @@
 
 use crate::localization::message as tr;
 use zuse_i18n::messages as msg;
+mod accounts;
 mod cloud;
 pub(crate) use cloud::CloudCanvasChoices;
 mod cloud_models;
@@ -255,12 +256,13 @@ pub fn offered_options(
     mut selections: serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
     selections.retain(|id, choice| {
-        model.options.iter().any(|option| {
-            option.id == *id
-                && choice
-                    .as_str()
-                    .is_some_and(|choice| option.choices.iter().any(|c| c.id == choice))
-        })
+        (id == accounts::OPTION && choice.as_str().is_some_and(|id| !id.is_empty()))
+            || model.options.iter().any(|option| {
+                option.id == *id
+                    && choice
+                        .as_str()
+                        .is_some_and(|choice| option.choices.iter().any(|c| c.id == choice))
+            })
     });
     selections
 }
@@ -656,6 +658,7 @@ struct ModelRowsKey {
 /// subline names its harness.
 #[derive(Debug, Clone)]
 struct ModelRowData {
+    account_id: Option<String>,
     harness: HarnessId,
     harness_name: SharedString,
     model: Model,
@@ -864,6 +867,7 @@ pub struct Pickers {
     /// Where a card choice list just closed after a pick: the pointer is
     /// still over it, and that must not read as leaving the card.
     config_grace: Option<gpui::Bounds<gpui::Pixels>>,
+    accounts: accounts::State,
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
     model_refresh_errors: HashMap<HarnessId, String>,
@@ -1014,6 +1018,7 @@ impl Pickers {
             let selected = state.read(cx).selected_chat.clone();
             if selected != this.draft_owner {
                 this.draft_owner = selected;
+                this.accounts.selected = None;
                 this.config.harness = None;
                 this.config.model = None;
                 this.config.reasoning = None;
@@ -1054,6 +1059,7 @@ impl Pickers {
             // screen, so the model chip never blanks; in-flight loads for
             // the old host are discarded by the generation bump and restart.
             if device_changed {
+                this.accounts = Default::default();
                 this.target_generation = this.target_generation.wrapping_add(1);
                 this.load_task = None;
                 this.harnesses_revalidating = false;
@@ -1166,6 +1172,7 @@ impl Pickers {
             config_bounds: None,
             config_on_left: false,
             config_grace: None,
+            accounts: Default::default(),
             harnesses: Loadable::Idle,
             models: HashMap::new(),
             model_refresh_errors: HashMap::new(),
@@ -1535,7 +1542,14 @@ impl Pickers {
         if self.no_agents_available(cx) && self.effective_harness(cx).is_none() {
             return ModelName::None { no_agents: true };
         }
-        if let Some(label) = self.selected_model_label(cx) {
+        if let Some(mut label) = self.selected_model_label(cx) {
+            if !self.cloud_models_active(cx)
+                && !self.is_settings_model()
+                && let Some(harness) = self.effective_harness(cx)
+                && let Some(number) = self.account_number(harness, cx)
+            {
+                label = format!("{label} · {number}");
+            }
             return ModelName::Named(label.into());
         }
         // A list still from the previous device is loading for this one.
@@ -1587,6 +1601,21 @@ impl Pickers {
     /// selections for existing chats, the remembered picks for the model the
     /// new-chat canvas resolves to (same id [`Self::resolved`] sends).
     fn explicit_options(&self, cx: &App) -> serde_json::Map<String, serde_json::Value> {
+        let mut options = self.model_options_without_account(cx);
+        if !self.cloud_models_active(cx)
+            && !self.is_settings_model()
+            && let Some((harness, id)) = &self.accounts.selected
+            && Some(*harness) == self.effective_harness(cx)
+        {
+            options.insert(accounts::OPTION.into(), id.clone().into());
+        }
+        options
+    }
+
+    fn model_options_without_account(
+        &self,
+        cx: &App,
+    ) -> serde_json::Map<String, serde_json::Value> {
         if let Some(choice) = self
             .cloud
             .task_binding
@@ -1968,6 +1997,7 @@ impl Pickers {
     // ---- loads ----
 
     fn ensure_harnesses(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.ensure_accounts(force, cx);
         if self.cloud_models_active(cx) {
             if force {
                 self.cloud.refresh();
@@ -2712,7 +2742,24 @@ impl Pickers {
         {
             return rows.clone();
         }
-        let rows = std::sync::Arc::new(self.visible_model_rows(cx));
+        let rows = self.visible_model_rows(cx);
+        let rows = std::sync::Arc::new(
+            if self.cloud_models_active(cx) || self.is_settings_model() {
+                rows
+            } else {
+                let starred = rows
+                    .iter()
+                    .take_while(|row| self.defaults.is_favorite(row.harness, &row.model.id))
+                    .count();
+                let mut favorites =
+                    accounts::expand_rows(rows[..starred].to_vec(), &self.accounts.rows);
+                favorites.extend(accounts::expand_rows(
+                    rows[starred..].to_vec(),
+                    &self.accounts.rows,
+                ));
+                favorites
+            },
+        );
         *self.model_rows_cache.borrow_mut() = Some((key, rows.clone()));
         rows
     }
@@ -2768,6 +2815,7 @@ impl Pickers {
                 rows.insert(
                     0,
                     ModelRowData {
+                        account_id: None,
                         harness,
                         harness_name: descriptor.name.clone().into(),
                         selected_only: true,
@@ -2793,15 +2841,9 @@ impl Pickers {
     /// model's index in the VISIBLE rows (the favorites/search views may not
     /// contain it — then 0), 0 while the list is loading.
     fn selected_model_index(&self, cx: &App) -> usize {
-        let selected = self
-            .effective_model_id(cx)
-            .or_else(|| self.selected_model(cx).map(|m| m.id.as_str()));
-        let effective = self.effective_harness(cx);
         self.model_rows(cx)
             .iter()
-            .position(|row| {
-                Some(row.harness) == effective && selected == Some(row.model.id.as_str())
-            })
+            .position(|row| self.row_is_selected(row, cx))
             .unwrap_or(0)
     }
 
@@ -2848,6 +2890,7 @@ impl Pickers {
             }
             self.pick_harness(row.harness, cx);
         }
+        self.pick_row_account(&row, cx);
         self.pick_model(row.model.id, cx);
         if self.compact_model_picker(cx) {
             self.compact_model_list = true;
@@ -4723,16 +4766,11 @@ impl Pickers {
             return self.render_compact_model_row(ix, row, cx);
         }
         let theme = Theme::of(cx).for_popup();
-        let effective = self.effective_harness(cx);
-        let is_selected = Some(row.harness) == effective
-            && self
-                .effective_model_id(cx)
-                .or_else(|| self.selected_model(cx).map(|m| m.id.as_str()))
-                == Some(row.model.id.as_str());
+        let is_selected = self.row_is_selected(row, cx);
         let is_active = ix == self.active;
         let is_fav = self.defaults.is_favorite(row.harness, &row.model.id);
         let (icon_path, tint) = harness_brand_icon(row.harness);
-        let label: SharedString = row.model.label.clone().into();
+        let label: SharedString = self.account_model_label(row).into();
         let harness_name = row.harness_name.clone();
         let harness = row.harness;
         let star_model = row.model.id.clone();
@@ -5150,6 +5188,10 @@ impl Pickers {
 
     fn row_is_selected(&self, row: &ModelRowData, cx: &App) -> bool {
         Some(row.harness) == self.effective_harness(cx)
+            && row
+                .account_id
+                .as_deref()
+                .is_none_or(|id| self.effective_account_id(row.harness, cx).as_deref() == Some(id))
             && self
                 .effective_model_id(cx)
                 .or_else(|| self.selected_model(cx).map(|m| m.id.as_str()))
@@ -5989,6 +6031,7 @@ fn scoped_model_rows<'a>(
     is_favorite: impl Fn(HarnessId, &str) -> bool,
 ) -> Vec<ModelRowData> {
     let row = |descriptor: &HarnessDescriptor, model: &Model| ModelRowData {
+        account_id: None,
         harness: descriptor.id,
         harness_name: SharedString::from(descriptor.name.clone()),
         model: model.clone(),

@@ -161,6 +161,7 @@ impl Pickers {
             for model in models {
                 if matches(&model.id, &model.label) {
                     push(ModelRowData {
+                        account_id: None,
                         harness: provider.id,
                         harness_name: provider.name.clone().into(),
                         model: model.clone(),
@@ -177,6 +178,7 @@ impl Pickers {
                 let label = self.selected_model_label(cx).unwrap_or_else(|| id.into());
                 if matches(id, &label) {
                     push(ModelRowData {
+                        account_id: None,
                         harness: provider.id,
                         harness_name: provider.name.clone().into(),
                         model: Model {
@@ -228,7 +230,13 @@ impl Pickers {
             self.model_scope,
             starred,
             rows.iter()
-                .map(|r| (&r.harness, &r.model.id, &r.model.label, &r.harness_name))
+                .map(|r| (
+                    &r.harness,
+                    &r.model.id,
+                    &r.model.label,
+                    &r.harness_name,
+                    &r.account_id
+                ))
                 .collect::<Vec<_>>()
         ])
         .to_string();
@@ -237,7 +245,11 @@ impl Pickers {
             items.push(Item::Favorites);
         }
         for (index, row) in rows.iter().enumerate() {
-            if index >= starred && (index == starred || rows[index - 1].harness != row.harness) {
+            if index >= starred
+                && (index == starred
+                    || rows[index - 1].harness != row.harness
+                    || rows[index - 1].account_id != row.account_id)
+            {
                 items.push(Item::Header {
                     provider: row.harness,
                     name: row.harness_name.clone(),
@@ -413,7 +425,7 @@ impl Pickers {
                 .to_owned()
                 .into()
         });
-        let label: SharedString = row.model.label.clone().into();
+        let label: SharedString = self.account_model_label(row).into();
         let item = div()
             .id(("model-row", index))
             .role(gpui::Role::ListBoxOption)

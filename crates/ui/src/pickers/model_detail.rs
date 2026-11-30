@@ -300,11 +300,14 @@ impl Pickers {
 
     /// Keep the highlight on `harness`/`model` after the list re-sorts.
     fn follow_row(&mut self, harness: HarnessId, model: &str, cx: &App) {
-        if let Some(ix) = self
-            .model_rows(cx)
-            .iter()
-            .position(|row| row.harness == harness && row.model.id == model)
-        {
+        if let Some(ix) = self.model_rows(cx).iter().position(|row| {
+            row.harness == harness
+                && row.model.id == model
+                && row
+                    .account_id
+                    .as_deref()
+                    .is_none_or(|id| self.effective_account_id(harness, cx).as_deref() == Some(id))
+        }) {
             self.active = ix;
         }
     }
@@ -321,7 +324,14 @@ impl Pickers {
         let row = self
             .model_rows(cx)
             .iter()
-            .find(|row| row.harness == harness && row.model.id == model)
+            .find(|row| {
+                row.harness == harness
+                    && row.model.id == model
+                    && self
+                        .model_rows(cx)
+                        .get(self.active)
+                        .is_none_or(|active| row.account_id == active.account_id)
+            })
             .cloned();
         let Some(row) = row else {
             return false;
@@ -335,6 +345,7 @@ impl Pickers {
             }
             self.pick_harness(harness, cx);
         }
+        self.pick_row_account(&row, cx);
         self.pick_model(model.to_owned(), cx);
         self.follow_row(harness, model, cx);
         self.row_is_selected(&row, cx)
