@@ -12,6 +12,7 @@ fn config() -> AutomationConfig {
         session_id: None,
         prompt: "Review the project".into(),
         agent: ChatConfig {
+            plan: false,
             harness: HarnessId::Mock,
             model: None,
             reasoning: None,

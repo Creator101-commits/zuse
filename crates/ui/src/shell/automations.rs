@@ -632,6 +632,7 @@ impl Shell {
             let state = self.state.read(cx);
             if let (Some(engine), Some(subject)) = (state.engine(), state.cloud_user_id()) {
                 let target = crate::state::CloudTarget {
+                    organization: None,
                     controller: engine.controller(),
                     subject: subject.to_owned(),
                     workspace: cloud.workspace_id.clone(),
@@ -1576,6 +1577,7 @@ impl Shell {
             .unwrap_or_default();
         let now = chrono::Utc::now().timestamp_millis();
         let agent = zuse_protocol::ChatConfig {
+            plan: false,
             harness: zuse_protocol::HarnessId::ClaudeCode,
             model: None,
             reasoning: None,
@@ -1602,7 +1604,7 @@ impl Shell {
         let triage = rule("triage", "Production alert triage", serde_json::json!({"_tag":"slack","events":["message"],"channelIds":["C0ALERTS"],"keywords":[],"includeBotMessages":true,"botIds":["B0STACK"],"alertsOnly":true}), "auto_triage", true, None);
         self.automations.rows = Some(vec![
             triage.clone(),
-            rule("review", "Daily code review", serde_json::json!({"_tag":"schedule","cron":"0 9 * * 1","timezone":"Europe/London"}), "code_scan", true, Some(now + 3 * 3_600_000)),
+            rule("review", "Daily code review", serde_json::json!({"_tag":"schedule","cron":"0 9 * * 1","timezone":"Europe/London"}), "code_scan", true, zuse_automations::schedule::next(&a::AutomationTrigger::Schedule { cron: "0 9 * * 1".into(), timezone: "Europe/London".into(), once_at: None }, now).unwrap()),
             rule("issues", "Fix new GitHub issues", serde_json::json!({"_tag":"github","events":["issues"],"repositories":["opcodehq/zuse"],"actions":["opened"]}), "new_session", true, None),
             rule("changelog", "Weekly changelog", serde_json::json!({"_tag":"schedule","cron":"0 16 * * 5","timezone":"UTC"}), "new_session", false, None),
         ]);

@@ -71,6 +71,7 @@ pub struct AutomationConfig {
     #[serde(default)]
     pub session_id: Option<String>,
     pub prompt: String,
+    #[serde(deserialize_with = "automation_agent")]
     pub agent: ChatConfig,
     #[serde(default)]
     pub queue: AutomationQueue,
@@ -253,4 +254,17 @@ pub struct AutomationResult {
     pub run_id: String,
     pub status: AutomationRunStatus,
     pub text: String,
+}
+
+// Before plan mode was independent of permissions, saved automations used
+// `read-only`. Preserve that intent when upgrading an existing store.
+fn automation_agent<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ChatConfig, D::Error> {
+    let mut value = serde_json::Value::deserialize(deserializer)?;
+    if value["sandbox"] == "read-only" {
+        value["sandbox"] = serde_json::json!("workspace-write");
+        value["plan"] = serde_json::json!(true);
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
 }

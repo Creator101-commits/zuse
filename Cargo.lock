@@ -14681,6 +14681,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zuse-automations"
+version = "0.27.13"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "zuse-protocol",
+]
+
+[[package]]
 name = "zuse-browser-page"
 version = "0.27.13"
 dependencies = [
@@ -14775,6 +14788,7 @@ dependencies = [
  "url",
  "uuid",
  "zeroize",
+ "zuse-automations",
  "zuse-browser-page",
  "zuse-cloud-projection",
  "zuse-cloud-runtime",
@@ -14950,7 +14964,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
- "chrono-tz",
  "dunce",
  "ed25519-dalek",
  "fff-search",
@@ -14986,6 +14999,7 @@ dependencies = [
  "zeroize",
  "zip",
  "zuse-analytics",
+ "zuse-automations",
  "zuse-browser-page",
  "zuse-cloud-projection",
  "zuse-doc",
@@ -15089,6 +15103,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "clap",
  "futures",
  "libc",
  "serde",
@@ -15460,6 +15475,7 @@ dependencies = [
  "block",
  "block2 0.6.2",
  "chrono",
+ "chrono-tz",
  "core-foundation 0.10.1",
  "core-graphics 0.24.0",
  "fontdb",
@@ -15471,6 +15487,7 @@ dependencies = [
  "gpui_tokio",
  "hayro",
  "html5ever",
+ "iana-time-zone",
  "image",
  "libc",
  "lyon",
@@ -15515,6 +15532,7 @@ dependencies = [
  "zip",
  "zkit-dither",
  "zuse-analytics",
+ "zuse-automations",
  "zuse-doc",
  "zuse-engine",
  "zuse-i18n",

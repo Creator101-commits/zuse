@@ -360,6 +360,7 @@ mod tests {
                     session_id: None,
                     prompt: "Review".into(),
                     agent: ChatConfig {
+                        plan: false,
                         harness: HarnessId::Mock,
                         model: None,
                         reasoning: None,

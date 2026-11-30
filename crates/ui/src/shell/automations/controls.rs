@@ -89,7 +89,10 @@ pub(super) fn sheet_title(theme: &Theme, title: impl Into<SharedString>) -> gpui
 }
 
 /// `SheetBody`: scrolling `px-5 pb-6`.
-pub(super) fn sheet_body(id: &'static str, scroll: &gpui::ScrollHandle) -> gpui::Stateful<gpui::Div> {
+pub(super) fn sheet_body(
+    id: &'static str,
+    scroll: &gpui::ScrollHandle,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_1()
@@ -134,7 +137,12 @@ pub(super) fn section(theme: &Theme, title: &str, action: Option<AnyElement>) ->
 }
 
 /// `AutomationRow`: label (+hint) left, a 224px control slot right.
-pub(super) fn row(theme: &Theme, label: &str, hint: Option<&str>, control: impl IntoElement) -> gpui::Div {
+pub(super) fn row(
+    theme: &Theme,
+    label: &str,
+    hint: Option<&str>,
+    control: impl IntoElement,
+) -> gpui::Div {
     div()
         .min_h(px(28.0))
         .flex()
@@ -144,7 +152,11 @@ pub(super) fn row(theme: &Theme, label: &str, hint: Option<&str>, control: impl 
         .child(
             div()
                 .min_w_0()
-                .child(div().text_size(xs()).child(SharedString::from(label.to_owned())))
+                .child(
+                    div()
+                        .text_size(xs())
+                        .child(SharedString::from(label.to_owned())),
+                )
                 .when_some(hint, |el, hint| {
                     el.child(
                         div()
@@ -169,7 +181,12 @@ pub(super) fn row(theme: &Theme, label: &str, hint: Option<&str>, control: impl 
 }
 
 /// `AutomationField`: stacked 11px muted label, control, optional hint.
-pub(super) fn field(theme: &Theme, label: &str, control: impl IntoElement, hint: Option<&str>) -> gpui::Div {
+pub(super) fn field(
+    theme: &Theme,
+    label: &str,
+    control: impl IntoElement,
+    hint: Option<&str>,
+) -> gpui::Div {
     div()
         .min_w_0()
         .flex()
@@ -199,9 +216,19 @@ pub(super) enum NoticeTone {
 }
 
 /// `AutomationNotice`: icon, 11px text, optional trailing action.
-pub(super) fn notice(theme: &Theme, tone: NoticeTone, content: impl IntoElement, action: Option<AnyElement>) -> gpui::Div {
+pub(super) fn notice(
+    theme: &Theme,
+    tone: NoticeTone,
+    content: impl IntoElement,
+    action: Option<AnyElement>,
+) -> gpui::Div {
     let (bg, icon_path, icon_color, text) = match tone {
-        NoticeTone::Error => (theme.danger.opacity(0.10), icons::DANGER_TRIANGLE, theme.danger, theme.text),
+        NoticeTone::Error => (
+            theme.danger.opacity(0.10),
+            icons::DANGER_TRIANGLE,
+            theme.danger,
+            theme.text,
+        ),
     };
     div()
         .flex()
@@ -214,21 +241,35 @@ pub(super) fn notice(theme: &Theme, tone: NoticeTone, content: impl IntoElement,
         .text_size(xxs())
         .line_height(px(16.0))
         .text_color(text)
-        .child(icon(icon_path).mt(px(1.0)).size(px(14.0)).text_color(icon_color))
+        .child(
+            icon(icon_path)
+                .mt(px(1.0))
+                .size(px(14.0))
+                .text_color(icon_color),
+        )
         .child(div().min_w_0().flex_1().child(content))
         .children(action.map(|a| div().flex_none().my(px(-4.0)).child(a)))
 }
 
 /// `FieldError`: 11px destructive line.
 pub(super) fn field_error(theme: &Theme, message: impl Into<SharedString>) -> gpui::Div {
-    div().text_size(xxs()).text_color(theme.danger).child(message.into())
+    div()
+        .text_size(xxs())
+        .text_color(theme.danger)
+        .child(message.into())
 }
 
 /// `TriggerIcon`: Hugeicons glyphs; GitHub and Slack use their brand marks.
 pub(super) fn trigger_icon(theme: &Theme, kind: &str, size: f32, color: gpui::Hsla) -> AnyElement {
     match kind {
-        "slack" => gpui::img(icons::SLACK_MARK).flex_none().size(px(size)).into_any_element(),
-        "github" => icon(icons::SITE_GITHUB).size(px(size)).text_color(theme.text).into_any_element(),
+        "slack" => gpui::img(icons::SLACK_MARK)
+            .flex_none()
+            .size(px(size))
+            .into_any_element(),
+        "github" => icon(icons::SITE_GITHUB)
+            .size(px(size))
+            .text_color(theme.text)
+            .into_any_element(),
         other => icon(match other {
             "schedule" => icons::CALENDAR,
             "webhook" => icons::AUTOMATION_WEBHOOK,
@@ -301,7 +342,9 @@ pub(super) fn btn(
             Variant::Primary | Variant::Destructive => el.hover(|s| s.opacity(0.9)),
             _ => el.hover(move |s| s.bg(hover)),
         })
-        .when_some(leading, |el, path| el.child(icon(path).size(px(14.0)).text_color(fg)))
+        .when_some(leading, |el, path| {
+            el.child(icon(path).size(px(14.0)).text_color(fg))
+        })
         .child(label.into())
 }
 
@@ -357,7 +400,9 @@ pub(super) fn switch(
                 .when(light, |el| el.bg(gpui::hsla(80.0 / 360.0, 0.28, 0.2, 1.0)))
                 .child(zuse_viewport::dither::fill(DITHER_RGB, 10.0))
         })
-        .when(!on, |el| el.border_color(theme.border).bg(theme.muted_fill()))
+        .when(!on, |el| {
+            el.border_color(theme.border).bg(theme.muted_fill())
+        })
         .child(
             div()
                 .absolute()
@@ -365,7 +410,13 @@ pub(super) fn switch(
                 .left(px(if on { 15.0 } else { 2.0 }))
                 .size(px(14.0))
                 .rounded_full()
-                .bg(if on { gpui::white() } else if light { gpui::white() } else { theme.text })
+                .bg(if on {
+                    gpui::white()
+                } else if light {
+                    gpui::white()
+                } else {
+                    theme.text
+                })
                 .border_1()
                 .border_color(gpui::black().opacity(if light { 0.1 } else { 0.3 })),
         );
@@ -375,14 +426,22 @@ pub(super) fn switch(
         .cursor_pointer()
         .role(gpui::Role::Switch)
         .aria_label(label.into())
-        .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+        .aria_toggled(if on {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
         .tab_index(0)
         .hover(|s| s.opacity(0.9))
         .child(track)
 }
 
 /// `Input className="h-7"` frame around a single-line `ComposerInput`.
-pub(super) fn input_frame(theme: &Theme, input: &Entity<ComposerInput>, invalid: bool) -> gpui::Div {
+pub(super) fn input_frame(
+    theme: &Theme,
+    input: &Entity<ComposerInput>,
+    invalid: bool,
+) -> gpui::Div {
     div()
         .h(px(28.0))
         .w_full()
@@ -390,16 +449,30 @@ pub(super) fn input_frame(theme: &Theme, input: &Entity<ComposerInput>, invalid:
         .px(px(10.0))
         .rounded(px(7.0))
         .border_1()
-        .border_color(if invalid { theme.danger.opacity(0.7) } else { theme.border })
+        .border_color(if invalid {
+            theme.danger.opacity(0.7)
+        } else {
+            theme.border
+        })
         .bg(theme.ink(0.02))
         .flex()
         .items_center()
         .overflow_hidden()
         .text_size(xs())
-        .child(div().w_full().h(px(18.0)).overflow_hidden().child(input.clone()))
+        .child(
+            div()
+                .w_full()
+                .h(px(18.0))
+                .overflow_hidden()
+                .child(input.clone()),
+        )
 }
 
 /// Loading placeholder (`Skeleton`).
 pub(super) fn skeleton(theme: &Theme, height: f32) -> gpui::Div {
-    div().h(px(height)).w_full().rounded(px(8.0)).bg(theme.ink(0.05))
+    div()
+        .h(px(height))
+        .w_full()
+        .rounded(px(8.0))
+        .bg(theme.ink(0.05))
 }

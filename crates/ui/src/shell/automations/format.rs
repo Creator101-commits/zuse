@@ -261,7 +261,11 @@ pub(super) fn schedule_trigger(kind: ScheduleKind) -> a::AutomationTrigger {
 /// `datetime-local`-style `YYYY-MM-DDTHH:MM` in local time for an ISO instant.
 pub(super) fn to_datetime_local(iso: &str) -> String {
     DateTime::parse_from_rfc3339(iso)
-        .map(|at| at.with_timezone(&Local).format("%Y-%m-%dT%H:%M").to_string())
+        .map(|at| {
+            at.with_timezone(&Local)
+                .format("%Y-%m-%dT%H:%M")
+                .to_string()
+        })
         .unwrap_or_default()
 }
 
@@ -306,7 +310,10 @@ pub(super) fn describe_schedule(cron: &str, timezone: &str, once_at: Option<&str
         (ScheduleKind::Once, Some(at)) => format!("Once on {}", format_iso(at)),
         (ScheduleKind::Hourly, _) => format!("Every hour at :{:02}", form.minute),
         (ScheduleKind::Daily, _) => {
-            format!("Every day at {}{zone}", format_clock(form.hour, form.minute))
+            format!(
+                "Every day at {}{zone}",
+                format_clock(form.hour, form.minute)
+            )
         }
         (ScheduleKind::Weekly, _) => format!(
             "Every {} at {}{zone}",
@@ -521,12 +528,18 @@ mod tests {
                 assert_eq!(preset_cron(form), cron);
             }
         }
-        assert_eq!(schedule_form("x", Some("2026-01-01T00:00:00Z")).kind, ScheduleKind::Once);
+        assert_eq!(
+            schedule_form("x", Some("2026-01-01T00:00:00Z")).kind,
+            ScheduleKind::Once
+        );
     }
 
     #[test]
     fn summaries_match_the_pr_copy() {
-        assert_eq!(describe_trigger(&schedule("15 * * * *", "UTC")), "Every hour at :15");
+        assert_eq!(
+            describe_trigger(&schedule("15 * * * *", "UTC")),
+            "Every hour at :15"
+        );
         assert_eq!(
             describe_trigger(&schedule("0 9 * * 1", "Mars/None")),
             "Every Monday at 09:00 (Mars/None)"
@@ -543,15 +556,24 @@ mod tests {
             bot_ids: vec![],
             alerts_only: false,
         };
-        assert_eq!(trigger_detail(&slack), "Mentions, Channel messages in 2 channels");
-        assert_eq!(describe_trigger(&slack), "Slack mentions, channel messages in 2 channels");
+        assert_eq!(
+            trigger_detail(&slack),
+            "Mentions, Channel messages in 2 channels"
+        );
+        assert_eq!(
+            describe_trigger(&slack),
+            "Slack mentions, channel messages in 2 channels"
+        );
         let github = a::AutomationTrigger::Github {
             events: vec!["issues".into()],
             repositories: vec!["acme/app".into()],
             actions: vec![],
         };
         assert_eq!(describe_trigger(&github), "GitHub issue in acme/app");
-        assert_eq!(describe_trigger(&a::AutomationTrigger::Manual {}), "Manual runs only");
+        assert_eq!(
+            describe_trigger(&a::AutomationTrigger::Manual {}),
+            "Manual runs only"
+        );
     }
 
     #[test]

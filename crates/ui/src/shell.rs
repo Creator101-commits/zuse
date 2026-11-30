@@ -6305,6 +6305,7 @@ impl Shell {
     fn record_route(&self, route: Route, cx: &mut Context<Self>) {
         use zuse_analytics::desktop::{Screen, SettingsPage};
         let (screen, section) = match route {
+            Route::Automations => (Screen::Automations, None),
             Route::Chat => (Screen::Chat, None),
             Route::PullRequests => (Screen::PullRequests, None),
             Route::Plugins => (Screen::Plugins, None),

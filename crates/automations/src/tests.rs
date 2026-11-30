@@ -35,6 +35,7 @@ fn config(trigger: AutomationTrigger) -> AutomationConfig {
         session_id: None,
         prompt: "Review this project".into(),
         agent: ChatConfig {
+            plan: false,
             harness: HarnessId::Mock,
             model: None,
             reasoning: None,
@@ -405,4 +406,14 @@ fn triage_and_event_bounds_do_not_silently_broaden_policy() {
     assert!(validate_event(&e).is_err());
     e.prompt = "x".repeat(60_000);
     assert!(validate_event(&e).is_ok());
+}
+
+#[test]
+fn legacy_read_only_automation_keeps_plan_mode_on_upgrade() {
+    let mut value = serde_json::to_value(config(AutomationTrigger::Manual {})).unwrap();
+    value["agent"]["sandbox"] = json!("read-only");
+    value["agent"].as_object_mut().unwrap().remove("plan");
+    let restored: AutomationConfig = serde_json::from_value(value).unwrap();
+    assert!(restored.agent.plan);
+    assert_eq!(restored.agent.sandbox, SandboxLevel::WorkspaceWrite);
 }

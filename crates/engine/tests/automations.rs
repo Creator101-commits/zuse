@@ -40,6 +40,7 @@ fn config(project: &str) -> AutomationConfig {
         session_id: None,
         prompt: "Review the project".into(),
         agent: ChatConfig {
+            plan: false,
             harness: HarnessId::Mock,
             model: None,
             reasoning: None,
@@ -136,7 +137,9 @@ async fn saved_automation_runs_once_and_survives_engine_restart() {
         done.error
     );
     let chat = core.workspace.chat(&done.chat_id).unwrap().unwrap();
-    assert_eq!(chat.config.unwrap().sandbox, SandboxLevel::ReadOnly);
+    let config = chat.config.unwrap();
+    assert_eq!(config.sandbox, SandboxLevel::WorkspaceWrite);
+    assert!(config.plan);
     let handle = core.doc_host.open_local(&done.chat_id).unwrap();
     let entries = handle.doc().read_entries().unwrap();
     assert_eq!(

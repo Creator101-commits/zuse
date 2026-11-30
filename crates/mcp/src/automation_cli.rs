@@ -2,7 +2,7 @@
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
-#[derive(Debug, Debug, Args)]
+#[derive(Debug, Args)]
 pub struct AutomationArgs {
     /// Project ID or unambiguous name; defaults to the originating agent project.
     #[arg(long, global = true)]

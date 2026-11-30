@@ -200,6 +200,9 @@ impl Automations {
             return Err("Slack notifications require a hosted cloud runtime".into());
         }
         if let Some(machine) = &config.cloud_machine {
+            if config.agent.plan {
+                return Err("Cloud-machine handoff does not support plan mode".into());
+            }
             if machine.provider_id != "boxd"
                 || machine.project_id.is_empty()
                 || !(!machine.base_ref.trim().is_empty()
@@ -618,7 +621,8 @@ impl Automations {
         } else {
             let mut agent = r.config.agent.clone();
             if r.config.action == AutomationAction::CodeScan {
-                agent.sandbox = SandboxLevel::ReadOnly;
+                agent.sandbox = SandboxLevel::WorkspaceWrite;
+                agent.plan = true;
             }
             self.inner
                 .workspace
@@ -689,6 +693,7 @@ impl Automations {
                 payload: SessionCommandPayload::Run {
                     message_id: format!("automation-message:{}", r.view.id),
                     request: RunRequest {
+                        plan: r.config.action == AutomationAction::CodeScan || agent.plan,
                         prompt,
                         harness: Some(agent.harness),
                         model: agent.model.clone(),
@@ -696,7 +701,7 @@ impl Automations {
                         model_options: agent.model_options.clone(),
                         cwd,
                         sandbox: if r.config.action == AutomationAction::CodeScan {
-                            SandboxLevel::ReadOnly
+                            SandboxLevel::WorkspaceWrite
                         } else {
                             agent.sandbox
                         },

@@ -8,7 +8,7 @@ mod ingress;
 #[cfg(test)]
 mod tests;
 mod worker;
-pub const MIGRATION: &str = include_str!("../../../migrations/0009_automations.sql");
+pub const MIGRATION: &str = include_str!("../../../migrations/0062_automations.sql");
 pub const RETENTION: i64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_RECORDS: i64 = 2000;
 const MAX_BYTES: i64 = 8 * 1024 * 1024;

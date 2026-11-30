@@ -30,7 +30,6 @@ const HARNESSES: &[HarnessId] = &[
 
 /// Permissions select (the PR's runtime modes, as this engine's sandboxes).
 const PERMISSIONS: &[(SandboxLevel, &str)] = &[
-    (SandboxLevel::ReadOnly, "Read-only"),
     (SandboxLevel::WorkspaceWrite, "Workspace edits"),
     (SandboxLevel::Auto, "Auto"),
     (SandboxLevel::DangerFullAccess, "Full access"),
@@ -317,6 +316,7 @@ impl Shell {
             })
             .and_then(|c| c.config.clone())
             .unwrap_or(ChatConfig {
+                plan: false,
                 harness: HarnessId::ClaudeCode,
                 model: None,
                 reasoning: None,

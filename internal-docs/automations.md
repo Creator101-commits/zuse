@@ -44,7 +44,8 @@ Slack triage creates an isolated worktree, treats external text as untrusted
 evidence, distinguishes defects from usage questions/noise, and asks the agent to
 make focused, tested fixes when appropriate. It does not authorize merges,
 deployments, credential disclosure or production-data changes. Code scan actions
-force read-only access. Saved agent settings remain subject to normal engine
+force plan mode with approval-based access. Older saved read-only agent settings
+are upgraded to plan mode. Saved agent settings remain subject to normal engine
 permissions and harness availability.
 
 ## Agent tools and CLI
@@ -85,7 +86,7 @@ capabilities report those policies as unavailable.
 
 ## Cloud setup
 
-Apply the ordinary cloud migrations, including `0009_automations.sql`, to the
+Apply the ordinary cloud migrations, including `0062_automations.sql`, to the
 current Rust control-plane database. Run the API and a dedicated worker using the
 same database, master encryption key and runtime/lifecycle configuration:
 

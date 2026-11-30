@@ -1360,6 +1360,7 @@ impl Tools {
                 .as_ref()
                 .and_then(|c| c.config.clone())
                 .unwrap_or(ChatConfig {
+                    plan: false,
                     harness: HarnessId::ClaudeCode,
                     model: None,
                     reasoning: None,

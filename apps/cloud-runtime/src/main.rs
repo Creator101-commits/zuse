@@ -1351,7 +1351,7 @@ async fn run() -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("runtime_not_enrolled"))?
                 .clone(),
         );
-        let automation_task =
+        let _automation_task =
             if bootstrap.extra.get("automationsEnabled") == Some(&serde_json::Value::Bool(true)) {
                 zuse_cloud_runtime::automations::attach_project(&core, &bootstrap, &checkout)?;
                 let core = core.clone();

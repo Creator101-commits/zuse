@@ -51,3 +51,15 @@ CREATE INDEX IF NOT EXISTS zuse_rust_automation_event_wake_deadline ON zuse_rust
 CREATE INDEX IF NOT EXISTS zuse_rust_automation_ingress_expiry ON zuse_rust_automation_ingress(expires_at);
 CREATE INDEX IF NOT EXISTS zuse_rust_automation_outbox_expiry ON zuse_rust_automation_outbox(expires_at);
 CREATE INDEX IF NOT EXISTS zuse_rust_automation_launch_cancel_deadline ON zuse_rust_automation_launch_cancellations(next_attempt_at) WHERE state='pending';
+
+-- Match the control plane's schema-specific application roles. The worker
+-- prunes retained events/outbox rows and removes superseded registrations.
+DO $grants$
+DECLARE schema_name text := current_schema(); app_role text;
+BEGIN
+ app_role := CASE schema_name WHEN 'zuse_staging' THEN 'zuse_cloud_staging' WHEN 'zuse_production' THEN 'zuse_cloud_production' END;
+ IF app_role IS NOT NULL AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname=app_role) THEN
+  EXECUTE format('GRANT SELECT,INSERT,UPDATE,DELETE ON TABLE %I.zuse_rust_automation_registrations, %I.zuse_rust_automation_events, %I.zuse_rust_automation_outbox, %I.zuse_rust_automation_ingress, %I.zuse_rust_automation_launch_cancellations TO %I',schema_name,schema_name,schema_name,schema_name,schema_name,app_role);
+ END IF;
+END
+$grants$;

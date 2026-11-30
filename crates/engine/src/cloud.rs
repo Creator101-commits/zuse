@@ -3027,6 +3027,7 @@ pub(crate) async fn automation_launch(
         identity.user_id().as_deref() == Some(owner.as_str()),
         "The cloud account changed"
     );
+    ensure!(!agent.plan, "Cloud-machine handoff does not support plan mode");
     let mode = match agent.sandbox {
         zuse_protocol::SandboxLevel::DangerFullAccess => "full-access",
         zuse_protocol::SandboxLevel::WorkspaceWrite => "approval-required",
