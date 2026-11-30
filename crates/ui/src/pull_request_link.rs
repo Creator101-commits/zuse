@@ -1,6 +1,11 @@
 //! Which chat a pull request is linked to. The linked chat hears about the
 //! pull request's comments, reviews, check results and conflicts.
 //!
+//! Linking is automatic: the engine links a pull request to the chat that
+//! opened or pushed to it, and opening a chat's own pull request (its head is
+//! the chat's branch) links it when no chat has it yet. The toolbar shows
+//! only the linked chat's settings, what reaches it.
+//!
 //! Backed by this computer's engine, whose list covers every chat of the
 //! account. A link change goes to the engine hosting the chat; a cloud
 //! chat's goes through this engine, naming the chat's cloud computer.
@@ -22,6 +27,10 @@ pub(crate) struct PullRequestLinkControl {
     owned: Vec<OwnedPullRequest>,
     connected: bool,
     busy: bool,
+    /// The pull request's head branch, once its detail has loaded.
+    head: Option<String>,
+    /// The automatic link was tried; it is not retried for this view.
+    auto_linked: bool,
     /// The settings menu listing what reaches the linked chat.
     policy_menu: crate::popover::Popup<()>,
     error: Option<String>,
@@ -137,6 +146,8 @@ impl PullRequestLinkControl {
             owned: Vec::new(),
             connected: false,
             busy: false,
+            head: None,
+            auto_linked: false,
             policy_menu: Default::default(),
             error: None,
             _watch: None,
@@ -170,6 +181,7 @@ impl PullRequestLinkControl {
                                 .update(cx, |control, cx| {
                                     control.owned = owned;
                                     control.connected = true;
+                                    control.auto_link(cx);
                                     cx.notify();
                                 })
                                 .is_err()
@@ -198,6 +210,41 @@ impl PullRequestLinkControl {
                 delay = (delay * 2).min(60);
             }
         }));
+    }
+
+    /// The pull request's head branch, from its loaded detail.
+    pub(crate) fn offer_head(&mut self, head: String, cx: &mut Context<Self>) {
+        self.head = Some(head).filter(|head| !head.is_empty());
+        self.auto_link(cx);
+    }
+
+    /// Link the chat's own pull request when no chat has it yet. A branch
+    /// claim never takes a pull request from another chat.
+    fn auto_link(&mut self, cx: &mut Context<Self>) {
+        if self.auto_linked || !self.connected || self.busy || self.owner().is_some() {
+            return;
+        }
+        let Some(head) = self.head.as_deref() else {
+            return;
+        };
+        let state = self.state.read(cx);
+        let Some(chat) = state.chats.iter().find(|c| c.id == self.chat_id) else {
+            return;
+        };
+        let branch = chat
+            .source_context
+            .as_ref()
+            .map(|source| source.branch.as_str())
+            .or(chat.branch.as_deref());
+        if branch != Some(head) {
+            return;
+        }
+        self.auto_linked = true;
+        self.call(
+            methods::CLAIM_PULL_REQUEST,
+            serde_json::json!({"source": "branch"}),
+            cx,
+        );
     }
 
     fn close_policy_menu(&mut self, cx: &mut Context<Self>) {
@@ -245,81 +292,23 @@ impl PullRequestLinkControl {
             });
         }));
     }
-
-    fn chat_title(&self, chat_key: &str, cx: &Context<Self>) -> SharedString {
-        let id = chat_key.strip_prefix("chat:").unwrap_or(chat_key);
-        self.state
-            .read(cx)
-            .chats
-            .iter()
-            .find(|c| c.id == id)
-            .and_then(|c| c.title.clone())
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| "another chat".into())
-            .into()
-    }
 }
 
 impl Render for PullRequestLinkControl {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
-        if !self.connected {
-            return div().into_any_element();
-        }
         let owner = self.owner().cloned();
-        let mine = owner
-            .as_ref()
-            .is_some_and(|o| o.chat_id() == Some(self.chat_id.as_str()));
-        let label: SharedString = match &owner {
-            Some(_) if mine => "Linked to this chat".into(),
-            Some(owner) => format!("Linked to {}", self.chat_title(&owner.chat_key, cx)).into(),
-            None => "Link to this chat".into(),
+        let Some(owner) =
+            owner.filter(|o| self.connected && o.chat_id() == Some(self.chat_id.as_str()))
+        else {
+            return div().into_any_element();
         };
-        let tooltip: SharedString = self
+        let tip: SharedString = self
             .error
             .clone()
-            .unwrap_or_else(|| {
-                if mine {
-                    "Comments, reviews, check results and conflicts on this pull request come to this chat. Click to unlink.".into()
-                } else if owner.is_some() {
-                    "Click to link it to this chat instead.".into()
-                } else {
-                    "Send this pull request's comments, reviews, check results and conflicts to this chat.".into()
-                }
-            })
+            .unwrap_or_else(|| "What reaches this chat".into())
             .into();
-        let ready = !self.busy;
-        let chip = crate::pull_request_card::retro_chip(&theme, cx)
-            .id("pr-link-chat")
-            .debug_selector(|| "pr-link-chat".into())
-            .role(gpui::Role::Button)
-            .aria_label(label.clone())
-            .text_color(if mine { theme.text } else { theme.text_muted })
-            .when(!ready, |el| el.opacity(0.5))
-            .tooltip(crate::settings::widgets::text_tooltip(tooltip))
-            .child(crate::pull_request_card::pixel_light(if mine {
-                theme.loader_glyph().mid
-            } else {
-                theme.text_muted.opacity(0.35)
-            }))
-            .child(label)
-            .when(ready, |el| {
-                el.cursor_pointer()
-                    .hover(|style| style.bg(theme.element_active))
-                    .on_click(cx.listener(move |control, _, _, cx| {
-                        cx.stop_propagation();
-                        if mine {
-                            control.call(methods::RELEASE_PULL_REQUEST, serde_json::json!({}), cx);
-                        } else {
-                            control.call(
-                                methods::CLAIM_PULL_REQUEST,
-                                serde_json::json!({"source": "manual"}),
-                                cx,
-                            );
-                        }
-                    }))
-            });
-        let settings = owner.filter(|_| mine).map(|owner| {
+        let settings = {
             let policy = owner.policy.clone();
             let rows = GROUPS
                 .iter()
@@ -389,7 +378,7 @@ impl Render for PullRequestLinkControl {
                         .justify_center()
                         .rounded(px(6.0))
                         .cursor_pointer()
-                        .tip("What reaches this chat")
+                        .tip(tip)
                         .child(
                             crate::icons::icon(crate::icons::SETTINGS)
                                 .size(px(14.0))
@@ -414,15 +403,8 @@ impl Render for PullRequestLinkControl {
                         })),
                 )
                 .children(menu)
-        });
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .child(chip)
-            .children(settings)
-            .into_any_element()
+        };
+        settings.into_any_element()
     }
 }
 
