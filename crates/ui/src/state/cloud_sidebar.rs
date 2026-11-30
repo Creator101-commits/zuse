@@ -187,7 +187,7 @@ impl AppState {
             entries.push(Entry::Local(key));
         }
         for project in cloud_projects {
-            let Some(group) = cloud_project_group(project, &self.spaces) else {
+            let Some(group) = cloud_project_group(project, cloud_projects, &self.spaces) else {
                 continue;
             };
             if group.local_space.is_some() {
