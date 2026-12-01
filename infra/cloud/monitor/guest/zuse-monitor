@@ -65,6 +65,9 @@ def serve():
             time.sleep(0.05)
         else:
             raise RuntimeError("virtual display failed to start")
+        sys.path.append("/usr/local/lib/poof")
+        from desktop_style import configure
+        configure()
         launch("openbox" if shutil.which("openbox") else "metacity")
         launch("zuse-apps")
         launch("zuse-display", env={**os.environ, "ZUSE_DISPLAY_PASSWORD": password,
@@ -167,6 +170,8 @@ def main():
     os.environ["XAUTHORITY"] = str(STATE / "Xauthority")
     os.umask(0o077)
     if args.action == "serve":
+        if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+            os.execvp("dbus-run-session", ["dbus-run-session", "--", sys.executable, __file__, "serve"])
         serve()
     elif args.action == "attach":
         print(ensure_started(), flush=True)
