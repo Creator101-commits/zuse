@@ -6026,8 +6026,11 @@ impl Pickers {
     /// Open the detail card's inline choice list for `option` (screenshot
     /// fixtures): the same state the select row's click toggles.
     pub fn fixture_open_detail_option(&mut self, option: &str, cx: &mut Context<Self>) {
-        self.model_menu.open_option = Some((self.active, option.to_owned()));
-        cx.notify();
+        if let Some(row) = self.model_rows(cx).get(self.active) {
+            let model = row.model.id.to_string();
+            self.model_menu.open_option = Some((model, option.to_owned()));
+            cx.notify();
+        }
     }
 
     pub fn fixture_compact_state(&self, cx: &App) -> CompactPickerFixtureState {

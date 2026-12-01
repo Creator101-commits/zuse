@@ -389,7 +389,7 @@ impl Pickers {
     /// hover to another model's card closes it.
     pub(super) fn toggle_detail_option_list(
         &mut self,
-        row_ix: usize,
+        model: &str,
         option: &str,
         cx: &mut Context<Self>,
     ) {
@@ -397,11 +397,11 @@ impl Pickers {
             .model_menu
             .open_option
             .as_ref()
-            .is_some_and(|(row, id)| *row == row_ix && id == option)
+            .is_some_and(|(open_model, id)| open_model == model && id == option)
         {
             self.model_menu.open_option = None;
         } else {
-            self.model_menu.open_option = Some((row_ix, option.to_owned()));
+            self.model_menu.open_option = Some((model.to_owned(), option.to_owned()));
         }
         cx.notify();
     }
@@ -1025,12 +1025,11 @@ impl Pickers {
         // shrink to a few pixels and truncate to nothing. They read as a
         // select instead — the current value beside the label — opening
         // inline into one readable row per choice.
-        let row_ix = self.active;
         let open = self
             .model_menu
             .open_option
             .as_ref()
-            .is_some_and(|(row, id)| *row == row_ix && *id == option);
+            .is_some_and(|(open_model, id)| open_model.as_str() == model.as_ref() && *id == option);
         let current = group
             .choices
             .iter()
@@ -1038,7 +1037,7 @@ impl Pickers {
             .map(|choice| choice.label.clone())
             .unwrap_or_default();
         let click_option = option.clone();
-        let key_option = option.clone();
+        let select_model = model.clone();
         let mut select = div()
             .id(SharedString::from(format!("model-detail-select-{gx}")))
             .role(gpui::Role::Button)
@@ -1053,14 +1052,7 @@ impl Pickers {
             .text_size(crate::typography::text_xs())
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.toggle_detail_option_list(row_ix, &click_option, cx);
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if event.is_held || !matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    return;
-                }
-                cx.stop_propagation();
-                this.toggle_detail_option_list(row_ix, &key_option, cx);
+                this.toggle_detail_option_list(&select_model, &click_option, cx);
             }))
             .child(label);
         select = select.child(
@@ -1108,6 +1100,7 @@ impl Pickers {
                     .aria_selected(choice.selected)
                     .tab_index(0)
                     .h(px(24.))
+                    .flex_shrink_0()
                     .px(px(8.))
                     .rounded(px(6.))
                     .flex()
@@ -1818,21 +1811,21 @@ mod tests {
                 );
                 assert_eq!(picker.model_menu.open_option, None);
 
-                // The select opens and closes, keyed to the row it opened on.
-                picker.toggle_detail_option_list(fusion, "lead", cx);
+                // The select opens and closes, keyed to the model it opened on.
+                picker.toggle_detail_option_list("fusion", "lead", cx);
                 assert_eq!(
                     picker.model_menu.open_option,
-                    Some((fusion, "lead".to_string()))
+                    Some(("fusion".to_string(), "lead".to_string()))
                 );
-                picker.toggle_detail_option_list(fusion, "lead", cx);
+                picker.toggle_detail_option_list("fusion", "lead", cx);
                 assert_eq!(picker.model_menu.open_option, None);
 
                 // Opening one select replaces another.
-                picker.toggle_detail_option_list(fusion, "lead", cx);
-                picker.toggle_detail_option_list(fusion, "sidekick", cx);
+                picker.toggle_detail_option_list("fusion", "lead", cx);
+                picker.toggle_detail_option_list("fusion", "sidekick", cx);
                 assert_eq!(
                     picker.model_menu.open_option,
-                    Some((fusion, "sidekick".to_string()))
+                    Some(("fusion".to_string(), "sidekick".to_string()))
                 );
 
                 // A pick through the card lands on the model's configuration.
@@ -1866,8 +1859,8 @@ mod tests {
                 let fusion = row_index(picker, "fusion", cx);
                 picker.active = fusion;
                 // Ten sidekick rows plus the lead row: the layout must fit.
-                picker.toggle_detail_option_list(fusion, "sidekick", cx);
-                picker.toggle_detail_option_list(fusion, "lead", cx);
+                picker.toggle_detail_option_list("fusion", "sidekick", cx);
+                picker.toggle_detail_option_list("fusion", "lead", cx);
             })
             .unwrap();
         cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())

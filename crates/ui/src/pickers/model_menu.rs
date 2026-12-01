@@ -52,7 +52,7 @@ pub(super) struct MenuState {
     /// The detail card's expanded option select, keyed by the list row it
     /// was opened on (Fusion's lead/sidekick pickers): hovering to another
     /// model's card closes it.
-    pub(super) open_option: Option<(usize, String)>,
+    pub(super) open_option: Option<(String, String)>,
     /// Whether `card_left` has been decided for this opening of the menu.
     /// The side is chosen once, from the menu's measured frame, so the card
     /// never jumps sides while the pointer moves between rows.
